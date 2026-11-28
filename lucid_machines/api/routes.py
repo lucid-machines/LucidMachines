@@ -1378,6 +1378,18 @@ if HAS_FASTAPI:
             dist = getattr(router, "target_depth_dist", None)
             if dist is None and getattr(self, "architecture_spec", None):
                 dist = self.architecture_spec.get("target_depth_dist")
+            if dist is None and not getattr(getattr(self, "model", None), "_is_external_hf", False):
+                preset_id = getattr(self, "active_model_id", "") or ""
+                preset = globals().get("MODEL_PRESETS", {}).get(preset_id)
+                if isinstance(preset, dict):
+                    dist = preset.get("target_depth_dist")
+                if dist is None:
+                    try:
+                        from lucid_machines.model.config import TARGET_DEPTH_DIST
+
+                        dist = TARGET_DEPTH_DIST
+                    except Exception:
+                        dist = (0.34, 0.33, 0.33)
             if dist is not None:
                 try:
                     d_vals = dist.tolist() if torch.is_tensor(dist) else list(dist)
