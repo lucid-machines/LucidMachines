@@ -27,6 +27,7 @@ interface ChannelMeta {
   label: string;
   defaultEmail: string;
   envKey: "CONTACT_RECIPIENT_GENERAL" | "CONTACT_RECIPIENT_FOUNDER";
+  fromEnvKey: "RESEND_FROM_EMAIL_GENERAL" | "RESEND_FROM_EMAIL_FOUNDER";
 }
 
 const CHANNEL_ALLOWLIST: Record<ContactChannel, ChannelMeta> = {
@@ -34,11 +35,13 @@ const CHANNEL_ALLOWLIST: Record<ContactChannel, ChannelMeta> = {
     label: "General & Support",
     defaultEmail: "contact@lucidmachines.co",
     envKey: "CONTACT_RECIPIENT_GENERAL",
+    fromEnvKey: "RESEND_FROM_EMAIL_GENERAL",
   },
   founder: {
     label: "Founder & Research",
     defaultEmail: "founder@lucidmachines.co",
     envKey: "CONTACT_RECIPIENT_FOUNDER",
+    fromEnvKey: "RESEND_FROM_EMAIL_FOUNDER",
   },
 };
 
@@ -180,7 +183,10 @@ export async function handleContactRequest(
 
   const channelMeta = CHANNEL_ALLOWLIST[channel];
   const recipientEmail = env[channelMeta.envKey]?.trim() || channelMeta.defaultEmail;
-  const fromEmail = env.RESEND_FROM_EMAIL?.trim() || "Lucid Machines <contact@lucidmachines.co>";
+  const fromEmail =
+    env[channelMeta.fromEnvKey]?.trim() ||
+    env.RESEND_FROM_EMAIL?.trim() ||
+    "Lucid Machines <noreply@lucidmachines.co>";
   const fullSubject = `[Lucid Machines — ${channelMeta.label}] ${subject}`;
 
   const textLines = [
@@ -287,4 +293,17 @@ export async function POST(request: Request): Promise<Response> {
       ...result.headers,
     },
   });
+}
+
+export async function GET(): Promise<Response> {
+  return Response.json(
+    { error: "Method not allowed" },
+    {
+      status: 405,
+      headers: {
+        Allow: "POST",
+        "Cache-Control": "no-store",
+      },
+    },
+  );
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { handleContactRequest, resetRateLimitForTests } from "../api/contact.ts";
+import { GET, handleContactRequest, POST, resetRateLimitForTests } from "../api/contact.ts";
 
 const validPayload = {
   channel: "general",
@@ -185,5 +185,58 @@ describe("contact API handler", () => {
 
     assert.equal(limited.status, 429);
     assert.ok(Number(limited.headers?.["Retry-After"]) >= 1);
+  });
+
+  it("delivers to both contact@ and founder@ with distinct default noreply sender", async () => {
+    const sentPayloads = [];
+    const mockFetch = async (_url, init) => {
+      sentPayloads.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: `email_${sentPayloads.length}` }), { status: 200 });
+    };
+
+    const generalRes = await handleContactRequest(
+      { ...validPayload, channel: "general" },
+      { env: { RESEND_API_KEY: "re_test_key" }, clientIp: "10.0.0.10", fetchImpl: mockFetch },
+    );
+    const founderRes = await handleContactRequest(
+      { ...validPayload, channel: "founder" },
+      { env: { RESEND_API_KEY: "re_test_key" }, clientIp: "10.0.0.11", fetchImpl: mockFetch },
+    );
+
+    assert.equal(generalRes.status, 200);
+    assert.equal(generalRes.body.recipient, "contact@lucidmachines.co");
+    assert.equal(founderRes.status, 200);
+    assert.equal(founderRes.body.recipient, "founder@lucidmachines.co");
+
+    assert.equal(sentPayloads[0].from, "Lucid Machines <noreply@lucidmachines.co>");
+    assert.deepEqual(sentPayloads[0].to, ["contact@lucidmachines.co"]);
+    assert.equal(sentPayloads[1].from, "Lucid Machines <noreply@lucidmachines.co>");
+    assert.deepEqual(sentPayloads[1].to, ["founder@lucidmachines.co"]);
+  });
+
+  it("supports optional per-channel sender override and GET returns 405", async () => {
+    let sentFrom = "";
+    const founderRes = await handleContactRequest(
+      { ...validPayload, channel: "founder" },
+      {
+        env: {
+          RESEND_API_KEY: "re_test_key",
+          RESEND_FROM_EMAIL_FOUNDER: "Lucid Machines Research <research@lucidmachines.co>",
+        },
+        clientIp: "10.0.0.12",
+        fetchImpl: async (_url, init) => {
+          sentFrom = JSON.parse(init.body).from;
+          return new Response(JSON.stringify({ id: "email_override" }), { status: 200 });
+        },
+      },
+    );
+
+    assert.equal(founderRes.status, 200);
+    assert.equal(sentFrom, "Lucid Machines Research <research@lucidmachines.co>");
+
+    const getRes = await GET();
+    assert.equal(getRes.status, 405);
+    assert.equal(getRes.headers.get("Allow"), "POST");
+    assert.equal(typeof POST, "function");
   });
 });

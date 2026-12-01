@@ -194,9 +194,9 @@ Deploy the `website/` directory directly (via Vercel Git integration with **Root
 VERCEL_TOKEN="<YOUR_VERCEL_TOKEN>" npx vercel deploy website --prod --yes
 ```
 
-Configure the following environment variables in Vercel (**Project Settings -> Environment Variables**, also listed in `website/.env.example`):
-- `RESEND_API_KEY` *(required for modal delivery)* — Resend API key
-- `RESEND_FROM_EMAIL` *(optional, defaults to `Lucid Machines <contact@lucidmachines.co>`)* — verified Resend sender identity
+Configure the following environment variables in Vercel (**Project Settings -> Environment Variables**, also listed in `website/.env.example`), and verify `lucidmachines.co` in Resend so mail delivers cleanly to both `contact@lucidmachines.co` and `founder@lucidmachines.co`:
+- `RESEND_API_KEY` *(required for modal delivery; mark Sensitive in Vercel)* — Resend API key
+- `RESEND_FROM_EMAIL` *(optional, defaults to `Lucid Machines <noreply@lucidmachines.co>`)* — verified Resend sender identity (kept distinct from recipient mailboxes to avoid self-send mail filtering; optional `RESEND_FROM_EMAIL_GENERAL` / `RESEND_FROM_EMAIL_FOUNDER` overrides are also supported)
 - `CONTACT_RECIPIENT_GENERAL` *(optional, defaults to `contact@lucidmachines.co`)*
 - `CONTACT_RECIPIENT_FOUNDER` *(optional, defaults to `founder@lucidmachines.co`)*
 

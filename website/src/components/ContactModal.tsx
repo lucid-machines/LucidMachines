@@ -154,6 +154,8 @@ export function ContactModal({ preset, onClose, returnFocusTo }: ContactModalPro
       }
 
       setSentRecipient(payload.recipient || activeChannel.email);
+      setMessage("");
+      setWebsite("");
     } catch {
       setErrorMessage(
         "Network error while sending your message. Please try again or use your email client below.",
