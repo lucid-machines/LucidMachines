@@ -1,5 +1,6 @@
 """LucidMachines autonomous agent harness, memory, skills, personas, tools, and providers."""
 
+from .context_index import WorkspaceContextIndex
 from .engine import Agent, AgentHarness, MultiAgentOrchestrator
 from .memory import AgentMemoryStore, LearnedLesson, ToolStats, UserPreference
 from .personas import BUILTIN_PERSONAS, CognitiveState, PersonaProfile, StateController
@@ -25,5 +26,6 @@ __all__ = [
     "ToolRegistry",
     "ToolStats",
     "UserPreference",
+    "WorkspaceContextIndex",
     "build_integrated_toolbelt",
 ]

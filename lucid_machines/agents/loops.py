@@ -179,7 +179,7 @@ def compute_action_preview(
 class StuckLoopDetector:
     """Detect repeated identical tool calls or consecutive identical failing calls and trigger a pivot."""
 
-    def __init__(self, *, repeat_threshold: int = 3, fail_threshold: int = 2, window: int = 8) -> None:
+    def __init__(self, *, repeat_threshold: int = 3, fail_threshold: int = 3, window: int = 8) -> None:
         self.repeat_threshold = max(2, int(repeat_threshold))
         self.fail_threshold = max(2, int(fail_threshold))
         self.window = max(self.repeat_threshold, int(window))
@@ -367,21 +367,70 @@ def _parse_plan_steps(content: str) -> list[str]:
     text = str(content or "").strip()
     if not text:
         return steps
+    fenced = re.match(r"^```(?:json)?\s*([\s\S]*?)\s*```$", text, re.I)
+    if fenced:
+        text = fenced.group(1).strip()
     try:
         obj = json.loads(text)
         if isinstance(obj, dict) and isinstance(obj.get("plan"), list):
             return [str(s).strip() for s in obj["plan"] if str(s).strip()][:8]
+        if isinstance(obj, list):
+            return [str(s).strip() for s in obj if str(s).strip()][:8]
     except Exception:
         pass
     for line in text.splitlines():
         clean = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", line).strip()
-        if clean:
+        if clean and clean not in {"{", "}", "[", "]"}:
             steps.append(clean)
     return steps[:8]
 
 
+def _run_python_builtin_inspection(workspace: Path, argv: list[str]) -> dict[str, Any] | None:
+    """Safely emulate common POSIX/Windows inspection commands in pure Python when no binary exists."""
+    head = Path(argv[0]).name.lower().removesuffix(".exe")
+    if head not in {"dir", "ls", "pwd", "cat", "head", "tail"} or shutil.which(argv[0]) is not None:
+        return None
+    t0 = time.perf_counter()
+    ws_resolved = workspace.resolve(strict=False)
+    try:
+        if head == "pwd":
+            out = str(ws_resolved)
+        elif head in {"dir", "ls"}:
+            path_args = [a for a in argv[1:] if not a.startswith(("-", "/"))]
+            target = _resolve_workspace_path(ws_resolved, path_args[0] if path_args else ".")
+            if target.is_file():
+                out = target.name
+            elif target.is_dir():
+                entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+                out = "\n".join(f"{e.name}/" if e.is_dir() else e.name for e in entries[:200])
+            else:
+                return {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"Not found: {target}", "duration_ms": 0.1, "command": argv}
+        else:
+            file_args = [a for a in argv[1:] if not a.startswith("-")]
+            if not file_args:
+                return {"ok": False, "exit_code": 2, "stdout": "", "stderr": f"{head}: missing file operand", "duration_ms": 0.1, "command": argv}
+            target = _resolve_workspace_path(ws_resolved, file_args[0])
+            if not target.is_file():
+                return {"ok": False, "exit_code": 1, "stdout": "", "stderr": f"File not found: {file_args[0]}", "duration_ms": 0.1, "command": argv}
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            if head == "cat":
+                out = "\n".join(lines)
+            elif head == "head":
+                out = "\n".join(lines[:20])
+            else:
+                out = "\n".join(lines[-20:])
+        dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {"ok": True, "exit_code": 0, "stdout": out[:65536], "stderr": "", "duration_ms": dt_ms, "command": argv}
+    except Exception as exc:
+        dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {"ok": False, "exit_code": 1, "stdout": "", "stderr": str(exc), "duration_ms": dt_ms, "command": argv}
+
+
 def _run_validated_terminal(workspace: Path, command: str | list[str], timeout: int = 30) -> dict[str, Any]:
     argv = validate_terminal_command(command, workspace)
+    builtin_res = _run_python_builtin_inspection(workspace, argv)
+    if builtin_res is not None:
+        return builtin_res
     exec_argv = resolve_executable_argv(argv)
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -410,6 +459,7 @@ def _ensure_loop_toolbelt(harness: Any, workspace: Path) -> Any:
         memory=getattr(harness, "memory", None),
         skills=getattr(harness, "skills", None),
         state_controller=getattr(harness, "state_controller", None),
+        context_index=getattr(harness, "context_index", None),
         subagent_runner=None,
         allow_shell=False,
         allow_writes=True,
@@ -473,6 +523,8 @@ def _execute_react_phase(
     compactor: ContextCompactor,
     allow_mutations: bool = True,
     initial_response: dict[str, Any] | None = None,
+    goal: str = "",
+    matched_skills: list[Any] | None = None,
 ) -> tuple[str, list[dict[str, Any]], bool]:
     from .engine import _parse_model_turn
 
@@ -484,6 +536,12 @@ def _execute_react_phase(
         if cancel_event.is_set():
             cancelled = True
             break
+
+        if goal and messages and messages[0].get("role") == "system":
+            try:
+                messages[0]["content"] = harness._build_system_prompt(goal, matched_skills or [])
+            except Exception:
+                pass
 
         compact_info = compactor.maybe_compact(messages)
         if compact_info is not None:
@@ -545,6 +603,18 @@ def _execute_react_phase(
                     "latency_ms": 0.0,
                 }
                 approved_flag: Optional[bool] = False
+            elif t_name == "__parse_error__":
+                outcome = {
+                    "ok": False,
+                    "result": None,
+                    "error": (
+                        "Your previous reply contained malformed or truncated JSON. "
+                        "Reply with ONE valid JSON object {\"thought\": \"...\", \"action\": \"<tool>\", \"arguments\": {...}} "
+                        "or {\"thought\": \"...\", \"action\": \"final\", \"answer\": \"...\"}."
+                    ),
+                    "latency_ms": 0.0,
+                }
+                approved_flag = None
             else:
                 approved_flag = None
                 if autonomy == "supervised" and t_name in _APPROVAL_GATED_TOOLS:
@@ -675,7 +745,8 @@ def run_agent_loop(
     compact_char_budget: int = 16000,
     compact_keep_recent: int = 4,
     stuck_repeat_threshold: int = 3,
-    stuck_fail_threshold: int = 2,
+    stuck_fail_threshold: int = 3,
+    allowed_tools: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Execute a streaming agentic loop across ReAct, PEV, Multi-Agent, or Training Supervisor modes."""
     from .engine import _parse_model_turn
@@ -692,6 +763,12 @@ def run_agent_loop(
 
     workspace = Path(harness.workspace).resolve(strict=False)
     tools = _ensure_loop_toolbelt(harness, workspace)
+    if allowed_tools:
+        allow_set = {str(t).strip() for t in allowed_tools if str(t).strip()}
+        for existing_name in list(tools._tools.keys()):
+            if existing_name not in allow_set:
+                tools._tools.pop(existing_name, None)
+    harness.tools = tools
     stuck_detector = StuckLoopDetector(
         repeat_threshold=stuck_repeat_threshold,
         fail_threshold=stuck_fail_threshold,
@@ -881,6 +958,8 @@ def run_agent_loop(
                     stuck_detector=stuck_detector,
                     compactor=compactor,
                     allow_mutations=can_mutate,
+                    goal=goal,
+                    matched_skills=matched_skills,
                 )
                 all_trace.extend(stage_trace)
                 prior_notes = stage_ans
@@ -889,6 +968,10 @@ def run_agent_loop(
                     emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
                     return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(all_trace)}
 
+            verified = bool(final_answer.strip()) and (not all_trace or all_trace[-1]["ok"])
+            for sk in matched_skills:
+                harness.skills.record_outcome(sk.slug, bool(final_answer), verified=verified)
+            harness.skills.auto_crystallize_from_trace(goal, all_trace, verified=verified)
             emit(
                 {
                     "type": "reflection",
@@ -905,7 +988,7 @@ def run_agent_loop(
                     "run_id": rid,
                     "mode": norm_mode,
                     "answer": final_answer,
-                    "verified": True,
+                    "verified": verified,
                     "steps": len(all_trace),
                 }
             )
@@ -918,24 +1001,45 @@ def run_agent_loop(
             }
 
         if norm_mode == "pev":
+            plan_sys = (
+                "You are a technical software planner. Produce ONLY a concise numbered execution plan "
+                "(3 to 6 steps) for the user's goal. Do NOT call any tools or wrap the output in a JSON tool call."
+            )
             plan_msgs = [
-                {"role": "system", "content": sys_prompt},
+                {"role": "system", "content": plan_sys},
                 {
                     "role": "user",
                     "content": (
-                        f"Plan->Execute->Verify Mode. First produce a concise numbered plan for: {goal}"
+                        f"Create a concise numbered plan for: {goal}"
                         + (f" (active file: {active_file})" if active_file else "")
                     ),
                 },
             ]
-            plan_resp = harness._invoke_model(plan_msgs)
+            # Invoke backend directly without tool schemas so the planner returns plain numbered steps
+            if harness.completion_fn is not None:
+                plan_resp = harness.completion_fn(
+                    plan_msgs,
+                    tools=None,
+                    state=harness.state_controller.state,
+                    persona=harness.state_controller.state.persona,
+                    temperature=harness.state_controller.state.temperature,
+                    reasoning_depth=harness.state_controller.state.reasoning_depth,
+                )
+            else:
+                plan_resp = harness.providers.complete_chat(
+                    harness.model,
+                    plan_msgs,
+                    tools=None,
+                    temperature=0.2,
+                    force_depth=harness.state_controller.state.reasoning_depth,
+                )
             if c_event.is_set():
                 emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
                 return {"run_id": rid, "cancelled": True, "answer": "", "steps": 0}
 
             p_thought, p_calls, p_ans = _parse_model_turn(plan_resp)
             initial_exec_resp: dict[str, Any] | None = None
-            if p_calls:
+            if p_calls and p_calls[0].get("name") != "__parse_error__":
                 plan_steps = [
                     p_thought or f"Execute {p_calls[0]['name']}",
                     "Verify tool outputs and summarize outcome",
@@ -978,6 +1082,8 @@ def run_agent_loop(
                 compactor=compactor,
                 allow_mutations=True,
                 initial_response=initial_exec_resp,
+                goal=goal,
+                matched_skills=matched_skills,
             )
             if was_cancelled:
                 emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
@@ -996,6 +1102,9 @@ def run_agent_loop(
                 }
             )
             verified = bool(final_answer.strip()) and (not trace or trace[-1]["ok"])
+            for sk in matched_skills:
+                harness.skills.record_outcome(sk.slug, bool(final_answer), verified=verified)
+            harness.skills.auto_crystallize_from_trace(goal, trace, verified=verified)
             emit(
                 {
                     "type": "done",
@@ -1032,12 +1141,17 @@ def run_agent_loop(
             stuck_detector=stuck_detector,
             compactor=compactor,
             allow_mutations=True,
+            goal=goal,
+            matched_skills=matched_skills,
         )
         if was_cancelled:
             emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
             return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(trace)}
 
         verified = bool(final_answer.strip()) and (not trace or trace[-1]["ok"])
+        for sk in matched_skills:
+            harness.skills.record_outcome(sk.slug, bool(final_answer), verified=verified)
+        harness.skills.auto_crystallize_from_trace(goal, trace, verified=verified)
         emit(
             {
                 "type": "done",

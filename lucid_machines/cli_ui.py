@@ -12,14 +12,21 @@ from typing import Any, Iterable
 try:
     from rich import box
     from rich.console import Console
+    from rich.markdown import Markdown
     from rich.panel import Panel
     from rich.rule import Rule
+    from rich.syntax import Syntax
     from rich.table import Table
     from rich.text import Text
 
     HAS_RICH = True
 except ImportError:  # pragma: no cover - fallback for bare environments without rich
     HAS_RICH = False
+
+_POLYSOM_TERRACOTTA = "#c65a3a"
+_POLYSOM_AMBER = "#f59e0b"
+_POLYSOM_CYAN = "cyan"
+_POLYSOM_EMERALD = "green"
 
 
 def ensure_utf8_stdio() -> None:
@@ -124,7 +131,7 @@ def render_banner(title: str = "LUCID MACHINES", subtitle: str | None = None, ba
     if not HAS_RICH:
         badge_part = f"  [{badge}]" if badge else ""
         sub_part = f" — {subtitle}" if subtitle else ""
-        print(f"\n▲ {title}{badge_part}{sub_part}")
+        print(f"\n// {title}{badge_part}{sub_part}")
         return
 
     grid = Table.grid(expand=True)
@@ -132,19 +139,231 @@ def render_banner(title: str = "LUCID MACHINES", subtitle: str | None = None, ba
     grid.add_column(justify="right", ratio=1)
 
     left = Text()
-    left.append("▲ ", style="bold #f59e0b")
+    left.append("/// ", style=f"bold {_POLYSOM_TERRACOTTA}")
     left.append(title, style="bold white")
     if subtitle:
-        left.append(f"  ·  {subtitle}", style="dim")
+        left.append(f"  |  {subtitle}", style="dim")
 
-    right = Text(badge or "", style="bold cyan")
+    right = Text(f"[{badge}]" if badge else "", style=f"bold {_POLYSOM_AMBER}")
     grid.add_row(left, right)
 
     emit_renderable(
         Panel(
             grid,
             box=box.ROUNDED,
-            border_style="#f59e0b",
+            border_style=_POLYSOM_TERRACOTTA,
+            padding=(0, 2),
+        )
+    )
+
+
+def render_workspace_header(
+    workspace: str,
+    model: str | None,
+    mode: str,
+    autonomy: str,
+    persona: str,
+    depth: str,
+    skill_count: int,
+    tool_count: int,
+    *,
+    branch: str | None = None,
+    merkle_hash: str | None = None,
+) -> None:
+    """Render a compact Claude-Code/Hermes-style workspace + runtime status header."""
+    ws_name = os.path.basename(os.path.normpath(workspace)) or workspace
+    git_tag = f" git:{branch}" if branch and branch != "-" else ""
+    idx_tag = f" merkle:{merkle_hash[:8]}" if merkle_hash else ""
+    model_str = model or "local-fallback"
+
+    if not HAS_RICH:
+        print(
+            f"[Workspace: {ws_name}{git_tag}{idx_tag}] | Model: {model_str} | "
+            f"Mode: {mode}/{autonomy} | Persona: {persona}/{str(depth).upper()} | "
+            f"Tools: {tool_count} | Skills: {skill_count}"
+        )
+        return
+
+    top = Text()
+    top.append("WORKSPACE ", style="bold dim")
+    top.append(ws_name, style="bold white")
+    if git_tag:
+        top.append(git_tag, style="cyan")
+    if idx_tag:
+        top.append(idx_tag, style=_POLYSOM_TERRACOTTA)
+    top.append("   |   ", style="dim")
+    top.append("MODEL ", style="bold dim")
+    top.append(model_str, style="bold green" if model else "yellow")
+
+    bottom = Text()
+    bottom.append("LOOP ", style="bold dim")
+    bottom.append(f"{mode.upper()} ({autonomy})", style="white")
+    bottom.append("   |   ", style="dim")
+    bottom.append("COGNITION ", style="bold dim")
+    bottom.append(f"{persona} / {str(depth).upper()}", style="magenta")
+    bottom.append("   |   ", style="dim")
+    bottom.append(f"tools={tool_count}  skills={skill_count}", style="dim")
+
+    grid = Table.grid(expand=True)
+    grid.add_column()
+    grid.add_row(top)
+    grid.add_row(bottom)
+    emit_renderable(
+        Panel(
+            grid,
+            box=box.ROUNDED,
+            border_style="bright_black",
+            padding=(0, 2),
+        )
+    )
+
+
+def render_markdown(text: str, title: str | None = None, *, border_style: str = "bright_black") -> None:
+    """Render Markdown response content with clean formatting and plain-text fallback."""
+    body = str(text or "").strip()
+    if not body:
+        return
+    if not HAS_RICH:
+        if title:
+            print(f"\n[{title}]")
+        print(body)
+        return
+    md = Markdown(body)
+    if title:
+        emit_renderable(
+            Panel(
+                md,
+                title=f"[bold white]{title}[/]",
+                title_align="left",
+                box=box.ROUNDED,
+                border_style=border_style,
+                padding=(0, 2),
+            )
+        )
+    else:
+        emit_renderable(md)
+
+
+def render_tool_call_card(step: int | str, tool: str, arguments: dict[str, Any] | None = None) -> None:
+    """Render an inline tool invocation card."""
+    args_items = list((arguments or {}).items())
+    args_str = ", ".join(f"{k}={repr(v)[:70]}" for k, v in args_items[:6])
+    if len(args_items) > 6:
+        args_str += ", ..."
+    if not HAS_RICH:
+        print(f"  [{step}] > {tool}({args_str})")
+        return
+    line = Text()
+    line.append(f"  [step {step}] ", style="dim")
+    line.append("> ", style=f"bold {_POLYSOM_TERRACOTTA}")
+    line.append(str(tool), style="bold cyan")
+    line.append(f"({args_str})", style="dim")
+    emit_renderable(line)
+
+
+def render_tool_result_card(
+    step: int | str,
+    tool: str,
+    ok: bool,
+    detail: Any,
+    duration_ms: float | None = None,
+) -> None:
+    """Render a compact tool outcome badge with latency and preview."""
+    if isinstance(detail, (dict, list)):
+        import json as _json
+
+        try:
+            detail_str = _json.dumps(detail, ensure_ascii=False, default=str)
+        except Exception:
+            detail_str = str(detail)
+    else:
+        detail_str = str(detail or "")
+    preview = " ".join(detail_str.splitlines())[:190]
+    dur_part = f" {duration_ms:.1f}ms" if duration_ms is not None else ""
+    if not HAS_RICH:
+        tag = "OK" if ok else "ERR"
+        print(f"     [{tag}{dur_part}] {preview}")
+        return
+    line = Text()
+    line.append("     ")
+    line.append("[OK]" if ok else "[ERR]", style="bold green" if ok else "bold red")
+    if dur_part:
+        line.append(f" [{dur_part.strip()}]", style="dim")
+    line.append(f" {tool}: ", style="bold white" if ok else "bold red")
+    line.append(preview or "(no output)", style="dim" if ok else "red")
+    emit_renderable(line)
+
+
+def render_diff_panel(path: str, diff_text: str) -> None:
+    """Render a syntax-highlighted unified diff panel."""
+    txt = str(diff_text or "").strip()
+    if not txt:
+        render_notice(f"No diff for {path}", level="info")
+        return
+    if not HAS_RICH:
+        print(f"\n--- diff: {path} ---\n{txt}\n")
+        return
+    syn = Syntax(txt[:6000], "diff", theme="monokai", word_wrap=True)
+    emit_renderable(
+        Panel(
+            syn,
+            title=f"[bold white]Diff: {path}[/]",
+            title_align="left",
+            box=box.ROUNDED,
+            border_style=_POLYSOM_TERRACOTTA,
+            padding=(0, 1),
+        )
+    )
+
+
+def render_plan_panel(steps: list[str]) -> None:
+    """Render a structured numbered execution plan panel."""
+    if not steps:
+        return
+    if not HAS_RICH:
+        print("\n[Execution Plan]")
+        for i, s in enumerate(steps, 1):
+            print(f"  {i}. {s}")
+        return
+    txt = "\n".join(f"[bold cyan]{i}.[/] {s}" for i, s in enumerate(steps, 1))
+    emit_renderable(
+        Panel(
+            Text.from_markup(txt),
+            title="[bold white]Execution Plan[/]",
+            title_align="left",
+            box=box.ROUNDED,
+            border_style="cyan",
+            padding=(0, 2),
+        )
+    )
+
+
+def render_approval_prompt_panel(
+    action_id: str,
+    tool: str,
+    summary: str,
+    detail: str | None = None,
+) -> None:
+    """Render a human-in-the-loop approval prompt panel."""
+    if not HAS_RICH:
+        print(f"\n[APPROVAL REQUIRED: {action_id}] tool={tool}\n  {summary}")
+        if detail:
+            print(f"  {detail[:400]}")
+        return
+    body = Text()
+    body.append(f"Action ID: {action_id}\n", style="dim")
+    body.append("Tool: ", style="bold dim")
+    body.append(f"{tool}\n", style="bold yellow")
+    body.append(f"{summary}", style="white")
+    if detail:
+        body.append(f"\n\n{detail[:600]}", style="dim")
+    emit_renderable(
+        Panel(
+            body,
+            title="[bold yellow]Approval Gate[/]",
+            title_align="left",
+            box=box.ROUNDED,
+            border_style="yellow",
             padding=(0, 2),
         )
     )
@@ -171,7 +390,7 @@ def render_kv_panel(
 
     grid = Table.grid(padding=(0, 2), expand=False)
     grid.add_column(style="bold dim", no_wrap=True)
-    grid.add_column(style="white")
+    grid.add_column(style="white", overflow="fold")
     for key, val in rows_list:
         grid.add_row(str(key), str(val))
 
@@ -342,7 +561,9 @@ def render_help_overview(prog: str | None = None) -> None:
             [
                 ("studio", "Launch Polysom Studio native desktop / browser workspace"),
                 ("serve", "Start the embedded FastAPI + OpenAI-compatible server"),
-                ("workspace", "Inspect status, file tree, read files, or initialize project workspace"),
+                ("workspace", "Status, tree, read, search, diff, git, run, and Merkle-AST context index"),
+                ("skills", "List, inspect, create, or delete workspace SKILL.md procedural skills"),
+                ("auth", "Inspect, configure, and test BYOK API keys via OS secure keyring"),
             ],
         ),
         (

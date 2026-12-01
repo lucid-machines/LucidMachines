@@ -8,9 +8,7 @@
     "ignoreReducedMotion": false
   },
   "title": "Lucid Machines — Intelligence, in a new light",
-  "icons": {
-    "icon": "/lucid-symbol.svg"
-  },
+  "icons": {},
   "openGraph": {
     "image": "https://lucidmachines.co/og-image.png"
   }

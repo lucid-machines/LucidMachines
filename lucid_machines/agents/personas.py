@@ -99,8 +99,20 @@ BUILTIN_PERSONAS: dict[str, PersonaProfile] = {
         ),
         default_depth="cortex",
         temperature=0.2,
-        preferred_tools=["inspect_hardware", "plan_vram_memory", "scan_local_models", "transmute_model"],
+        preferred_tools=["inspect_hardware", "plan_vram_memory", "scan_local_models", "inspect_architecture"],
         traits=["quantitative", "hardware-aware", "low-latency"],
+    ),
+    "reviewer": PersonaProfile(
+        name="reviewer",
+        title="Code & Verification Reviewer",
+        system_prompt=(
+            "Audit code changes for correctness, security boundaries, edge cases, and regressions. "
+            "Verify every claim against actual files, diffs, and test runs before concluding."
+        ),
+        default_depth="cortex",
+        temperature=0.15,
+        preferred_tools=["read_file", "search_code", "run_shell", "list_dir"],
+        traits=["rigorous", "skeptical", "verifying"],
     ),
     "tutor": PersonaProfile(
         name="tutor",

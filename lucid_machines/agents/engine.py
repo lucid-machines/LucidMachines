@@ -9,8 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List
 
-from lucid_machines.runtime.sandbox import PythonSandbox
-
+from .context_index import WorkspaceContextIndex
 from .memory import AgentMemoryStore
 from .personas import StateController
 from .providers import ProviderManager
@@ -19,29 +18,67 @@ from .tools import ToolRegistry, build_integrated_toolbelt
 
 
 def _extract_json_objects(text: str) -> list[dict[str, Any]]:
-    """Extract JSON action objects from raw model output (plain JSON or fenced ```json)."""
+    """Extract JSON action objects from raw model output (plain JSON, multi-block, or fenced ```json)."""
     objs: list[dict[str, Any]] = []
     if not text:
         return objs
-    fenced = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.S | re.I)
+    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.I)
     candidates = [*fenced, text.strip()]
+    decoder = json.JSONDecoder()
+    seen_spans: set[str] = set()
     for cand in candidates:
         s = cand.strip()
         if not s:
             continue
-        # Scan balanced braces if embedded inside prose
-        start = s.find("{")
-        end = s.rfind("}")
-        if start != -1 and end > start:
-            snippet = s[start : end + 1]
+        idx = 0
+        length = len(s)
+        while idx < length:
+            brace = s.find("{", idx)
+            if brace == -1:
+                break
             try:
-                parsed = json.loads(snippet)
+                parsed, end_idx = decoder.raw_decode(s, brace)
                 if isinstance(parsed, dict):
-                    objs.append(parsed)
-                    break
+                    key = s[brace:end_idx]
+                    if key not in seen_spans:
+                        seen_spans.add(key)
+                        objs.append(parsed)
+                idx = end_idx
             except json.JSONDecodeError:
-                pass
+                idx = brace + 1
     return objs
+
+
+def _coerce_call_dict(item: dict[str, Any]) -> dict[str, Any] | None:
+    fn = item.get("function") if isinstance(item.get("function"), dict) else None
+    raw_name = (
+        item.get("action")
+        or item.get("tool")
+        or item.get("name")
+        or (fn.get("name") if fn else None)
+    )
+    name = str(raw_name or "").strip()
+    if not name:
+        return None
+    raw_args = (
+        item.get("arguments")
+        if "arguments" in item
+        else item.get("args")
+        if "args" in item
+        else item.get("input")
+        if "input" in item
+        else (fn.get("arguments") if fn else None)
+    )
+    if isinstance(raw_args, str):
+        try:
+            args = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            args = {}
+    elif isinstance(raw_args, dict):
+        args = dict(raw_args)
+    else:
+        args = {}
+    return {"name": name, "arguments": args}
 
 
 def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
@@ -52,29 +89,67 @@ def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], 
     if raw_calls:
         norm_calls = []
         for tc in raw_calls:
-            if isinstance(tc, dict) and tc.get("name"):
-                norm_calls.append({"name": str(tc["name"]), "arguments": dict(tc.get("arguments") or {})})
+            if isinstance(tc, dict):
+                coerced = _coerce_call_dict(tc)
+                if coerced is not None:
+                    norm_calls.append(coerced)
         if norm_calls:
             return content, norm_calls, None
 
-    for obj in _extract_json_objects(content):
+    extracted = _extract_json_objects(content)
+    parsed_calls: list[dict[str, Any]] = []
+    thoughts: list[str] = []
+    for obj in extracted:
         thought = str(obj.get("thought") or obj.get("reasoning") or "").strip()
-        action = str(obj.get("action") or obj.get("tool") or "").strip()
+        if thought:
+            thoughts.append(thought)
+
+        # Support OpenAI-like {"tool_calls": [...]} embedded in text
+        if isinstance(obj.get("tool_calls"), list):
+            for tc in obj["tool_calls"]:
+                if isinstance(tc, dict):
+                    coerced = _coerce_call_dict(tc)
+                    if coerced is not None:
+                        parsed_calls.append(coerced)
+            continue
+
+        # Support {"tool_call": {...}}
+        if isinstance(obj.get("tool_call"), dict):
+            coerced = _coerce_call_dict(obj["tool_call"])
+            if coerced is not None:
+                parsed_calls.append(coerced)
+                continue
+
+        action = str(obj.get("action") or obj.get("tool") or obj.get("name") or "").strip()
         if action.lower() in {"final", "answer", "done", "finish"}:
             ans = str(obj.get("answer") or obj.get("response") or obj.get("output") or content).strip()
-            return thought, [], ans
+            return "\n".join(thoughts), [], ans
         if action:
-            args = obj.get("arguments") or obj.get("args") or obj.get("input") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except json.JSONDecodeError:
-                    args = {}
-            return thought, [{"name": action, "arguments": dict(args)}], None
-        if "answer" in obj and isinstance(obj["answer"], str):
-            return thought, [], obj["answer"].strip()
+            coerced = _coerce_call_dict(obj)
+            if coerced is not None:
+                parsed_calls.append(coerced)
+                continue
+        if "answer" in obj and isinstance(obj["answer"], str) and not parsed_calls:
+            return "\n".join(thoughts), [], obj["answer"].strip()
+
+    if parsed_calls:
+        return "\n".join(thoughts), parsed_calls, None
+
+    # Recover cleanly when a model starts a JSON tool call that gets truncated or malformed
+    if not extracted and "{" in content and re.search(r'"(?:action|tool|tool_calls)"\s*:', content):
+        return (
+            "Model emitted malformed or truncated tool-call JSON; requesting valid retry.",
+            [{"name": "__parse_error__", "arguments": {"raw_preview": content[:240]}}],
+            None,
+        )
 
     return "", [], content
+
+
+def _default_sandbox() -> Any:
+    from lucid_machines.runtime.sandbox import PythonSandbox
+
+    return PythonSandbox()
 
 
 @dataclass
@@ -85,7 +160,7 @@ class Agent:
     role: str
     system_prompt: str
     tools: ToolRegistry = field(default_factory=ToolRegistry)
-    sandbox: PythonSandbox = field(default_factory=PythonSandbox)
+    sandbox: Any = field(default_factory=_default_sandbox)
 
     def run_task(self, task_description: str, *, harness: "AgentHarness | None" = None, **kwargs: Any) -> str:
         """Execute task standalone or via full AgentHarness when attached."""
@@ -201,7 +276,8 @@ class MultiAgentOrchestrator:
             self.add_agent(Agent(name=pname, role=role, system_prompt=sys_prompt))
 
         clean_mode = str(mode or "parallel").strip().lower()
-        if clean_mode == "pipeline":
+        if clean_mode in {"pipeline", "sequential"}:
+            clean_mode = "pipeline"
             raw_outputs = self.execute_pipeline(goal, model=model, max_steps=max_steps)
             results = [
                 {"agent": ag.name, "role": ag.role, "ok": True, "output": out}
@@ -239,9 +315,11 @@ class AgentHarness:
 
         self.memory = AgentMemoryStore(self.store_dir)
         self.state_controller = StateController(self.store_dir)
-        repo_skills_dir = self.workspace / "checkpoints" / "agent_harness" / "skills"
-        extra_dirs = [repo_skills_dir] if repo_skills_dir.resolve() != (self.store_dir / "skills").resolve() else []
-        self.skills = SkillLibrary(self.store_dir / "skills", extra_skill_dirs=extra_dirs)
+        self.skills = SkillLibrary(
+            self.store_dir / "skills",
+            extra_skill_dirs=self._discover_skill_dirs(self.workspace, self.store_dir),
+        )
+        self.context_index = WorkspaceContextIndex(self.workspace, store_dir=self.store_dir)
 
         subagent_runner = None
         if self.depth == 0:
@@ -252,23 +330,56 @@ class AgentHarness:
             memory=self.memory,
             skills=self.skills,
             state_controller=self.state_controller,
+            context_index=self.context_index,
             subagent_runner=subagent_runner,
             allow_shell=allow_shell,
             allow_writes=allow_writes,
             allow_local_http=allow_local_http,
         )
 
+    @staticmethod
+    def _discover_skill_dirs(workspace: Path, store_dir: Path) -> list[Path]:
+        candidates = [
+            workspace / "checkpoints" / "agent_harness" / "skills",
+            workspace / ".agent" / "skills",
+            workspace / ".agents" / "skills",
+            workspace / "skills",
+        ]
+        store_skills = store_dir / "skills"
+        out: list[Path] = []
+        seen = {store_skills.resolve(strict=False)}
+        for cand in candidates:
+            res = cand.resolve(strict=False)
+            if res not in seen and cand.is_dir():
+                seen.add(res)
+                out.append(cand)
+        return out
+
     def rebind_workspace(self, workspace: str | Path) -> Path:
-        """Rebind the harness and all workspace-scoped tools to a canonical project directory."""
+        """Rebind the harness, skills library, and all workspace-scoped tools to a canonical directory."""
         resolved = Path(workspace).expanduser().resolve(strict=True)
         if not resolved.is_dir():
             raise NotADirectoryError(f"Workspace path is not a directory: {workspace}")
         self.workspace = resolved
-        if hasattr(self.tools, "rebind_workspace"):
-            self.tools.rebind_workspace(resolved)
-        repo_skills_dir = self.workspace / "checkpoints" / "agent_harness" / "skills"
-        extra_dirs = [repo_skills_dir] if repo_skills_dir.resolve() != (self.store_dir / "skills").resolve() else []
-        self.skills = SkillLibrary(self.store_dir / "skills", extra_skill_dirs=extra_dirs)
+        self.skills = SkillLibrary(
+            self.store_dir / "skills",
+            extra_skill_dirs=self._discover_skill_dirs(resolved, self.store_dir),
+        )
+        self.context_index = WorkspaceContextIndex(self.workspace, store_dir=self.store_dir)
+        allow_shell = bool(self.tools.get("run_shell") is not None)
+        allow_writes = bool(self.tools.get("write_file") is not None)
+        subagent_runner = self._run_specialist_subagent if self.depth == 0 else None
+        self.tools = build_integrated_toolbelt(
+            workspace=self.workspace,
+            memory=self.memory,
+            skills=self.skills,
+            state_controller=self.state_controller,
+            context_index=self.context_index,
+            subagent_runner=subagent_runner,
+            allow_shell=allow_shell,
+            allow_writes=allow_writes,
+            allow_local_http=self.allow_local_http,
+        )
         return self.workspace
 
     def _run_specialist_subagent(self, goal: str, persona: str | None = None) -> Dict[str, Any]:
@@ -315,6 +426,14 @@ class AgentHarness:
         mem_ctx = self.memory.format_context_block(goal)
         if mem_ctx:
             blocks.append(mem_ctx)
+
+        if getattr(self, "context_index", None) is not None:
+            try:
+                idx_ctx = self.context_index.assemble_context_for_prompt(goal, depth=st.reasoning_depth)
+                if idx_ctx.get("formatted_context"):
+                    blocks.append(idx_ctx["formatted_context"])
+            except Exception:
+                pass
 
         if matched_skills:
             sk_lines = []
@@ -442,7 +561,19 @@ class AgentHarness:
 
                 prev_persona = self.state_controller.state.persona
                 prev_depth = self.state_controller.state.reasoning_depth
-                outcome = self.tools.execute(t_name, t_args, memory=self.memory, context=prev_persona)
+                if t_name == "__parse_error__":
+                    outcome = {
+                        "ok": False,
+                        "result": None,
+                        "error": (
+                            "Your previous reply contained malformed or truncated JSON. "
+                            "Reply with a single valid JSON object {\"thought\": \"...\", \"action\": \"<tool>\", \"arguments\": {...}} "
+                            "or {\"thought\": \"...\", \"action\": \"final\", \"answer\": \"...\"}."
+                        ),
+                        "latency_ms": 0.0,
+                    }
+                else:
+                    outcome = self.tools.execute(t_name, t_args, memory=self.memory, context=prev_persona)
                 new_state = self.state_controller.adapt_after_tool(t_name, outcome["ok"], outcome["error"])
 
                 if t_name == "create_skill" and outcome["ok"] and isinstance(outcome["result"], dict):

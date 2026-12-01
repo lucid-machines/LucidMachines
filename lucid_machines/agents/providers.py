@@ -108,7 +108,7 @@ class ProviderManager:
         *,
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         force_depth: str | None = None,
     ) -> Dict[str, Any]:
         """Run one non-streaming turn across Ollama, OpenAI/OpenRouter, Anthropic, Gemini, or local PyTorch."""
@@ -144,6 +144,7 @@ class ProviderManager:
             return self._call_anthropic(
                 ref.removeprefix("anthropic/"),
                 messages,
+                tools=tools,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -151,6 +152,7 @@ class ProviderManager:
             return self._call_gemini(
                 ref.removeprefix("gemini/"),
                 messages,
+                tools=tools,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -285,8 +287,9 @@ class ProviderManager:
         model: str,
         messages: List[Dict[str, Any]],
         *,
+        tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
     ) -> Dict[str, Any]:
         cfg = self.providers.get("anthropic")
         if not cfg or not cfg.api_key:
@@ -297,13 +300,23 @@ class ProviderManager:
             for m in messages
             if m.get("role") != "system"
         ]
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model,
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "system": "\n\n".join(sys_parts),
             "messages": chat_msgs,
         }
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            ]
         req = urllib.request.Request(
             "https://api.anthropic.com/v1/messages",
             data=json.dumps(payload).encode("utf-8"),
@@ -316,26 +329,45 @@ class ProviderManager:
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        text_blocks = [b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text"]
-        return {"content": "\n".join(text_blocks), "tool_calls": [], "raw": data}
+        blocks = data.get("content") or []
+        text_blocks = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        tool_calls = [
+            {"name": str(b["name"]), "arguments": dict(b.get("input") or {})}
+            for b in blocks
+            if b.get("type") == "tool_use" and b.get("name")
+        ]
+        return {"content": "\n".join(text_blocks), "tool_calls": tool_calls, "raw": data}
 
     def _call_gemini(
         self,
         model: str,
         messages: List[Dict[str, Any]],
         *,
+        tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
     ) -> Dict[str, Any]:
         cfg = self.providers.get("gemini")
         if not cfg or not cfg.api_key:
             raise RuntimeError("Gemini API key is not configured.")
         prompt_text = "\n\n".join(f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in messages)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        payload = {
+        payload: Dict[str, Any] = {
             "contents": [{"parts": [{"text": prompt_text}]}],
             "generationConfig": {"temperature": float(temperature), "maxOutputTokens": int(max_tokens)},
         }
+        if tools:
+            decls = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "parameters": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            ]
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
         req = urllib.request.Request(
             url,
             data=json.dumps(payload).encode("utf-8"),
@@ -345,4 +377,10 @@ class ProviderManager:
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
         parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-        return {"content": "\n".join(p.get("text", "") for p in parts), "tool_calls": [], "raw": data}
+        text_parts = [p.get("text", "") for p in parts if p.get("text")]
+        tool_calls = [
+            {"name": str(p["functionCall"]["name"]), "arguments": dict(p["functionCall"].get("args") or {})}
+            for p in parts
+            if isinstance(p.get("functionCall"), dict) and p["functionCall"].get("name")
+        ]
+        return {"content": "\n".join(text_parts), "tool_calls": tool_calls, "raw": data}

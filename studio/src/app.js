@@ -5036,6 +5036,7 @@
     const [thoughtElapsedSec, setThoughtElapsedSec] = useState(0);
     const thoughtStartRef = useRef(null);
     const [selectedInlineTokenIdx, setSelectedInlineTokenIdx] = useState(null);
+    const [toolsExpanded, setToolsExpanded] = useState(true);
 
     useEffect(() => {
       if (parsedThought && parsedThought.isLiveThinking) {
@@ -5124,6 +5125,72 @@
           )
         )
       ),
+      (
+        (Array.isArray(m.toolEvents) && m.toolEvents.length > 0) ||
+        (Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0) ||
+        (m.contextIndex && m.contextIndex.root_hash)
+      ) && e('div', {
+        className: `ps-thought-accordion reasoning-accordion completed ${toolsExpanded ? 'expanded' : 'collapsed'}`,
+        style: { marginBottom: '8px' }
+      },
+        e('button', {
+          type: 'button',
+          className: 'ps-thought-header reasoning-header',
+          onClick: () => setToolsExpanded(v => !v)
+        },
+          e('div', { className: 'reasoning-header-left' },
+            e('span', { className: 'reasoning-label' }, [
+              renderIcon('notebook', 13, { marginRight: '5px' }),
+              'Agent Tools, Skills & Index'
+            ]),
+            e('span', { className: 'ps-thought-timer reasoning-timer' },
+              [
+                Array.isArray(m.toolEvents) && m.toolEvents.length > 0 ? `${m.toolEvents.length} events` : null,
+                Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0 ? `${m.matchedSkills.length} skills` : null,
+                m.contextIndex && m.contextIndex.root_hash ? `merkle:${String(m.contextIndex.root_hash).slice(0, 8)}` : null
+              ].filter(Boolean).join(' · ')
+            )
+          ),
+          e('div', { className: 'reasoning-header-right' },
+            e('span', { className: 'reasoning-toggle-hint' }, toolsExpanded ? 'Collapse' : 'Inspect'),
+            e('span', { className: `reasoning-chevron ${toolsExpanded ? 'up' : 'down'}` }, renderIcon(toolsExpanded ? 'chevronUp' : 'chevronDown', 11))
+          )
+        ),
+        toolsExpanded && e('div', { className: 'ps-thought-body reasoning-body', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0 && e('div', { style: { fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' } },
+            `Activated skills: ${m.matchedSkills.join(', ')}`
+          ),
+          Array.isArray(m.toolEvents) && m.toolEvents.map((ev, evIdx) => {
+            const evType = ev.type || 'event';
+            const label = evType === 'tool_call'
+              ? `CALL ${ev.tool || ''}`
+              : (evType === 'tool_result'
+                ? `${ev.ok ? 'OK' : 'ERR'} ${ev.tool || ''}`
+                : evType.toUpperCase());
+            const body = evType === 'tool_call'
+              ? JSON.stringify(ev.arguments || {})
+              : (ev.result !== undefined && ev.result !== null
+                ? String(typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result))
+                : (ev.error || ev.thought || ev.message || (Array.isArray(ev.steps) ? ev.steps.join(' | ') : '') || ''));
+            return e('div', {
+              key: evIdx,
+              style: {
+                fontSize: '11px',
+                fontFamily: 'var(--font-mono)',
+                padding: '5px 8px',
+                borderRadius: '6px',
+                background: 'rgba(15, 23, 42, 0.35)',
+                border: `1px solid ${evType === 'tool_result' && !ev.ok ? 'rgba(239, 68, 68, 0.4)' : 'var(--border-color)'}`,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word'
+              }
+            },
+              e('strong', { style: { color: evType === 'tool_result' && !ev.ok ? '#f87171' : 'var(--text-main)', marginRight: '6px' } }, `[${label}]`),
+              e('span', { style: { color: 'var(--text-muted)' } }, body ? body.slice(0, 320) : '')
+            );
+          })
+        )
+      ),
       e('div', { className: 'bubble-text' }, renderFormattedText(parsedThought && parsedThought.hasThought ? parsedThought.cleanText : m.text)),
       msgTokenData && msgTokenData.length > 0 && e('div', { style: { marginTop: '8px' } },
         e('div', { className: 'ps-token-inspector' },
@@ -5173,7 +5240,10 @@
       prev.isGenerating === next.isGenerating &&
       prev.isLastAssistant === next.isLastAssistant &&
       prev.m.telemetry === next.m.telemetry &&
-      prev.m.tokenLogprobs === next.m.tokenLogprobs
+      prev.m.tokenLogprobs === next.m.tokenLogprobs &&
+      prev.m.toolEvents === next.m.toolEvents &&
+      prev.m.matchedSkills === next.m.matchedSkills &&
+      prev.m.contextIndex === next.m.contextIndex
     );
   });
 
@@ -5282,14 +5352,33 @@
     } = props;
     const [chatInput, setChatInput] = useState(() => (chatInputRef && chatInputRef.current) || '');
     const [showSystemDrawer, setShowSystemDrawer] = useState(false);
+    const [composerPopover, setComposerPopover] = useState(null);
     const handleSendMessage = () => {
       const trimmed = chatInput.trim();
       if (!trimmed || isGenerating) return;
       setChatInput('');
+      setComposerPopover(null);
       if (chatInputRef) chatInputRef.current = '';
       onSubmitPrompt(trimmed);
     };
     const isTriuneEngine = /^(triune|junkie|lucid_machines|lucid)/i.test(String(activeModel || ''));
+    const flatWorkspaceFiles = React.useMemo(() => {
+      const files = [];
+      const walk = (nodes) => {
+        if (!Array.isArray(nodes)) return;
+        for (const item of nodes) {
+          const rel = item.rel_path || item.path;
+          if (item.is_dir || item.type === 'dir') {
+            if (Array.isArray(item.children)) walk(item.children);
+          } else if (rel) {
+            files.push(rel);
+          }
+          if (files.length >= 120) return;
+        }
+      };
+      walk(contextBridge && contextBridge.treeEntries);
+      return files;
+    }, [contextBridge && contextBridge.treeEntries]);
     return e('div', { className: 'chat-input-container' },
       contextBridge && e('div', { className: 'ps-context-bridge' },
         e('span', { style: { fontWeight: 700, color: 'var(--text-main)', fontSize: '10.5px', textTransform: 'uppercase', letterSpacing: '0.04em' } }, 'Project Context:'),
@@ -5303,13 +5392,50 @@
           type: 'button',
           className: `ps-context-chip ${contextBridge.attachWorkspace ? 'attached' : ''}`,
           title: contextBridge.attachWorkspace
-            ? `Attached ${contextBridge.activeFilePath} to prompt context (click to detach)`
-            : `Attach active Workspace file ${contextBridge.activeFilePath} to prompt context`,
+            ? `Attached ${contextBridge.activeFilePath} & repo index to prompt context (click to detach)`
+            : `Attach active Workspace file ${contextBridge.activeFilePath} & repo index`,
           onClick: contextBridge.onToggleAttachWorkspace
         }, [
           renderIcon('file', 11),
           contextBridge.activeFilePath.split('/').pop(),
           contextBridge.attachWorkspace ? ' (Attached)' : ' (Attach)'
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.enableTools ? 'attached' : ''}`,
+          title: 'Allow Inference Mode to execute workspace & agent tools (ReAct loop)',
+          onClick: contextBridge.onToggleTools
+        }, [renderIcon('notebook', 11), contextBridge.enableTools ? 'Tools: On' : 'Tools: Off']),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.enableSkills ? 'attached' : ''}`,
+          title: 'Inject matching SKILL.md procedures into Inference prompts',
+          onClick: () => setComposerPopover(p => p === 'skills' ? null : 'skills')
+        }, [
+          renderIcon('library', 11),
+          `Skills (${Array.isArray(contextBridge.availableSkills) ? contextBridge.availableSkills.length : 0})${contextBridge.enableSkills ? ' On' : ''}`
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.length > 0 ? 'attached' : ''}`,
+          title: 'Attach specific workspace files into Inference context',
+          onClick: () => setComposerPopover(p => p === 'files' ? null : 'files')
+        }, [
+          renderIcon('file', 11),
+          `Files (${Array.isArray(contextBridge.attachedFiles) ? contextBridge.attachedFiles.length : 0})`
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.attachWorkspace ? 'attached' : ''}`,
+          title: contextBridge.indexStatus && contextBridge.indexStatus.root_hash
+            ? `Merkle Context Index #${String(contextBridge.indexStatus.root_hash).slice(0, 8)} (${contextBridge.indexStatus.file_count || 0} files) — click to sync`
+            : 'Sync Content-Hashed Merkle-AST Workspace Index',
+          onClick: contextBridge.onSyncIndex
+        }, [
+          renderIcon('refresh', 11),
+          contextBridge.indexStatus && contextBridge.indexStatus.root_hash
+            ? `Index #${String(contextBridge.indexStatus.root_hash).slice(0, 6)}`
+            : 'Index'
         ]),
         contextBridge.activeConfigName && e('button', {
           type: 'button',
@@ -5334,6 +5460,78 @@
           title: 'Open Visual DAG / Architecture Composer',
           onClick: () => contextBridge.onJumpTab && contextBridge.onJumpTab('nodegraph')
         }, [renderIcon('nodes', 11), 'DAG'])
+      ),
+      contextBridge && composerPopover === 'files' && e('div', {
+        style: {
+          padding: '8px 10px',
+          marginBottom: '6px',
+          borderRadius: '8px',
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-color)',
+          maxHeight: '165px',
+          overflowY: 'auto'
+        }
+      },
+        e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+          e('span', { style: { fontSize: '11px', fontWeight: 700, color: 'var(--text-main)' } }, 'Attach Workspace Files to Prompt'),
+          e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 6px', fontSize: '10.5px' }, onClick: () => setComposerPopover(null) }, 'Close')
+        ),
+        flatWorkspaceFiles.length === 0
+          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No files loaded yet. Click Workspace tab or Sync Index.')
+          : e('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
+              flatWorkspaceFiles.map(fpath => {
+                const selected = Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.includes(fpath);
+                return e('button', {
+                  key: fpath,
+                  type: 'button',
+                  className: `ps-context-chip ${selected ? 'attached' : ''}`,
+                  style: { fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
+                  onClick: () => contextBridge.onToggleAttachFile && contextBridge.onToggleAttachFile(fpath)
+                }, `${selected ? '[x] ' : '+ '}${fpath}`);
+              })
+            )
+      ),
+      contextBridge && composerPopover === 'skills' && e('div', {
+        style: {
+          padding: '8px 10px',
+          marginBottom: '6px',
+          borderRadius: '8px',
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-color)',
+          maxHeight: '165px',
+          overflowY: 'auto'
+        }
+      },
+        e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+          e('span', { style: { fontSize: '11px', fontWeight: 700, color: 'var(--text-main)' } }, 'Workspace Procedural Skills'),
+          e('div', { style: { display: 'flex', gap: '6px' } },
+            e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 7px', fontSize: '10.5px' }, onClick: contextBridge.onToggleSkills }, contextBridge.enableSkills ? 'Disable Auto-Match' : 'Enable Auto-Match'),
+            e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 6px', fontSize: '10.5px' }, onClick: () => setComposerPopover(null) }, 'Close')
+          )
+        ),
+        (!Array.isArray(contextBridge.availableSkills) || contextBridge.availableSkills.length === 0)
+          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No skills discovered in workspace (.agent/skills or checkpoints/agent_harness/skills).')
+          : e('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              contextBridge.availableSkills.map(sk => e('div', {
+                key: sk.slug || sk.name,
+                style: { fontSize: '11px', display: 'flex', justifyContent: 'space-between', gap: '8px', padding: '3px 6px', borderRadius: '4px', background: 'rgba(15, 23, 42, 0.25)' }
+              },
+                e('strong', { style: { fontFamily: 'var(--font-mono)', color: 'var(--text-main)' } }, sk.slug || sk.name),
+                e('span', { style: { color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, sk.description || '')
+              ))
+            )
+      ),
+      contextBridge && Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.length > 0 && e('div', {
+        style: { display: 'flex', flexWrap: 'wrap', gap: '5px', marginBottom: '6px' }
+      },
+        contextBridge.attachedFiles.map(fp => e('button', {
+          key: fp,
+          type: 'button',
+          className: 'ps-context-chip attached',
+          style: { fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
+          title: `Remove ${fp} from prompt`,
+          onClick: () => contextBridge.onToggleAttachFile && contextBridge.onToggleAttachFile(fp)
+        }, `${fp} [x]`))
       ),
       showSystemDrawer && e('div', {
         style: {
@@ -5772,6 +5970,24 @@
     const [dagRightWidth, setDagRightWidth] = usePersistentSplit('lucid_machines.split.dagRight', 380, 260, 640);
     const [notebookCodeHeight, setNotebookCodeHeight] = usePersistentSplit('lucid_machines.split.notebookCode', 240, 120, 520);
     const [attachWorkspaceToChat, setAttachWorkspaceToChat] = useState(true);
+    const [chatEnableTools, setChatEnableTools] = useState(() => {
+      try { return window.localStorage.getItem('lucid_machines.chat.enableTools') === 'true'; } catch (_) { return false; }
+    });
+    const [chatEnableSkills, setChatEnableSkills] = useState(() => {
+      try {
+        const v = window.localStorage.getItem('lucid_machines.chat.enableSkills');
+        return v === null ? true : v === 'true';
+      } catch (_) { return true; }
+    });
+    const [chatAttachedFiles, setChatAttachedFiles] = useState([]);
+    const [chatAvailableSkills, setChatAvailableSkills] = useState([]);
+    const [wsIndexStatus, setWsIndexStatus] = useState(null);
+    useEffect(() => {
+      try { window.localStorage.setItem('lucid_machines.chat.enableTools', String(Boolean(chatEnableTools))); } catch (_) {}
+    }, [chatEnableTools]);
+    useEffect(() => {
+      try { window.localStorage.setItem('lucid_machines.chat.enableSkills', String(Boolean(chatEnableSkills))); } catch (_) {}
+    }, [chatEnableSkills]);
     const [effectsLevel, setEffectsLevel] = useState(() => {
       try {
         const stored = window.localStorage.getItem('lucid_machines.studio.effectsLevel');
@@ -6102,12 +6318,47 @@
       } catch (_) {}
     };
 
+    const fetchChatSkills = async () => {
+      try {
+        const res = await apiFetch('/v1/agents/skills');
+        if (res.ok) {
+          const data = await res.json();
+          setChatAvailableSkills(Array.isArray(data.skills) ? data.skills : []);
+        }
+      } catch (_) {}
+    };
+
+    const fetchWorkspaceIndexStatus = async () => {
+      try {
+        const res = await apiFetch('/v1/workspace/index/status');
+        if (res.ok) {
+          const st = await res.json();
+          setWsIndexStatus(st);
+        }
+      } catch (_) {}
+    };
+
+    const handleSyncWorkspaceIndex = async () => {
+      try {
+        const res = await apiFetch('/v1/workspace/index/sync', { method: 'POST' });
+        if (res.ok) {
+          const st = await res.json();
+          setWsIndexStatus(st);
+          showToast(`Indexed ${st.file_count || 0} files (#${String(st.root_hash || '').slice(0, 8)})`);
+        }
+      } catch (err) {
+        showToast(`Index sync error: ${err.message}`);
+      }
+    };
+
     const refreshWorkspaceState = async () => {
       // Load workspace tree + state first without blocking behind slow git status calls
       try {
-        const [stRes, treeRes] = await Promise.all([
+        const [stRes, treeRes, skRes, idxRes] = await Promise.all([
           apiFetch('/v1/workspace/state'),
-          apiFetch('/v1/workspace/tree?depth=2')
+          apiFetch('/v1/workspace/tree?depth=2'),
+          apiFetch('/v1/agents/skills'),
+          apiFetch('/v1/workspace/index/status')
         ]);
         if (stRes.ok) {
           const st = await stRes.json();
@@ -6118,6 +6369,14 @@
         if (treeRes.ok) {
           const tr = await treeRes.json();
           setWsTreeEntries(Array.isArray(tr.entries) ? tr.entries : []);
+        }
+        if (skRes.ok) {
+          const skData = await skRes.json();
+          setChatAvailableSkills(Array.isArray(skData.skills) ? skData.skills : []);
+        }
+        if (idxRes.ok) {
+          const idxData = await idxRes.json();
+          setWsIndexStatus(idxData);
         }
       } catch (_) {}
       try {
@@ -6135,6 +6394,10 @@
         }
       } catch (_) {}
     };
+
+    useEffect(() => {
+      refreshWorkspaceState();
+    }, []);
 
     const handleWorkspaceOpenFolder = async (folderPath = null) => {
       const target = (folderPath !== null ? folderPath : wsFolderInput).trim();
@@ -6402,6 +6665,7 @@
           signal: controller.signal,
           body: JSON.stringify({
             goal,
+            model: activeModel,
             mode: wsAgentMode,
             autonomy: wsAgentAutonomy,
             active_file: wsAgentContextFile || wsActiveTabPath || null,
@@ -6415,27 +6679,34 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let touchedWorkspace = false;
+        const processLoopLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) return;
+          const rawPayload = trimmed.slice(5).trim();
+          if (!rawPayload || rawPayload === '[DONE]') return;
+          let evObj;
+          try { evObj = JSON.parse(rawPayload); } catch (_) { return; }
+          if (evObj.run_id) setWsLoopRunId(evObj.run_id);
+          if (evObj.type === 'approval_required' && evObj.action_id) {
+            setWsPendingApprovals(prev => ({ ...prev, [evObj.action_id]: 'pending' }));
+          }
+          if (evObj.type === 'tool_result' && evObj.ok && ['write_file', 'edit_file', 'patch_file', 'delete_file', 'create_skill'].includes(evObj.tool)) {
+            touchedWorkspace = true;
+          }
+          setWsLoopEvents(prev => [...prev, { ...evObj, _uid: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }]);
+        };
         while (true) {
           const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
+          buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+          const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:')) continue;
-            const rawPayload = trimmed.slice(5).trim();
-            if (!rawPayload || rawPayload === '[DONE]') continue;
-            let evObj;
-            try { evObj = JSON.parse(rawPayload); } catch (_) { continue; }
-            if (evObj.run_id) setWsLoopRunId(evObj.run_id);
-            if (evObj.type === 'approval_required' && evObj.action_id) {
-              setWsPendingApprovals(prev => ({ ...prev, [evObj.action_id]: 'pending' }));
-            }
-            setWsLoopEvents(prev => [...prev, { ...evObj, _uid: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }]);
-          }
+          for (const line of lines) processLoopLine(line);
+          if (done) break;
         }
+        if (buffer) processLoopLine(buffer);
         await refreshWorkspaceState();
+        if (touchedWorkspace) fetchWorkspaceIndexStatus();
       } catch (err) {
         if (err.name !== 'AbortError') {
           setWsLoopEvents(prev => [...prev, { type: 'error', error: err.message || 'Loop stream error', _uid: `err-${Date.now()}` }]);
@@ -7058,8 +7329,8 @@
       try {
         const endpoint = agentMode === 'orchestrate' ? '/v1/agents/orchestrate' : '/v1/agents/run';
         const payload = agentMode === 'orchestrate'
-          ? { goal, personas: ['architect', 'researcher', 'reviewer'], mode: 'sequential', max_steps: 6, allow_writes: false }
-          : { goal, persona: agentPersona, reasoning_depth: agentDepth, max_steps: 8, allow_writes: false };
+          ? { goal, model: activeModel, personas: ['architect', 'researcher', 'reviewer'], mode: 'pipeline', max_steps: 6, allow_writes: false }
+          : { goal, model: activeModel, persona: agentPersona, reasoning_depth: agentDepth, max_steps: 8, allow_writes: false };
         const res = await apiFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -12111,11 +12382,19 @@
             route: route,
             session_id: activeSessionId,
             workspace_context: buildWorkspaceContextPayload(),
+            enable_tools: Boolean(chatEnableTools),
+            enable_skills: Boolean(chatEnableSkills),
+            workspace_path: wsRoot || undefined,
+            attached_files: chatAttachedFiles.length > 0 ? chatAttachedFiles : undefined,
+            use_workspace_index: Boolean(attachWorkspaceToChat),
             stream: true
           })
         });
         let data = {};
         let streamTelemetry = null;
+        let streamedToolEvents = [];
+        let streamedMatchedSkills = null;
+        let streamedContextIndex = null;
         if (response.headers.get('content-type')?.includes('text/event-stream')) {
           if (!response.ok || !response.body) {
             const rawText = await response.text().catch(() => '');
@@ -12128,6 +12407,7 @@
             id: streamedMessageId,
             sender: streamingSender,
             text: '',
+            toolEvents: [],
             time: new Date().toLocaleTimeString(),
             isAssistant: true
           }]);
@@ -12143,8 +12423,9 @@
             if (streamRafId) return;
             streamRafId = requestAnimationFrame(() => {
               streamRafId = null;
+              const eventsSnap = streamedToolEvents.length > 0 ? [...streamedToolEvents] : undefined;
               setMessages(prev => prev.map(message => message.id === streamedMessageId
-                ? { ...message, text: streamedText }
+                ? { ...message, text: streamedText, toolEvents: eventsSnap, matchedSkills: streamedMatchedSkills, contextIndex: streamedContextIndex }
                 : message));
             });
           };
@@ -12154,8 +12435,9 @@
               cancelAnimationFrame(streamRafId);
               streamRafId = null;
             }
+            const eventsSnap = streamedToolEvents.length > 0 ? [...streamedToolEvents] : undefined;
             setMessages(prev => prev.map(message => message.id === streamedMessageId
-              ? { ...message, text: streamedText }
+              ? { ...message, text: streamedText, toolEvents: eventsSnap, matchedSkills: streamedMatchedSkills, contextIndex: streamedContextIndex }
               : message));
           };
 
@@ -12170,7 +12452,13 @@
             }
             let chunk;
             try { chunk = JSON.parse(payload); } catch (_) { return; }
-            if (chunk.error?.message) throw new Error(chunk.error.message);
+            if (chunk.error?.message && !chunk.triune_event) throw new Error(chunk.error.message);
+            if (chunk.triune_event) {
+              streamedToolEvents = [...streamedToolEvents, chunk.triune_event];
+              scheduleBatchedRender();
+            }
+            if (Array.isArray(chunk.matched_skills)) streamedMatchedSkills = chunk.matched_skills;
+            if (chunk.context_index) streamedContextIndex = chunk.context_index;
             const choice = chunk.choices?.[0];
             if (choice?.delta?.content !== undefined) {
               if (streamFirstTokenMs === null && String(choice.delta.content).length > 0) {
@@ -12210,6 +12498,9 @@
             throw new Error('The inference stream ended before the backend completed the response.');
           data = {
             choices: [{ message: { content: streamedText } }],
+            tool_events: streamedToolEvents.length > 0 ? streamedToolEvents : undefined,
+            matched_skills: streamedMatchedSkills || undefined,
+            context_index: streamedContextIndex || undefined,
             telemetry: {
               ...(streamTelemetry || { route: route.toUpperCase(), latency_ms: Math.round(performance.now() - requestStartedAt) }),
               client_ttft_ms: streamFirstTokenMs
@@ -12243,6 +12534,9 @@
             text: reply,
             time: new Date().toLocaleTimeString(),
             isAssistant: true,
+            toolEvents: Array.isArray(data.tool_events) && data.tool_events.length > 0 ? data.tool_events : undefined,
+            matchedSkills: Array.isArray(data.matched_skills) && data.matched_skills.length > 0 ? data.matched_skills : undefined,
+            contextIndex: data.context_index || undefined,
             tokenLogprobs: tele.token_logprobs || null,
             telemetry: {
               route: isExternal ? 'CLOUD API' : (tele.route || route.toUpperCase()),
@@ -14474,6 +14768,16 @@
                         activeFilePath: wsActiveTabPath,
                         attachWorkspace: attachWorkspaceToChat,
                         onToggleAttachWorkspace: () => setAttachWorkspaceToChat(p => !p),
+                        enableTools: chatEnableTools,
+                        onToggleTools: () => setChatEnableTools(v => !v),
+                        enableSkills: chatEnableSkills,
+                        onToggleSkills: () => setChatEnableSkills(v => !v),
+                        availableSkills: chatAvailableSkills,
+                        attachedFiles: chatAttachedFiles,
+                        onToggleAttachFile: (fp) => setChatAttachedFiles(prev => prev.includes(fp) ? prev.filter(x => x !== fp) : [...prev, fp]),
+                        treeEntries: wsTreeEntries,
+                        indexStatus: wsIndexStatus,
+                        onSyncIndex: handleSyncWorkspaceIndex,
                         activeConfigName: selectedConfigName,
                         activeDataset,
                         isTraining,
@@ -15491,6 +15795,11 @@
                             : (evType === 'approval_required' || evType === 'compaction' ? 'warn' : (evType === 'done' || evType === 'reflection' ? 'ok' : ''));
                           const isThoughtOpen = Boolean(wsLoopThoughtsOpen[evItem._uid || idx]);
                           const approvalStatus = evItem.action_id ? wsPendingApprovals[evItem.action_id] : null;
+                          const rawResult = evItem.result !== undefined && evItem.result !== null ? evItem.result : evItem.result_preview;
+                          const resultText = rawResult !== undefined && rawResult !== null
+                            ? (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult, null, 2))
+                            : '';
+                          const answerText = evItem.answer || evItem.final_answer || '';
                           return e('div', { key: evItem._uid || idx, className: `ps-ide-trace-card ${cardCls}` },
                             e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
                               e('strong', { style: { fontFamily: 'var(--font-mono)', fontSize: '11px', textTransform: 'uppercase' } },
@@ -15504,10 +15813,17 @@
                               }, isThoughtOpen ? 'Hide Thought' : 'Thought')
                             ),
                             evItem.thought && isThoughtOpen && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, evItem.thought),
+                            Array.isArray(evItem.steps) && evItem.steps.length > 0 && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono)' } },
+                              evItem.steps.map((st, sIdx) => `${sIdx + 1}. ${st}`).join('\n')
+                            ),
                             evItem.tool && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '11px' } }, `Tool: ${evItem.tool}`),
-                            evItem.result_preview && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(evItem.result_preview).slice(0, 260)),
+                            evItem.arguments && Object.keys(evItem.arguments).length > 0 && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, JSON.stringify(evItem.arguments).slice(0, 260)),
+                            resultText && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, resultText.slice(0, 400)),
+                            evItem.message && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, evItem.message),
+                            evItem.command && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, `$ ${evItem.command}`),
+                            evItem.diff && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(evItem.diff).slice(0, 320)),
                             evItem.summary && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, evItem.summary),
-                            evItem.final_answer && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, evItem.final_answer),
+                            answerText && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, answerText),
                             evItem.error && e('div', { style: { fontSize: '11.5px', color: 'var(--accent-terracotta)' } }, evItem.error),
                             evType === 'approval_required' && evItem.action_id && e('div', { className: 'ps-ide-approval-bar' },
                               e('span', { style: { fontSize: '11px', fontWeight: 600 } }, `Approval needed: ${evItem.tool || evItem.action_id}`),

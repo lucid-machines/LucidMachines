@@ -40,7 +40,7 @@ export function SystemDrawing({ type }: { type: number }) {
             className="drawing-mono"
             fontSize={i === 0 ? "8" : "9"}
             fill="currentColor"
-            opacity={i < 2 ? 1 : 0.4}
+            opacity={i < 2 ? 1 : 0.8}
           >
             {text}
           </text>
@@ -81,7 +81,7 @@ export function SystemDrawing({ type }: { type: number }) {
           className="drawing-mono"
           fontSize="8"
           fill="white"
-          opacity=".6"
+          opacity=".88"
         >
           GATED LINEAR
         </text>
@@ -103,7 +103,7 @@ export function SystemDrawing({ type }: { type: number }) {
           className="drawing-mono"
           fontSize="8"
           fill="currentColor"
-          opacity=".6"
+          opacity=".85"
         >
           SPARSE MoE
         </text>
@@ -189,7 +189,7 @@ export function SystemDrawing({ type }: { type: number }) {
           className="drawing-mono"
           fontSize="8"
           fill="white"
-          opacity=".6"
+          opacity=".88"
         >
           COMPUTE
         </text>
@@ -200,7 +200,7 @@ export function SystemDrawing({ type }: { type: number }) {
           className="drawing-mono"
           fontSize="9"
           fill="currentColor"
-          opacity=".6"
+          opacity=".85"
         >
           PREFETCH
         </text>

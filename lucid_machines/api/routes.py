@@ -3306,6 +3306,14 @@ if HAS_FASTAPI:
         session_id: Optional[str] = None
         user: Optional[str] = None
         workspace_context: Optional[Dict[str, Any]] = None
+        enable_tools: bool = False
+        enable_skills: bool = False
+        workspace_path: Optional[str] = None
+        autonomy: str = "autonomous_sandbox"
+        max_steps: int = Field(default=8, ge=1, le=25)
+        allowed_tools: Optional[List[str]] = None
+        attached_files: Optional[List[str]] = None
+        use_workspace_index: bool = True
 
     class DAGExecuteRequest(BaseModel):
         nodes: List[Dict[str, Any]]
@@ -3607,9 +3615,18 @@ if HAS_FASTAPI:
             },
         }
 
-    def _build_chat_response(content: str, model: str, route: str, latency_ms: float) -> Dict[str, Any]:
+    def _build_chat_response(
+        content: str,
+        model: str,
+        route: str,
+        latency_ms: float,
+        *,
+        tool_events: Optional[List[Dict[str, Any]]] = None,
+        matched_skills: Optional[List[str]] = None,
+        context_index: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         toks = len(content.split())
-        return {
+        payload: Dict[str, Any] = {
             "id": f"chatcmpl-{int(time.time())}",
             "object": "chat.completion",
             "model": model,
@@ -3628,6 +3645,55 @@ if HAS_FASTAPI:
                 "vram_gb": 0.0,
             },
         }
+        if tool_events:
+            payload["tool_events"] = tool_events
+        if matched_skills:
+            payload["matched_skills"] = matched_skills
+        if context_index:
+            payload["context_index"] = context_index
+        return payload
+
+    def _resolve_chat_workspace_root(req_workspace_path: Optional[str]) -> Path:
+        from .workspace_routes import _is_forbidden_workspace_root, workspace_manager
+
+        raw = str(req_workspace_path or "").strip()
+        if raw and "\x00" not in raw and not raw.startswith(("\\\\", "//")):
+            try:
+                cand = Path(raw).expanduser().resolve(strict=True)
+                if cand.is_dir() and not _is_forbidden_workspace_root(cand):
+                    return cand
+            except OSError:
+                pass
+        return workspace_manager.root
+
+    def _read_attached_workspace_files(ws_root: Path, attached_files: Optional[List[str]]) -> str:
+        if not attached_files:
+            return ""
+        from lucid_machines.agents.tools import _is_protected_workspace_path, _resolve_workspace_path
+
+        chunks: List[str] = []
+        root_resolved = ws_root.resolve(strict=False)
+        for rel in attached_files[:6]:
+            clean_rel = str(rel or "").strip()
+            if not clean_rel:
+                continue
+            try:
+                target = _resolve_workspace_path(root_resolved, clean_rel)
+                if _is_protected_workspace_path(root_resolved, target):
+                    continue
+                if not target.is_file():
+                    continue
+                raw_bytes = target.read_bytes()[:65536]
+                if b"\x00" in raw_bytes[:4096]:
+                    continue
+                text = raw_bytes.decode("utf-8", errors="replace")[:6000]
+                rel_disp = str(target.relative_to(root_resolved)).replace("\\", "/")
+                chunks.append(f"File: {rel_disp}\n```\n{text}\n```")
+            except Exception:
+                continue
+        if not chunks:
+            return ""
+        return "[Attached Workspace Files]\n" + "\n\n".join(chunks)
 
     def _format_workspace_context(ws_ctx: Optional[Dict[str, Any]]) -> str:
         if not isinstance(ws_ctx, dict) or not ws_ctx:
@@ -3656,10 +3722,228 @@ if HAS_FASTAPI:
         return "[Workspace Context]\n" + "\n".join(parts)
 
     @router.post("/v1/chat/completions")
-    async def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
+    async def chat_completions(req: ChatCompletionRequest) -> Any:
         """Real PyTorch engine or BYOK frontier provider chat completion response."""
         user_prompt = req.messages[-1].get("content", "") if req.messages else ""
         ws_context_text = _format_workspace_context(req.workspace_context)
+        ws_root: Optional[Path] = None
+        if req.attached_files or req.enable_tools or req.enable_skills or req.workspace_path:
+            ws_root = _resolve_chat_workspace_root(req.workspace_path)
+        attached_text = _read_attached_workspace_files(ws_root, req.attached_files) if ws_root else ""
+        if attached_text:
+            ws_context_text = f"{ws_context_text}\n\n{attached_text}".strip() if ws_context_text else attached_text
+
+        matched_skill_names: List[str] = []
+        context_index_meta: Optional[Dict[str, Any]] = None
+        if req.enable_skills and not req.enable_tools and ws_root is not None:
+            try:
+                from lucid_machines.agents import AgentHarness
+
+                ephemeral = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+                matched = ephemeral.skills.match_skills(user_prompt, top_k=3)
+                if matched:
+                    matched_skill_names = [s.slug for s in matched]
+                    skill_lines = [
+                        f"- {s.name} (`{s.slug}`): {s.description}\n  {s.instructions[:1200]}"
+                        for s in matched
+                    ]
+                    skill_block = "[Matched Skills]\n" + "\n".join(skill_lines)
+                    ws_context_text = f"{skill_block}\n\n{ws_context_text}".strip() if ws_context_text else skill_block
+            except Exception:
+                pass
+
+        if req.use_workspace_index and not req.enable_tools and (ws_root is not None or req.workspace_context):
+            try:
+                from lucid_machines.agents.context_index import WorkspaceContextIndex
+
+                idx_root = ws_root or _resolve_chat_workspace_root(None)
+                tier_depth = str(req.route or "").strip().lower()
+                if tier_depth not in {"reflex", "limbic", "cortex"}:
+                    tier_depth = "limbic"
+                idx_res = await asyncio.to_thread(
+                    WorkspaceContextIndex(idx_root).assemble_context_for_prompt,
+                    user_prompt,
+                    depth=tier_depth,
+                    attached_files=req.attached_files,
+                )
+                fmt_ctx = str(idx_res.get("formatted_context") or "").strip()
+                if fmt_ctx:
+                    ws_context_text = f"{ws_context_text}\n\n{fmt_ctx}".strip() if ws_context_text else fmt_ctx
+                context_index_meta = {
+                    "root_hash": idx_res.get("root_hash"),
+                    "hits_count": len(idx_res.get("hits") or []),
+                }
+            except Exception:
+                pass
+
+        if req.enable_tools:
+            from lucid_machines.agents import AgentHarness
+            from lucid_machines.agents.loops import run_agent_loop
+            from .workspace_routes import workspace_manager
+
+            assert ws_root is not None
+            raw_m = str(req.model or "").strip()
+            low_m = raw_m.lower()
+            model_alias = {
+                "openai": "gpt-4o-mini",
+                "anthropic": "claude-3-5-sonnet-latest",
+                "google": "gemini-3.8-flash",
+                "gemini": "gemini-3.8-flash",
+            }.get(low_m, raw_m)
+
+            chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, model_alias)
+            harness = AgentHarness(
+                workspace=ws_root,
+                model=chosen_model,
+                allow_shell=False,
+                allow_writes=True,
+                completion_fn=local_completion,
+            )
+            if not req.enable_skills:
+                harness.skills._skills = {}
+
+            prior_turns = [
+                f"{(m.get('role') or 'user').strip().capitalize()}: {str(m.get('content') or '').strip()}"
+                for m in (req.messages[:-1] if req.messages else [])[-6:]
+                if str(m.get("content") or "").strip()
+            ]
+            goal_parts: List[str] = []
+            if ws_context_text:
+                goal_parts.append(ws_context_text)
+            if prior_turns:
+                goal_parts.append("[Conversation Context]\n" + "\n".join(prior_turns))
+            goal_parts.append(user_prompt)
+            agent_goal = "\n\n".join(p for p in goal_parts if p).strip() or user_prompt
+
+            if req.stream:
+                loop = asyncio.get_running_loop()
+                ev_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+                run_id = f"chat-agent-{uuid.uuid4().hex[:10]}"
+                cancel_ev = workspace_manager.loop_manager.register_run(run_id, "react", agent_goal)
+
+                def _emit_chat_agent(ev: Dict[str, Any]) -> None:
+                    loop.call_soon_threadsafe(ev_queue.put_nowait, ev)
+
+                def _agent_worker() -> None:
+                    try:
+                        run_agent_loop(
+                            harness=harness,
+                            goal=agent_goal,
+                            mode="react",
+                            autonomy=req.autonomy or "autonomous_sandbox",
+                            active_file=(req.attached_files[0] if req.attached_files else None),
+                            max_steps=req.max_steps,
+                            run_id=run_id,
+                            emit=_emit_chat_agent,
+                            cancel_event=cancel_ev,
+                            approval_manager=workspace_manager.loop_manager.approvals,
+                            allowed_tools=req.allowed_tools,
+                        )
+                    except Exception as exc:
+                        _emit_chat_agent({"type": "error", "message": str(exc)})
+                    finally:
+                        workspace_manager.loop_manager.mark_finished(run_id)
+                        loop.call_soon_threadsafe(ev_queue.put_nowait, None)
+
+                threading.Thread(target=_agent_worker, daemon=True, name=f"ChatAgent-{run_id}").start()
+
+                async def _chat_agent_sse():
+                    t0_agent = time.perf_counter()
+                    final_answer = ""
+                    yield ": triune chat agent connected\n\n"
+                    try:
+                        while True:
+                            try:
+                                ev = await asyncio.wait_for(ev_queue.get(), timeout=15.0)
+                            except asyncio.TimeoutError:
+                                yield ": keep-alive\n\n"
+                                continue
+                            if ev is None:
+                                break
+                            ev_type = ev.get("type")
+                            if ev_type == "done":
+                                final_answer = str(ev.get("answer") or ev.get("final_answer") or final_answer)
+                            elif ev_type == "error":
+                                err_chunk = {
+                                    "id": "chatcmpl-triune",
+                                    "object": "chat.completion.chunk",
+                                    "model": req.model,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                    "triune_event": ev,
+                                    "error": {"message": str(ev.get("message") or "Agent execution failed")},
+                                }
+                                yield f"data: {json.dumps(err_chunk, ensure_ascii=False, default=str)}\n\n"
+                                continue
+                            event_chunk = {
+                                "id": "chatcmpl-triune",
+                                "object": "chat.completion.chunk",
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                "triune_event": ev,
+                            }
+                            yield f"data: {json.dumps(event_chunk, ensure_ascii=False, default=str)}\n\n"
+
+                        if final_answer:
+                            text_chunk = {
+                                "id": "chatcmpl-triune",
+                                "object": "chat.completion.chunk",
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {"content": final_answer}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(text_chunk, ensure_ascii=False)}\n\n"
+                        dt_ms = round((time.perf_counter() - t0_agent) * 1000.0, 1)
+                        toks = len(final_answer.split())
+                        stop_chunk = {
+                            "id": "chatcmpl-triune",
+                            "object": "chat.completion.chunk",
+                            "model": req.model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "telemetry": {
+                                "route": "AGENT",
+                                "latency_ms": dt_ms,
+                                "tokens_per_sec": int(toks / max(0.001, dt_ms / 1000.0)),
+                                "tokens_count": toks,
+                                "vram_gb": 0.0,
+                            },
+                        }
+                        yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    finally:
+                        cancel_ev.set()
+
+                return StreamingResponse(
+                    _chat_agent_sse(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+            collected: List[Dict[str, Any]] = []
+            t0_agent = time.perf_counter()
+            res_loop = await asyncio.to_thread(
+                run_agent_loop,
+                harness=harness,
+                goal=agent_goal,
+                mode="react",
+                autonomy=req.autonomy or "autonomous_sandbox",
+                active_file=(req.attached_files[0] if req.attached_files else None),
+                max_steps=req.max_steps,
+                emit=collected.append,
+                approval_manager=workspace_manager.loop_manager.approvals,
+                allowed_tools=req.allowed_tools,
+            )
+            dt_ms = round((time.perf_counter() - t0_agent) * 1000.0, 1)
+            if res_loop.get("error"):
+                raise HTTPException(status_code=502, detail=str(res_loop["error"]))
+            answer_txt = str(res_loop.get("answer") or "")
+            return _build_chat_response(
+                answer_txt,
+                req.model,
+                "AGENT",
+                dt_ms,
+                tool_events=collected,
+                matched_skills=matched_skill_names or None,
+            )
+
         byok_messages = list(req.messages or [])
         if ws_context_text:
             byok_messages = [{"role": "system", "content": ws_context_text}] + byok_messages
@@ -3710,7 +3994,14 @@ if HAS_FASTAPI:
                     max_tokens=req.max_tokens,
                 )
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "GPT-4o", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "GPT-4o",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(status_code=502, detail=f"OpenAI request failed: {_byok_error_message(e)}") from e
 
@@ -3733,7 +4024,14 @@ if HAS_FASTAPI:
                     max_tokens=req.max_tokens,
                 )
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "CLAUDE-3.5", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "CLAUDE-3.5",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(
                     status_code=502, detail=f"Anthropic request failed: {_byok_error_message(e)}"
@@ -3773,7 +4071,14 @@ if HAS_FASTAPI:
                     else:
                         raise
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "GEMINI", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "GEMINI",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(
                     status_code=502, detail=f"Google Gemini request failed: {_byok_error_message(e)}"
@@ -7243,6 +7548,13 @@ if HAS_FASTAPI:
         default_depth: str = "limbic"
         temperature: float = 0.35
 
+    class AgentSkillCreateRequest(BaseModel):
+        name: str
+        description: str
+        instructions: str = ""
+        triggers: Optional[List[str]] = None
+        helper_code: Optional[str] = None
+
     class TokenizeRequest(BaseModel):
         text: str
 
@@ -8854,6 +9166,55 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         st = ctrl.shift(persona=req.name, reasoning_depth=req.default_depth)
         return {"status": "success", "state": {"persona": st.persona, "reasoning_depth": st.reasoning_depth}}
 
+    @router.get("/v1/agents/skills")
+    async def list_agent_skills(workspace_path: Optional[str] = None) -> Dict[str, Any]:
+        """List all skills available in the active workspace."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(workspace_path)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        return {"status": "success", "workspace": str(ws_root), "skills": harness.skills.summarize_catalog()}
+
+    @router.get("/v1/agents/skills/{slug}")
+    async def get_agent_skill_detail(slug: str, workspace_path: Optional[str] = None) -> Any:
+        """Return full instructions and helper code for a skill slug."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(workspace_path)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        skill = harness.skills.get(slug)
+        if skill is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found.")
+        return {"status": "success", "skill": skill.to_dict()}
+
+    @router.post("/v1/agents/skills")
+    async def upsert_agent_skill(req: AgentSkillCreateRequest) -> Dict[str, Any]:
+        """Create or update a procedural skill inside the active workspace."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(None)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        skill = harness.skills.create_skill(
+            name=req.name,
+            description=req.description,
+            instructions=req.instructions,
+            triggers=req.triggers,
+            helper_code=req.helper_code,
+        )
+        return {"status": "success", "skill": skill.to_dict()}
+
+    @router.delete("/v1/agents/skills/{slug}")
+    async def delete_agent_skill(slug: str) -> Dict[str, Any]:
+        """Delete a skill from the active workspace skill library."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(None)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        deleted = harness.skills.delete_skill(slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found.")
+        return {"status": "success", "deleted": True, "slug": slug}
+
     _EXTERNAL_AGENT_MODEL_PREFIXES = (
         "ollama:",
         "gpt-",
@@ -8956,7 +9317,9 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Resolve agent model references across external providers and local Triune/Junkie runtimes."""
 
         def _local_pt_completion(messages, **_kwargs):
-            recent = messages[-6:] if messages else []
+            recent = (
+                [messages[0], *messages[-5:]] if len(messages) > 6 else list(messages)
+            ) if messages else []
             prompt_txt = "\n\n".join(
                 f"{m.get('role', 'user')}: {m.get('content', '')}" for m in recent
             ).strip() or "Hello"

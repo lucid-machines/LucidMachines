@@ -19,13 +19,20 @@ from typing import Any, NoReturn
 from lucid_machines.cli_ui import (
     ensure_utf8_stdio,
     is_tty,
+    render_approval_prompt_panel,
     render_banner,
+    render_diff_panel,
     render_help_overview,
     render_kv_panel,
+    render_markdown,
     render_notice,
+    render_plan_panel,
     render_rule,
     render_table,
     render_telemetry_bar,
+    render_tool_call_card,
+    render_tool_result_card,
+    render_workspace_header,
     resolve_cli_prog,
     route_badge_ansi,
     status_spinner,
@@ -390,6 +397,19 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Initial exit depth routing (default: auto)",
     )
     chat_parser.add_argument("--device", default=None, help="Target device (cuda / cpu)")
+    chat_parser.add_argument("--tools", action="store_true", help="Enable autonomous workspace & agent tools")
+    chat_parser.add_argument("--skills", action="store_true", help="Enable procedural SKILL.md matching")
+    chat_parser.add_argument("--workspace", default=".", help="Workspace root directory for tools/skills/index")
+    chat_parser.add_argument("--attach", action="append", default=None, help="Attach relative workspace file (repeatable)")
+    chat_parser.add_argument("--session-id", default=None, help="Persist chat session under this ID")
+    chat_parser.add_argument("--resume", default=None, help="Resume saved chat session ID from checkpoints/chat_sessions.json")
+    chat_parser.add_argument(
+        "--autonomy",
+        default="autonomous_sandbox",
+        choices=("supervised", "autonomous_sandbox", "full_auto"),
+        help="Tool autonomy policy when --tools is enabled",
+    )
+    chat_parser.add_argument("--max-steps", type=int, default=8, help="Max tool steps per turn when --tools is set")
 
     # 4. Infer / Generate command
     infer_parser = subparsers.add_parser(
@@ -440,6 +460,19 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     )
     infer_parser.add_argument("--device", default=None, help="Target device (cuda / cpu)")
     infer_parser.add_argument("--no-stream", action="store_true", help="Disable live token streaming")
+    infer_parser.add_argument("--tools", action="store_true", help="Enable agentic workspace tools during inference")
+    infer_parser.add_argument("--skills", action="store_true", help="Inject matching workspace SKILL.md procedures")
+    infer_parser.add_argument("--workspace", default=".", help="Workspace root directory for tools/skills/index")
+    infer_parser.add_argument("--attach", action="append", default=None, help="Attach relative workspace file (repeatable)")
+    infer_parser.add_argument("--session-id", default=None, help="Save turn into Studio-compatible chat session ID")
+    infer_parser.add_argument("--resume", default=None, help="Resume Studio-compatible chat session ID")
+    infer_parser.add_argument(
+        "--autonomy",
+        default="autonomous_sandbox",
+        choices=("supervised", "autonomous_sandbox", "full_auto"),
+        help="Tool autonomy policy when --tools is enabled",
+    )
+    infer_parser.add_argument("--max-steps", type=int, default=8, help="Max tool steps when --tools is enabled")
     infer_parser.add_argument("--json", action="store_true", help="Emit structured JSON response and telemetry")
 
     # 4b. Scan local models command
@@ -787,6 +820,13 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated allowlist of permitted agent tools (e.g. read_file,search_code,list_dir)",
     )
+    agent_parser.add_argument(
+        "--autonomy",
+        default=None,
+        choices=("supervised", "autonomous_sandbox", "full_auto"),
+        help="Approval autonomy policy (default: autonomous_sandbox, or supervised when --read-only)",
+    )
+    agent_parser.add_argument("--active-file", default=None, help="Optional active relative file focus in workspace")
     agent_parser.add_argument("--stdin", action="store_true", help="Read autonomous goal from standard input")
 
     # 21. Evaluate command
@@ -849,26 +889,265 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     # 23. Workspace operations command
     ws_parser = subparsers.add_parser(
         "workspace",
-        help="Inspect status, file tree, read files, or initialize a project workspace",
+        help="Inspect status, file tree, read, search, diff, run, and Merkle-AST context index",
     )
     ws_sub = ws_parser.add_subparsers(dest="ws_action", help="Workspace action")
     ws_status = ws_sub.add_parser("status", help="Show workspace root, git status, and checkpoint/config summary")
     ws_status.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_status.add_argument("--json", action="store_true", help="Emit JSON workspace status")
     ws_tree = ws_sub.add_parser("tree", help="Display workspace directory tree")
     ws_tree.add_argument("--path", default=".", help="Workspace root directory (default: .)")
     ws_tree.add_argument("--depth", type=int, default=2, help="Max directory depth (default: 2)")
+    ws_tree.add_argument("--json", action="store_true", help="Emit JSON workspace tree")
     ws_read = ws_sub.add_parser("read", help="Read a text file safely confined inside the workspace")
     ws_read.add_argument("file_pos", nargs="?", default=None, help="Relative file path inside workspace")
     ws_read.add_argument("--file", default=None, help="Relative file path inside workspace")
     ws_read.add_argument("--path", default=".", help="Workspace root directory (default: .)")
     ws_read.add_argument("--start", type=int, default=1, help="Start line (1-indexed)")
     ws_read.add_argument("--end", type=int, default=200, help="End line (inclusive)")
+    ws_read.add_argument("--json", action="store_true", help="Emit JSON file content")
     ws_init = ws_sub.add_parser(
         "init", help="Initialize standard workspace directories safely without overwriting files"
     )
     ws_init.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_search = ws_sub.add_parser("search", help="Search workspace code/files (ripgrep/regex style)")
+    ws_search.add_argument("query", help="Search string or regex pattern")
+    ws_search.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_search.add_argument("--regex", action="store_true", help="Treat query as regular expression")
+    ws_search.add_argument("--case-sensitive", action="store_true", help="Case-sensitive match")
+    ws_search.add_argument("--max-results", type=int, default=100, help="Maximum matches (default: 100)")
+    ws_search.add_argument("--json", action="store_true", help="Emit JSON matches")
+    ws_diff = ws_sub.add_parser("diff", help="Show git diff for workspace or single file")
+    ws_diff.add_argument("file_pos", nargs="?", default="", help="Optional relative file path")
+    ws_diff.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_diff.add_argument("--json", action="store_true", help="Emit JSON git diff payload")
+    ws_git = ws_sub.add_parser("git", help="Show workspace git branch and dirty entries")
+    ws_git.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_git.add_argument("--json", action="store_true", help="Emit JSON git status")
+    ws_run = ws_sub.add_parser("run", help="Run an allowlisted command inside workspace (shell=False)")
+    ws_run.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute inside workspace")
+    ws_run.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_run.add_argument("--timeout", type=int, default=15, help="Command timeout seconds (1..30)")
+    ws_run.add_argument("--json", action="store_true", help="Emit JSON execution result")
+    ws_index = ws_sub.add_parser("index", help="Inspect or sync the content-hashed Merkle-AST-FTS5 workspace index")
+    ws_index.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_index.add_argument("--sync", action="store_true", help="Run incremental index sync")
+    ws_index.add_argument("--force", action="store_true", help="Force full hash verification across all files")
+    ws_index.add_argument("--json", action="store_true", help="Emit JSON index status/stats")
+    ws_context = ws_sub.add_parser("context", help="Query the hybrid Merkle-AST-FTS5 workspace context index")
+    ws_context.add_argument("query", help="Natural language or symbol query")
+    ws_context.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_context.add_argument("--top-k", type=int, default=6, help="Number of results (default: 6)")
+    ws_context.add_argument("--depth", default="limbic", choices=("reflex", "limbic", "cortex"))
+    ws_context.add_argument("--json", action="store_true", help="Emit JSON context hits")
+    ws_map = ws_sub.add_parser("map", help="Build compact Merkle-stamped RepoMap of key workspace symbols")
+    ws_map.add_argument("--focus", default="", help="Optional focus query for ranking")
+    ws_map.add_argument("--path", default=".", help="Workspace root directory (default: .)")
+    ws_map.add_argument("--max-chars", type=int, default=2600, help="Char budget (default: 2600)")
+    ws_map.add_argument("--json", action="store_true", help="Emit JSON repo map")
+
+    # 24. Procedural Skills command (torch-free)
+    skills_parser = subparsers.add_parser(
+        "skills",
+        help="List, read, create, or delete workspace procedural skills (SKILL.md)",
+    )
+    skills_sub = skills_parser.add_subparsers(dest="skills_action", help="Skills action")
+    sk_list = skills_sub.add_parser("list", help="List discovered skills")
+    sk_list.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    sk_list.add_argument("--store-dir", default="checkpoints/agent_harness", help="Harness store dir")
+    sk_list.add_argument("--json", action="store_true", help="Emit JSON skill catalog")
+    sk_read = skills_sub.add_parser("read", help="Read full SKILL.md instructions for a slug")
+    sk_read.add_argument("slug", help="Skill slug or name")
+    sk_read.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    sk_read.add_argument("--store-dir", default="checkpoints/agent_harness", help="Harness store dir")
+    sk_read.add_argument("--json", action="store_true", help="Emit JSON skill object")
+    sk_create = skills_sub.add_parser("create", help="Create or update a procedural skill")
+    sk_create.add_argument("name", help="Skill name")
+    sk_create.add_argument("--description", required=True, help="Skill description")
+    sk_create.add_argument("--instructions", default="", help="Markdown instructions")
+    sk_create.add_argument("--triggers", default=None, help="Comma-separated trigger keywords")
+    sk_create.add_argument("--helper-file", default=None, help="Optional Python helper script path")
+    sk_create.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    sk_create.add_argument("--store-dir", default="checkpoints/agent_harness", help="Harness store dir")
+    sk_create.add_argument("--json", action="store_true", help="Emit JSON created skill")
+    sk_del = skills_sub.add_parser("delete", help="Delete a skill by slug")
+    sk_del.add_argument("slug", help="Skill slug or name")
+    sk_del.add_argument("--workspace", default=".", help="Workspace root directory (default: .)")
+    sk_del.add_argument("--store-dir", default="checkpoints/agent_harness", help="Harness store dir")
+    sk_del.add_argument("--json", action="store_true", help="Emit JSON delete result")
+
+    # 25. BYOK Auth command (torch-free)
+    auth_parser = subparsers.add_parser(
+        "auth",
+        help="Inspect, set, or test BYOK provider credentials securely via OS keyring",
+    )
+    auth_sub = auth_parser.add_subparsers(dest="auth_action", help="Auth action")
+    auth_status = auth_sub.add_parser("status", help="Show configured BYOK providers and local runtimes")
+    auth_status.add_argument("--json", action="store_true", help="Emit JSON provider status (masked keys)")
+    auth_set = auth_sub.add_parser("set", help="Store an API key in the OS credential store")
+    auth_set.add_argument("provider", choices=("openai", "anthropic", "gemini", "huggingface", "openrouter"))
+    auth_set.add_argument("key", help="API key value")
+    auth_set.add_argument("--json", action="store_true", help="Emit JSON result")
+    auth_test = auth_sub.add_parser("test", help="Verify provider credential discovery/readiness")
+    auth_test.add_argument("provider", nargs="?", default=None, help="Optional specific provider")
+    auth_test.add_argument("--json", action="store_true", help="Emit JSON test result")
 
     return parser
+
+
+def _is_byok_or_api_model_name(model_ref: str | None) -> bool:
+    low = str(model_ref or "").strip().lower()
+    return low.startswith(("gpt-", "o1-", "o3-", "openai/", "claude-", "anthropic/", "gemini-", "gemini/", "openrouter/", "openai", "anthropic", "google"))
+
+
+def _mask_secret_value(val: str) -> str:
+    clean = str(val or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def _chat_sessions_file(workspace: str | Path = ".") -> Path:
+    return Path(workspace).expanduser().resolve(strict=False) / "checkpoints" / "chat_sessions.json"
+
+
+def _load_chat_session_messages(workspace: str | Path, session_id: str | None) -> list[dict[str, str]]:
+    if not session_id:
+        return []
+    path = _chat_sessions_file(workspace)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        if isinstance(sessions, dict) and session_id in sessions:
+            msgs = sessions[session_id].get("messages") or []
+            return [
+                {"role": ("assistant" if m.get("isAssistant") or m.get("role") == "assistant" else "user"), "content": str(m.get("text") or m.get("content") or "")}
+                for m in msgs
+                if str(m.get("text") or m.get("content") or "").strip()
+            ]
+        if isinstance(sessions, list):
+            for s in sessions:
+                if isinstance(s, dict) and s.get("id") == session_id:
+                    msgs = s.get("messages") or []
+                    return [
+                        {"role": ("assistant" if m.get("isAssistant") or m.get("role") == "assistant" else "user"), "content": str(m.get("text") or m.get("content") or "")}
+                        for m in msgs
+                        if str(m.get("text") or m.get("content") or "").strip()
+                    ]
+    except Exception:
+        pass
+    return []
+
+
+def _save_chat_session_messages(
+    workspace: str | Path,
+    session_id: str,
+    model_name: str,
+    history: list[dict[str, str]],
+) -> None:
+    if not session_id:
+        return
+    from lucid_machines.agents._storage import atomic_write_json
+
+    path = _chat_sessions_file(workspace)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                data = raw
+        except Exception:
+            data = {}
+    sessions = data.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+    title = next((m["content"][:48] for m in history if m.get("role") == "user" and m.get("content")), session_id)
+    now_str = time.strftime("%H:%M:%S")
+    sessions[session_id] = {
+        "id": session_id,
+        "title": title,
+        "model": model_name,
+        "updated_at": time.time(),
+        "messages": [
+            {
+                "id": f"kcx-{idx}",
+                "sender": "You" if m.get("role") == "user" else model_name,
+                "role": m.get("role", "user"),
+                "text": m.get("content", ""),
+                "isAssistant": m.get("role") == "assistant",
+                "time": now_str,
+            }
+            for idx, m in enumerate(history)
+        ],
+    }
+    data["sessions"] = sessions
+    data["activeSessionId"] = session_id
+    atomic_write_json(path, data)
+
+
+def _assemble_cli_workspace_context(
+    workspace: str | Path,
+    prompt: str,
+    *,
+    attached_files: list[str] | None = None,
+    use_skills: bool = False,
+    depth: str = "limbic",
+) -> tuple[str, list[str], str | None]:
+    from lucid_machines.agents.context_index import WorkspaceContextIndex
+    from lucid_machines.agents.skills import SkillLibrary
+    from lucid_machines.agents.tools import _is_protected_workspace_path, _resolve_workspace_path
+
+    ws_root = Path(workspace or ".").expanduser().resolve(strict=False)
+    parts: list[str] = []
+    matched_slugs: list[str] = []
+    root_hash: str | None = None
+
+    if attached_files and ws_root.is_dir():
+        file_blocks: list[str] = []
+        for rel in attached_files[:6]:
+            try:
+                target = _resolve_workspace_path(ws_root, rel)
+                if _is_protected_workspace_path(ws_root, target) or not target.is_file():
+                    continue
+                raw = target.read_bytes()[:65536]
+                if b"\x00" in raw[:4096]:
+                    continue
+                rel_disp = str(target.relative_to(ws_root)).replace("\\", "/")
+                file_blocks.append(f"File: {rel_disp}\n```\n{raw.decode('utf-8', errors='replace')[:6000]}\n```")
+            except Exception:
+                continue
+        if file_blocks:
+            parts.append("[Attached Workspace Files]\n" + "\n\n".join(file_blocks))
+
+    if use_skills and ws_root.is_dir():
+        try:
+            extra = [d for d in (ws_root / "checkpoints/agent_harness/skills", ws_root / ".agent/skills", ws_root / ".agents/skills", ws_root / "skills") if d.is_dir()]
+            slib = SkillLibrary(ws_root / "checkpoints/agent_harness/skills", extra_skill_dirs=extra)
+            matched = slib.match_skills(prompt, top_k=3)
+            if matched:
+                matched_slugs = [s.slug for s in matched]
+                parts.append(
+                    "[Matched Skills]\n"
+                    + "\n".join(f"- {s.name} (`{s.slug}`): {s.description}\n  {s.instructions[:1000]}" for s in matched)
+                )
+        except Exception:
+            pass
+
+    if (attached_files or use_skills) and ws_root.is_dir():
+        try:
+            idx = WorkspaceContextIndex(ws_root)
+            idx_res = idx.assemble_context_for_prompt(prompt, depth=depth if depth in {"reflex", "limbic", "cortex"} else "limbic", attached_files=attached_files)
+            root_hash = idx_res.get("root_hash")
+            if idx_res.get("formatted_context"):
+                parts.append(idx_res["formatted_context"])
+        except Exception:
+            pass
+
+    return "\n\n".join(parts), matched_slugs, root_hash
 
 
 def main() -> None:
@@ -1009,11 +1288,14 @@ def main() -> None:
 
         chat_args: list[str] = []
         if not getattr(args, "model", None):
-            try:
-                ckpt_path = resolve_default_checkpoint(args.checkpoint)
-            except FileNotFoundError as exc:
-                _cli_fail(str(exc), code=1)
-            chat_args.extend(["--checkpoint", str(ckpt_path)])
+            if getattr(args, "tools", False):
+                chat_args.extend(["--model", "auto"])
+            else:
+                try:
+                    ckpt_path = resolve_default_checkpoint(args.checkpoint)
+                except FileNotFoundError as exc:
+                    _cli_fail(str(exc), code=1)
+                chat_args.extend(["--checkpoint", str(ckpt_path)])
         else:
             chat_args.extend(["--model", args.model])
             if args.checkpoint:
@@ -1033,6 +1315,12 @@ def main() -> None:
                 args.depth,
                 "--reflex-ratio",
                 str(getattr(args, "reflex_ratio", 0.25)),
+                "--workspace",
+                str(getattr(args, "workspace", ".") or "."),
+                "--autonomy",
+                str(getattr(args, "autonomy", "autonomous_sandbox") or "autonomous_sandbox"),
+                "--max-steps",
+                str(getattr(args, "max_steps", 8)),
             ]
         )
         if args.adapter:
@@ -1051,6 +1339,16 @@ def main() -> None:
             chat_args.append("--transmute")
         if getattr(args, "device", None):
             chat_args.extend(["--device", args.device])
+        if getattr(args, "tools", False):
+            chat_args.append("--tools")
+        if getattr(args, "skills", False):
+            chat_args.append("--skills")
+        for att in getattr(args, "attach", None) or []:
+            chat_args.extend(["--attach", att])
+        if getattr(args, "session_id", None):
+            chat_args.extend(["--session-id", args.session_id])
+        if getattr(args, "resume", None):
+            chat_args.extend(["--resume", args.resume])
         chat_main(chat_args)
 
     elif args.command in ("infer", "inference", "generate"):
@@ -1071,6 +1369,135 @@ def main() -> None:
             )
         prompt = str(prompt).strip()
 
+        ws_dir = Path(getattr(args, "workspace", ".") or ".").expanduser().resolve(strict=False)
+        attached_files = list(getattr(args, "attach", None) or [])
+        use_tools = bool(getattr(args, "tools", False))
+        use_skills = bool(getattr(args, "skills", False))
+        session_id = getattr(args, "resume", None) or getattr(args, "session_id", None)
+        prior_hist = _load_chat_session_messages(ws_dir, getattr(args, "resume", None))
+
+        if use_tools or _is_byok_or_api_model_name(getattr(args, "model", None)):
+            ws_ctx_block, matched_slugs, root_hash = _assemble_cli_workspace_context(
+                ws_dir,
+                prompt,
+                attached_files=attached_files,
+                use_skills=use_skills or use_tools,
+                depth=args.depth if args.depth != "auto" else "limbic",
+            )
+            system_prompt = getattr(args, "system", None)
+            combined_sys = "\n\n".join(p for p in (system_prompt, ws_ctx_block) if p).strip()
+            source = str(getattr(args, "model", None) or "auto")
+            t0_inf = time.perf_counter()
+
+            if use_tools:
+                from lucid_machines.agents import AgentHarness
+                from lucid_machines.agents.loops import ApprovalGateManager, run_agent_loop
+
+                if not ws_dir.is_dir():
+                    _cli_fail(f"Workspace directory does not exist: {ws_dir}", code=1, use_json=use_json, command="infer")
+                harness = AgentHarness(
+                    workspace=ws_dir,
+                    model=None if source == "auto" else source,
+                    allow_shell=False,
+                    allow_writes=True,
+                )
+                if not use_skills:
+                    harness.skills._skills = {}
+                if harness.model is None and harness.completion_fn is None:
+                    def _infer_fallback(messages, **_kw):
+                        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+                        if not tool_msgs and "list_dir" in harness.tools._tools:
+                            return {"content": json.dumps({"thought": "List files", "action": "list_dir", "arguments": {"path": "."}})}
+                        obs = str(tool_msgs[-1].get("content", "") if tool_msgs else "Done.")
+                        return {"content": json.dumps({"thought": "Finish", "action": "final", "answer": obs[:1200]})}
+                    harness.completion_fn = _infer_fallback
+                    harness.model = "triune-local-fallback"
+
+                full_goal = "\n\n".join(p for p in (combined_sys, prompt) if p)
+                collected_evs: list[dict[str, Any]] = []
+                res_loop = run_agent_loop(
+                    harness=harness,
+                    goal=full_goal,
+                    mode="react",
+                    autonomy=getattr(args, "autonomy", "autonomous_sandbox"),
+                    active_file=attached_files[0] if attached_files else None,
+                    max_steps=int(getattr(args, "max_steps", 8)),
+                    emit=collected_evs.append,
+                    approval_manager=ApprovalGateManager(),
+                )
+                dt_ms = round((time.perf_counter() - t0_inf) * 1000.0, 1)
+                ans = str(res_loop.get("answer") or "")
+                if session_id:
+                    updated_hist = [*prior_hist, {"role": "user", "content": prompt}, {"role": "assistant", "content": ans}]
+                    _save_chat_session_messages(ws_dir, session_id, harness.model or source, updated_hist)
+                if use_json:
+                    _emit_json(
+                        {
+                            "status": "ok",
+                            "source": harness.model or source,
+                            "route": "AGENT",
+                            "text": ans,
+                            "steps": res_loop.get("steps", 0),
+                            "matched_skills": matched_slugs,
+                            "root_hash": root_hash,
+                            "events": collected_evs,
+                            "latency_ms": dt_ms,
+                        }
+                    )
+                    return
+                render_banner("LUCID INFERENCE + TOOLS", subtitle=str(ws_dir), badge=harness.model or "AGENT")
+                for ev in collected_evs:
+                    if ev.get("type") == "tool_call":
+                        render_tool_call_card(ev.get("step", "?"), ev.get("tool", ""), ev.get("arguments"))
+                    elif ev.get("type") == "tool_result":
+                        render_tool_result_card(
+                            ev.get("step", "?"),
+                            ev.get("tool", ""),
+                            bool(ev.get("ok")),
+                            ev.get("result") if ev.get("ok") else ev.get("error"),
+                            ev.get("latency_ms"),
+                        )
+                render_markdown(ans, title="Response", border_style="green")
+                return
+
+            # BYOK single-turn with optional skills/attached files/index
+            from lucid_machines.agents.providers import ProviderManager
+
+            pm = ProviderManager()
+            byok_msgs: list[dict[str, str]] = []
+            if combined_sys:
+                byok_msgs.append({"role": "system", "content": combined_sys})
+            byok_msgs.extend(prior_hist[-8:])
+            byok_msgs.append({"role": "user", "content": prompt})
+            resp_byok = pm.complete_chat(
+                source,
+                byok_msgs,
+                temperature=float(args.temperature),
+                max_tokens=int(args.max_tokens),
+                force_depth=None if args.depth == "auto" else args.depth,
+            )
+            dt_ms = round((time.perf_counter() - t0_inf) * 1000.0, 1)
+            reply_txt = str(resp_byok.get("content") or "")
+            if session_id:
+                updated_hist = [*prior_hist, {"role": "user", "content": prompt}, {"role": "assistant", "content": reply_txt}]
+                _save_chat_session_messages(ws_dir, session_id, source, updated_hist)
+            if use_json:
+                _emit_json(
+                    {
+                        "status": "ok",
+                        "source": source,
+                        "route": "BYOK",
+                        "text": reply_txt,
+                        "matched_skills": matched_slugs,
+                        "root_hash": root_hash,
+                        "latency_ms": dt_ms,
+                    }
+                )
+                return
+            render_banner("LUCID INFERENCE ENGINE", subtitle=source, badge="BYOK")
+            render_markdown(reply_txt, title="Response", border_style="cyan")
+            return
+
         if getattr(args, "model", None):
             source = str(args.model)
             resolved_ckpt: Path | None = None
@@ -1083,6 +1510,15 @@ def main() -> None:
 
         is_ollama = bool(args.model and str(args.model).strip().lower().startswith("ollama:"))
         system_prompt = getattr(args, "system", None)
+        ws_ctx_block, _ms, _rh = _assemble_cli_workspace_context(
+            ws_dir,
+            prompt,
+            attached_files=attached_files,
+            use_skills=use_skills,
+            depth=args.depth if args.depth != "auto" else "limbic",
+        )
+        if ws_ctx_block:
+            system_prompt = f"{system_prompt}\n\n{ws_ctx_block}".strip() if system_prompt else ws_ctx_block
         seed_val = getattr(args, "seed", None)
 
         if not use_json:
@@ -2432,8 +2868,13 @@ def main() -> None:
         )
 
     elif args.command == "agent":
+        import queue as _queue
+        import subprocess as _subproc
+        import threading as _threading
+
         from lucid_machines.agents import AgentHarness
         from lucid_machines.agents._storage import atomic_write_json, load_validated_json_dict
+        from lucid_machines.agents.loops import ApprovalGateManager, run_agent_loop
 
         output_format = str(getattr(args, "output_format", "text") or "text").lower()
         is_machine_fmt = output_format in ("json", "stream-json")
@@ -2447,15 +2888,27 @@ def main() -> None:
                 command="agent",
             )
 
+        chosen_model = args.model
+        local_completion_fn = None
+        if args.model and re.match(r"^(?:triune|junkie|lucid)(?:$|[-_/])", str(args.model).strip().lower()):
+            from lucid_machines.api.routes import resolve_agent_backend
+
+            chosen_model, local_completion_fn = resolve_agent_backend(args.model)
+
         harness = AgentHarness(
             workspace=ws_path,
             store_dir=args.store_dir,
-            model=args.model,
+            model=chosen_model,
             allow_shell=bool(args.allow_shell),
             allow_writes=not bool(args.read_only),
+            completion_fn=local_completion_fn,
         )
         if not args.model and harness.model is None and harness.completion_fn is None:
             def _offline_local_completion(messages, **_kw):
+                sys_txt = str(messages[0].get("content", "") if messages else "")
+                user_txt = str(messages[-1].get("content", "") if messages else "")
+                if "numbered execution plan" in sys_txt.lower() or user_txt.startswith("Create a concise numbered plan"):
+                    return {"content": "1. Inspect workspace directory and files\n2. Verify contents and summarize"}
                 tool_msgs = [m for m in messages if m.get("role") == "tool"]
                 if not tool_msgs and "list_dir" in harness.tools._tools:
                     return {
@@ -2473,9 +2926,10 @@ def main() -> None:
             harness.completion_fn = _offline_local_completion
             harness.model = "triune-local-fallback"
 
+        allowed_list: list[str] | None = None
         if getattr(args, "allowed_tools", None):
             allowed_set = {t.strip() for t in str(args.allowed_tools).split(",") if t.strip()}
-            known_tools = set(harness.tools.names())
+            known_tools = set(harness.tools.names()) | {"run_shell", "terminal_run"}
             if not (allowed_set & known_tools):
                 _cli_fail(
                     f"No known tools matched --allowed-tools={args.allowed_tools!r}. Available: {sorted(known_tools)}",
@@ -2483,15 +2937,10 @@ def main() -> None:
                     use_json=is_machine_fmt,
                     command="agent",
                 )
+            allowed_list = sorted(allowed_set)
             for tname in list(harness.tools._tools):
                 if tname not in allowed_set:
                     harness.tools._tools.pop(tname, None)
-            if args.mode == "pev" and not is_machine_fmt:
-                render_notice(
-                    "Note: --allowed-tools enforces strict tool scoping in 'react' mode; "
-                    "'pev' loop initializes its own default workspace toolbelt.",
-                    level="warn",
-                )
 
         auto_persona = str(args.persona or "auto").lower() == "auto"
         auto_depth = str(args.depth or "auto").lower() == "auto"
@@ -2560,63 +3009,134 @@ def main() -> None:
                 },
             )
 
-        model_badge = harness.model or "NO BACKEND (configure Ollama or BYOK)"
-        if not is_machine_fmt:
-            render_banner(
-                "TRIUNE AGENT HARNESS",
-                subtitle=f"{harness.state_controller.active_profile.title} · {harness.state_controller.state.reasoning_depth.upper()} · mode={args.mode}",
-                badge=model_badge,
-            )
+        active_mode = str(getattr(args, "mode", "react") or "react").lower()
+        active_autonomy = str(getattr(args, "autonomy", None) or ("supervised" if args.read_only else "autonomous_sandbox"))
+        active_file = getattr(args, "active_file", None)
 
-        collected_events: list[dict[str, Any]] = []
-
-        def _render_agent_event(ev_type: str, data: dict) -> None:
-            if output_format == "stream-json":
-                print(json.dumps({"type": ev_type, "session_id": sid, **data}, default=str), flush=True)
-                return
-            if output_format == "json":
-                collected_events.append({"type": ev_type, **data})
-                return
-            if ev_type == "state_selected":
-                sk = ", ".join(data.get("matched_skills") or []) or "none"
-                render_notice(
-                    f"State: {data['persona']}/{str(data['reasoning_depth']).upper()} ({data['title']}) · Active Skills: {sk}",
-                    level="info",
-                )
-            elif ev_type == "state_shifted":
-                render_notice(
-                    f"Adaptive State Shift: {data['from']} -> {data['to']} ({data.get('reason', '')})",
-                    level="warn",
-                )
-            elif ev_type == "thought":
-                print(f"  [thought #{data['step']}] {str(data['thought'])[:220]}")
-            elif ev_type == "tool_start":
-                print(f"  -> {data['tool']}({data.get('arguments') or {}})")
-            elif ev_type == "tool_result":
-                status_icon = "✓" if data.get("ok") else "✗"
-                detail = data.get("result_preview") if data.get("ok") else data.get("error")
-                print(f"     {status_icon} [{data.get('latency_ms', 0):.1f}ms] {str(detail)[:180]}")
-            elif ev_type == "skill_synthesized":
-                render_notice(f"Auto-created reusable skill: {data['name']} (`{data['slug']}`)", level="success")
-            elif ev_type == "memory_updated":
-                render_notice(f"Remembered {data['category']}: {data['value']}", level="info")
+        def _git_branch_name(root_dir: Path) -> str:
+            if not (root_dir / ".git").exists():
+                return "-"
+            try:
+                br = _subproc.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(root_dir), capture_output=True, text=True, timeout=3)
+                return br.stdout.strip() if br.returncode == 0 else "-"
+            except Exception:
+                return "-"
 
         def _print_agent_status() -> None:
             st = harness.state_controller.state
-            render_kv_panel(
-                "Harness Cognitive Status",
-                [
-                    ("Workspace", str(ws_path)),
-                    ("Execution Mode", args.mode.upper()),
-                    ("Backend Model", harness.model or "None configured"),
-                    ("Active Persona", f"{st.persona} ({harness.state_controller.active_profile.title})"),
-                    ("Reasoning Tier", st.reasoning_depth.upper()),
-                    ("Saved Preferences", len(harness.memory.preferences)),
-                    ("Learned Lessons", len(harness.memory.lessons)),
-                    ("Synthesized Skills", len(harness.skills.skills)),
-                    ("Registered Tools", len(harness.tools.names())),
-                ],
-                border_style="cyan",
+            idx_st = harness.context_index.status() if getattr(harness, "context_index", None) else {}
+            render_workspace_header(
+                str(harness.workspace),
+                harness.model,
+                active_mode,
+                active_autonomy,
+                st.persona,
+                st.reasoning_depth,
+                len(harness.skills.skills),
+                len(harness.tools.names()),
+                branch=_git_branch_name(harness.workspace),
+                merkle_hash=idx_st.get("root_hash"),
+            )
+
+        def _execute_unified_loop(goal_text: str, history_ctx: list[dict[str, str]] | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            if auto_persona or auto_depth:
+                adapted = harness.state_controller.adapt_for_goal(goal_text)
+                if not auto_persona:
+                    harness.state_controller.shift(persona=args.persona, reason="preserve explicit persona")
+                if not auto_depth:
+                    harness.state_controller.shift(reasoning_depth=args.depth, reason="preserve explicit depth")
+            effective_goal = goal_text
+            if history_ctx:
+                tail = "\n".join(f"{m.get('role', 'user').capitalize()}: {m.get('content', '')}" for m in history_ctx[-6:])
+                effective_goal = f"[Recent Conversation]\n{tail}\n\n{goal_text}"
+
+            approval_mgr = ApprovalGateManager()
+            ev_q: _queue.Queue[tuple[str, Any]] = _queue.Queue()
+            collected: list[dict[str, Any]] = []
+            tty_interactive = is_tty() and not is_machine_fmt and not bool(args.read_only)
+
+            def _emit(ev: dict[str, Any]) -> None:
+                ev_q.put(("event", ev))
+
+            def _worker() -> None:
+                try:
+                    loop_res = run_agent_loop(
+                        harness=harness,
+                        goal=effective_goal,
+                        mode="pev" if active_mode == "pev" else "react",
+                        autonomy=active_autonomy,
+                        active_file=active_file,
+                        max_steps=args.max_steps,
+                        emit=_emit,
+                        approval_manager=approval_mgr,
+                        allowed_tools=allowed_list,
+                    )
+                    ev_q.put(("done", loop_res))
+                except Exception as exc:
+                    ev_q.put(("error", exc))
+
+            t = _threading.Thread(target=_worker, daemon=True)
+            t.start()
+            final_payload: dict[str, Any] = {}
+            while True:
+                kind, item = ev_q.get()
+                if kind == "done":
+                    final_payload = item
+                    break
+                if kind == "error":
+                    raise item
+                ev = item
+                collected.append(dict(ev))
+                etype = ev.get("type")
+                if etype == "approval_required" and ev.get("action_id"):
+                    aid = str(ev["action_id"])
+                    if tty_interactive:
+                        render_approval_prompt_panel(
+                            aid,
+                            str(ev.get("tool") or ""),
+                            str(ev.get("summary") or ""),
+                            ev.get("diff") or ev.get("command"),
+                        )
+                        try:
+                            ans = input("Approve action? [y/N]: ").strip().lower()
+                        except (EOFError, KeyboardInterrupt):
+                            ans = "n"
+                        approval_mgr.resolve(aid, approved=ans in {"y", "yes"}, reason="Interactive CLI approval")
+                    else:
+                        approval_mgr.resolve(aid, approved=False, reason="Auto-denied in non-interactive or read-only mode")
+                if output_format == "stream-json":
+                    print(json.dumps({"session_id": sid, **ev}, default=str), flush=True)
+                elif output_format == "text":
+                    if etype == "plan":
+                        render_plan_panel(list(ev.get("steps") or []))
+                    elif etype == "thought":
+                        print(f"  [thought #{ev.get('step', '?')}] {str(ev.get('thought', ''))[:220]}")
+                    elif etype == "tool_call":
+                        render_tool_call_card(ev.get("step", "?"), str(ev.get("tool") or ""), ev.get("arguments"))
+                    elif etype == "tool_result":
+                        detail = ev.get("result") if ev.get("result") is not None else ev.get("result_preview")
+                        if not ev.get("ok"):
+                            detail = ev.get("error") or detail
+                        render_tool_result_card(
+                            ev.get("step", "?"),
+                            str(ev.get("tool") or ""),
+                            bool(ev.get("ok")),
+                            detail,
+                            ev.get("latency_ms"),
+                        )
+                    elif etype == "reflection":
+                        render_notice(str(ev.get("message") or ""), level="info")
+                    elif etype == "compaction":
+                        render_notice(str(ev.get("message") or "Compacted context."), level="warn")
+            t.join(timeout=2.0)
+            return final_payload, collected
+
+        model_badge = harness.model or "NO BACKEND (configure Ollama or BYOK)"
+        if not is_machine_fmt:
+            render_banner(
+                "LUCID AGENT HARNESS",
+                subtitle=f"{harness.state_controller.active_profile.title} · {harness.state_controller.state.reasoning_depth.upper()} · mode={active_mode}",
+                badge=model_badge,
             )
 
         single_goal = args.goal or args.goal_pos
@@ -2627,7 +3147,7 @@ def main() -> None:
             elif getattr(args, "stdin", False) or single_goal == "-":
                 _cli_fail("No autonomous goal provided on stdin.", code=2, use_json=is_machine_fmt, command="agent")
 
-        if single_goal and (getattr(args, "team", None) or getattr(args, "parallel", False) or args.mode == "pipeline"):
+        if single_goal and (getattr(args, "team", None) or getattr(args, "parallel", False) or active_mode == "pipeline"):
             from lucid_machines.agents import MultiAgentOrchestrator
 
             raw_team = getattr(args, "team", None) or "architect,engineer,sentinel"
@@ -2668,62 +3188,106 @@ def main() -> None:
             except Exception as exc:
                 _cli_fail(f"Team orchestration failed: {exc}", code=1, use_json=is_machine_fmt, command="agent")
             return
-        if single_goal and args.mode == "pev":
-            from lucid_machines.agents.loops import run_agent_loop
 
-            def _emit_loop(ev: dict) -> None:
-                if output_format == "stream-json":
-                    print(json.dumps({"session_id": sid, **ev}, default=str), flush=True)
-                    return
-                if output_format == "json":
-                    collected_events.append(dict(ev))
-                    return
-                etype = ev.get("type")
-                if etype == "plan":
-                    for idx, step_txt in enumerate(ev.get("steps") or [], 1):
-                        print(f"  [plan #{idx}] {step_txt}")
-                elif etype == "thought":
-                    print(f"  [thought #{ev.get('step', '?')}] {str(ev.get('thought', ''))[:220]}")
-                elif etype == "tool_call":
-                    print(f"  -> {ev.get('tool')}({ev.get('arguments') or {}})")
-                elif etype == "tool_result":
-                    icon = "✓" if ev.get("ok") else "✗"
-                    detail = ev.get("result_preview") if ev.get("ok") else ev.get("error")
-                    print(f"     {icon} {str(detail)[:180]}")
+        if single_goal:
+            if active_mode == "react" and getattr(args, "autonomy", None) != "supervised" and not active_file:
+                react_events: list[dict[str, Any]] = []
+
+                def _render_react_event(ev_type: str, data: dict[str, Any]) -> None:
+                    if output_format == "stream-json":
+                        print(json.dumps({"type": ev_type, "session_id": sid, **data}, default=str), flush=True)
+                        return
+                    if output_format == "json":
+                        react_events.append({"type": ev_type, **data})
+                        return
+                    if ev_type == "state_selected":
+                        sk = ", ".join(data.get("matched_skills") or []) or "none"
+                        render_notice(
+                            f"State: {data['persona']}/{str(data['reasoning_depth']).upper()} ({data['title']}) · Active Skills: {sk}",
+                            level="info",
+                        )
+                    elif ev_type == "state_shifted":
+                        render_notice(
+                            f"Adaptive State Shift: {data['from']} -> {data['to']} ({data.get('reason', '')})",
+                            level="warn",
+                        )
+                    elif ev_type == "thought":
+                        print(f"  [thought #{data['step']}] {str(data['thought'])[:220]}")
+                    elif ev_type == "tool_start":
+                        render_tool_call_card(data.get("step", "?"), str(data.get("tool") or ""), data.get("arguments"))
+                    elif ev_type == "tool_result":
+                        detail = data.get("result") if data.get("result") is not None else data.get("result_preview")
+                        if not data.get("ok"):
+                            detail = data.get("error") or detail
+                        render_tool_result_card(
+                            data.get("step", "?"),
+                            str(data.get("tool") or ""),
+                            bool(data.get("ok")),
+                            detail,
+                            data.get("latency_ms"),
+                        )
+                    elif ev_type == "skill_synthesized":
+                        render_notice(f"Auto-created reusable skill: {data['name']} (`{data['slug']}`)", level="success")
+                    elif ev_type == "memory_updated":
+                        render_notice(f"Remembered {data['category']}: {data['value']}", level="info")
+
+                try:
+                    res = harness.run_goal(
+                        single_goal,
+                        max_steps=args.max_steps,
+                        on_event=_render_react_event,
+                        auto_persona=auto_persona,
+                        auto_depth=auto_depth,
+                        auto_crystallize=not bool(args.no_auto_skill),
+                        conversation_history=resumed_history if resumed_history else None,
+                    )
+                    resumed_history.append({"role": "user", "content": single_goal})
+                    resumed_history.append({"role": "assistant", "content": str(res.get("answer") or "")})
+                    _save_session(resumed_history)
+                    if output_format == "stream-json":
+                        print(
+                            json.dumps({"type": "result", "status": "ok", "session_id": sid, **res}, default=str),
+                            flush=True,
+                        )
+                    elif output_format == "json":
+                        _emit_json({"status": "ok", "session_id": sid, "events": react_events, **res})
+                    else:
+                        render_markdown(
+                            str(res.get("answer") or "(no answer generated)"),
+                            title=f"Result ({res['persona']} · {str(res['reasoning_depth']).upper()} · {res['steps']} tool calls)",
+                            border_style="green",
+                        )
+                except SystemExit:
+                    raise
+                except Exception as exc:
+                    _cli_fail(f"Agent execution failed: {exc}", code=1, use_json=is_machine_fmt, command="agent")
+                return
 
             try:
-                res = run_agent_loop(
-                    harness=harness,
-                    goal=single_goal,
-                    mode="pev",
-                    autonomy="autonomous_sandbox" if not args.read_only else "supervised",
-                    max_steps=args.max_steps,
-                    emit=_emit_loop,
-                )
+                res, evs = _execute_unified_loop(single_goal, history_ctx=resumed_history if resumed_history else None)
                 if res.get("error"):
                     _cli_fail(
-                        f"Agent PEV execution failed: {res['error']}",
+                        f"Agent execution failed: {res['error']}",
                         code=1,
                         use_json=is_machine_fmt,
                         command="agent",
                     )
+                ans_txt = str(res.get("answer") or res.get("final_answer") or "")
                 resumed_history.append({"role": "user", "content": single_goal})
-                resumed_history.append({"role": "assistant", "content": str(res.get("answer") or "")})
+                resumed_history.append({"role": "assistant", "content": ans_txt})
                 _save_session(resumed_history)
+                st_now = harness.state_controller.state
                 if output_format == "stream-json":
                     print(
                         json.dumps({"type": "result", "status": "ok", "session_id": sid, **res}, default=str),
                         flush=True,
                     )
                 elif output_format == "json":
-                    _emit_json({"status": "ok", "session_id": sid, "events": collected_events, **res})
+                    _emit_json({"status": "ok", "session_id": sid, "persona": st_now.persona, "reasoning_depth": st_now.reasoning_depth, "events": evs, **res})
                 else:
-                    render_kv_panel(
-                        f"PEV Result ({res.get('steps', 0)} steps)",
-                        [
-                            ("Workspace", str(ws_path)),
-                            ("Response", str(res.get("answer") or "")),
-                        ],
+                    render_markdown(
+                        ans_txt or "(no answer generated)",
+                        title=f"{active_mode.upper()} Result ({st_now.persona} · {st_now.reasoning_depth.upper()} · {res.get('steps', 0)} tool calls)",
                         border_style="green",
                     )
             except SystemExit:
@@ -2731,49 +3295,17 @@ def main() -> None:
             except Exception as exc:
                 _cli_fail(f"Agent execution failed: {exc}", code=1, use_json=is_machine_fmt, command="agent")
             return
-        if single_goal:
-            try:
-                res = harness.run_goal(
-                    single_goal,
-                    max_steps=args.max_steps,
-                    on_event=_render_agent_event,
-                    auto_persona=auto_persona,
-                    auto_depth=auto_depth,
-                    auto_crystallize=not bool(args.no_auto_skill),
-                    conversation_history=resumed_history if resumed_history else None,
-                )
-                resumed_history.append({"role": "user", "content": single_goal})
-                resumed_history.append({"role": "assistant", "content": str(res.get("answer") or "")})
-                _save_session(resumed_history)
-                if output_format == "stream-json":
-                    print(
-                        json.dumps({"type": "result", "status": "ok", "session_id": sid, **res}, default=str),
-                        flush=True,
-                    )
-                elif output_format == "json":
-                    _emit_json({"status": "ok", "session_id": sid, "events": collected_events, **res})
-                else:
-                    render_kv_panel(
-                        f"Result ({res['persona']} · {str(res['reasoning_depth']).upper()} · {res['steps']} tool calls)",
-                        [
-                            ("Response", res["answer"]),
-                            ("Created Skills", ", ".join(res["created_skills"]) or "none"),
-                            ("Lessons Learned", len(res["learned_lessons"])),
-                        ],
-                        border_style="green",
-                    )
-            except Exception as exc:
-                _cli_fail(f"Agent execution failed: {exc}", code=1, use_json=is_machine_fmt, command="agent")
-            return
+
+        try:
+            import readline  # type: ignore  # optional on Windows
+        except Exception:
+            readline = None
 
         _print_agent_status()
-        render_notice(
-            "Interactive Agent REPL ready. Commands: /status, /persona <name>, /state <reflex|limbic|cortex>, /skills, /memory, /memory delete <key>, /memory clear, /tools, /learn <note>, /exit",
-            level="info",
-        )
+        render_notice("Interactive Agent REPL ready. Type `/help` for workspace, index, model & session commands.", level="info")
         history: list[dict[str, str]] = list(resumed_history)
         tty = is_tty()
-        prompt_str = "\n\033[1;33magent ❯ \033[0m" if tty else "\nGoal: "
+        prompt_str = "\n\033[1;33magent > \033[0m" if tty else "\nGoal: "
 
         while True:
             try:
@@ -2792,20 +3324,26 @@ def main() -> None:
                 return
             if low == "/help":
                 render_table(
-                    "Agent Harness Slash Commands",
+                    "Lucid Agent Slash Commands",
                     [("Command", "left", "bold cyan"), ("Effect", "left", "white")],
                     [
-                        ["/status", "Inspect active persona, state tier, memory & skills"],
-                        ["/persona <name>", f"Switch persona ({', '.join(sorted(harness.state_controller.personas))})"],
-                        ["/state <tier>", "Set reasoning tier: reflex | limbic | cortex"],
+                        ["/status", "Show workspace header, model, loop mode, persona & index"],
+                        ["/model [name]", "Show or switch active backend model"],
+                        ["/mode <react|pev>", "Switch execution loop mode (react | pev)"],
+                        ["/autonomy <level>", "Switch approval policy: supervised | autonomous_sandbox | full_auto"],
+                        ["/workspace <path>", "Rebind workspace directory + reload index & skills"],
+                        ["/files [path]", "List workspace directory contents"],
+                        ["/read <file>", "Read line-numbered workspace file"],
+                        ["/diff [file]", "Show syntax-highlighted git diff"],
+                        ["/index [--sync]", "Show or incrementally sync the Merkle-AST-FTS5 index"],
+                        ["/map [query]", "Display Merkle-stamped structural RepoMap"],
                         ["/skills", "List authored and auto-learned skills"],
-                        ["/memory", "Show stored user wants/needs and learned lessons"],
-                        ["/memory delete <key>", "Delete a specific stored user preference"],
-                        ["/memory clear", "Clear all stored preferences and lessons"],
-                        ["/tools", "Inspect learned tool reliability, avg latency & tips"],
-                        ["/learn <text>", "Pin a preference or constraint into user memory"],
-                        ["/clear", "Clear current turn conversation context"],
-                        ["/exit", "Exit interactive harness"],
+                        ["/tools", "Inspect learned tool reliability, latency & tips"],
+                        ["/memory [clear|delete <k>]", "Inspect or manage user preferences & lessons"],
+                        ["/persona <name> | /state <tier>", "Override persona or reasoning tier (reflex|limbic|cortex)"],
+                        ["/sessions", "List saved agent sessions"],
+                        ["/compact", "Compact in-session conversation history to last 4 turns"],
+                        ["/clear | /exit", "Clear conversation context or quit"],
                     ],
                 )
                 continue
@@ -2815,6 +3353,90 @@ def main() -> None:
             if low == "/clear":
                 history.clear()
                 render_notice("Conversation context cleared (long-term memory/skills preserved).", level="success")
+                continue
+            if low == "/compact":
+                if len(history) > 4:
+                    history = history[-4:]
+                render_notice(f"Compacted conversation history ({len(history)} messages retained).", level="success")
+                continue
+            if low == "/sessions":
+                s_files = sorted(sessions_dir.glob("*.json")) if sessions_dir.is_dir() else []
+                if not s_files:
+                    render_notice("No saved agent sessions found.", level="info")
+                else:
+                    render_table(
+                        f"Saved Agent Sessions ({len(s_files)})",
+                        [("Session ID", "left", "cyan"), ("Path", "left", "dim")],
+                        [[sf.stem, str(sf)] for sf in s_files[-20:]],
+                    )
+                continue
+            if low == "/model" or low.startswith("/model "):
+                arg_m = text.split(None, 1)[1].strip() if " " in text else ""
+                if not arg_m:
+                    render_notice(f"Current model: {harness.model or 'triune-local-fallback'}", level="info")
+                elif re.match(r"^(?:triune|junkie|lucid)(?:$|[-_/])", arg_m.lower()):
+                    from lucid_machines.api.routes import resolve_agent_backend
+
+                    harness.model, harness.completion_fn = resolve_agent_backend(arg_m)
+                    render_notice(f"Switched model backend to {harness.model}", level="success")
+                else:
+                    harness.model = arg_m
+                    harness.completion_fn = None
+                    render_notice(f"Switched model backend to {harness.model}", level="success")
+                continue
+            if low.startswith("/mode "):
+                m_val = low.split(None, 1)[1].strip()
+                if m_val in {"react", "pev"}:
+                    active_mode = m_val
+                    render_notice(f"Loop mode set to {active_mode.upper()}", level="success")
+                else:
+                    render_notice("Usage: /mode <react|pev>", level="warn")
+                continue
+            if low.startswith("/autonomy "):
+                a_val = low.split(None, 1)[1].strip()
+                if a_val in {"supervised", "autonomous_sandbox", "full_auto"}:
+                    active_autonomy = a_val
+                    render_notice(f"Autonomy policy set to {active_autonomy}", level="success")
+                else:
+                    render_notice("Usage: /autonomy <supervised|autonomous_sandbox|full_auto>", level="warn")
+                continue
+            if low.startswith("/workspace "):
+                w_target = text.split(None, 1)[1].strip()
+                try:
+                    new_ws = harness.rebind_workspace(w_target)
+                    render_notice(f"Workspace rebound to {new_ws}", level="success")
+                except Exception as exc:
+                    render_notice(f"Rebind failed: {exc}", level="error")
+                continue
+            if low == "/files" or low.startswith("/files "):
+                sub_p = text.split(None, 1)[1].strip() if " " in text else "."
+                res_f = harness.tools.execute("list_dir", {"path": sub_p}, memory=harness.memory)
+                if res_f.get("ok"):
+                    print("\n".join(res_f.get("result") or []))
+                else:
+                    render_notice(str(res_f.get("error") or "list_dir failed"), level="error")
+                continue
+            if low.startswith("/read "):
+                r_path = text.split(None, 1)[1].strip()
+                res_r = harness.tools.execute("read_file", {"path": r_path, "start_line": 1, "end_line": 160}, memory=harness.memory)
+                if res_r.get("ok") and isinstance(res_r.get("result"), dict):
+                    print(res_r["result"].get("content", ""))
+                else:
+                    render_notice(str(res_r.get("error") or "read_file failed"), level="error")
+                continue
+            if low == "/diff" or low.startswith("/diff "):
+                d_file = text.split(None, 1)[1].strip() if " " in text else ""
+                df_proc = _subproc.run(["git", "diff"] + (["--", d_file] if d_file else []), cwd=str(harness.workspace), capture_output=True, text=True, timeout=8)
+                render_diff_panel(d_file or "workspace", df_proc.stdout or "")
+                continue
+            if low == "/index" or low.startswith("/index "):
+                do_sync = "--sync" in low or "sync" in low
+                idx_res = harness.context_index.sync() if do_sync else harness.context_index.status()
+                render_kv_panel("Workspace Merkle-AST Index", [(k, v) for k, v in idx_res.items()], border_style="cyan")
+                continue
+            if low == "/map" or low.startswith("/map "):
+                focus_q = text.split(None, 1)[1].strip() if " " in text else ""
+                print(harness.context_index.build_repo_map(focus_query=focus_q))
                 continue
             if low == "/skills":
                 sk_list = harness.skills.summarize_catalog()
@@ -2924,20 +3546,13 @@ def main() -> None:
                 continue
 
             try:
-                res = harness.run_goal(
-                    text,
-                    max_steps=args.max_steps,
-                    on_event=_render_agent_event,
-                    auto_persona=auto_persona,
-                    auto_depth=auto_depth,
-                    auto_crystallize=not bool(args.no_auto_skill),
-                    conversation_history=history,
-                )
+                res, _ = _execute_unified_loop(text, history_ctx=history)
+                ans_txt = str(res.get("answer") or res.get("final_answer") or "")
                 history.append({"role": "user", "content": text})
-                history.append({"role": "assistant", "content": res["answer"]})
+                history.append({"role": "assistant", "content": ans_txt})
                 _save_session(history)
-                render_rule(f"{res['persona']} · {res['reasoning_depth'].upper()}")
-                print(res["answer"])
+                st_now = harness.state_controller.state
+                render_markdown(ans_txt, title=f"{st_now.persona} · {st_now.reasoning_depth.upper()}", border_style="green")
             except Exception as exc:
                 render_notice(f"Agent error: {exc}", level="error")
 
@@ -3363,12 +3978,18 @@ def main() -> None:
 
     elif args.command == "workspace":
         import json as _json
+        import os as _os
+        import subprocess
 
-        from lucid_machines.agents.tools import _has_traversal_syntax
+        from lucid_machines.agents.context_index import WorkspaceContextIndex
+        from lucid_machines.agents.loops import resolve_executable_argv, validate_terminal_command
+        from lucid_machines.agents.tools import _has_traversal_syntax, _is_protected_workspace_path
 
         def _ws_root(raw_root: str) -> Path:
             p = Path(raw_root or ".").expanduser().resolve(strict=False)
             if not p.is_dir():
+                if bool(getattr(args, "json", False)):
+                    _emit_json_error("workspace", f"Workspace directory not found: {raw_root}", code=1)
                 render_notice(f"Workspace directory not found: {raw_root}", level="error")
                 raise SystemExit(1)
             return p
@@ -3376,17 +3997,20 @@ def main() -> None:
         def _ws_confine(ws_root: Path, rel_path: str) -> Path:
             clean = str(rel_path or "").strip()
             if not clean or _has_traversal_syntax(clean):
+                if bool(getattr(args, "json", False)):
+                    _emit_json_error("workspace", f"Rejected invalid or traversal path: {rel_path!r}", code=2)
                 render_notice(f"Rejected invalid or traversal path: {rel_path!r}", level="error")
                 raise SystemExit(2)
             cand = (ws_root / clean).resolve(strict=False)
             if not (cand == ws_root or cand.is_relative_to(ws_root)):
+                if bool(getattr(args, "json", False)):
+                    _emit_json_error("workspace", f"Path escapes workspace root: {rel_path!r}", code=2)
                 render_notice(f"Path escapes workspace root: {rel_path!r}", level="error")
                 raise SystemExit(2)
             return cand
 
+        use_json = bool(getattr(args, "json", False))
         if args.ws_action == "status":
-            import subprocess
-
             ws_root = _ws_root(args.path)
             branch = "-"
             dirty_cnt = 0
@@ -3418,21 +4042,40 @@ def main() -> None:
                 else 0
             )
             ckpt_count = len(list((ws_root / "checkpoints").glob("*.pt"))) if (ws_root / "checkpoints").is_dir() else 0
+            idx_st = WorkspaceContextIndex(ws_root).status()
             ws_rows: list[tuple[str, object]] = [
                 ("Root", str(ws_root)),
                 ("Git Branch", branch),
                 ("Git Dirty Entries", dirty_cnt),
                 ("Model Configs", cfg_count),
                 ("Checkpoints (.pt)", ckpt_count),
+                ("Index Hash", idx_st.get("root_hash") or "not-indexed"),
+                ("Indexed", f"{idx_st.get('file_count', 0)} files / {idx_st.get('symbol_count', 0)} symbols"),
             ]
+            sess_step = None
             sess = ws_root / "checkpoints" / "session_state.json"
             if sess.is_file():
                 try:
                     sd = _json.loads(sess.read_text(encoding="utf-8"))
-                    ws_rows.append(("Session Step", sd.get("step", "?")))
+                    sess_step = sd.get("step", "?")
+                    ws_rows.append(("Session Step", sess_step))
                 except Exception:
                     pass
-            render_kv_panel("Workspace Status", ws_rows, border_style="cyan")
+            if use_json:
+                _emit_json(
+                    {
+                        "status": "ok",
+                        "root": str(ws_root),
+                        "branch": branch,
+                        "dirty_count": dirty_cnt,
+                        "model_configs": cfg_count,
+                        "checkpoints": ckpt_count,
+                        "session_step": sess_step,
+                        "context_index": idx_st,
+                    }
+                )
+            else:
+                render_kv_panel("Workspace Status", ws_rows, border_style="cyan")
         elif args.ws_action == "tree":
             ws_root = _ws_root(args.path)
             max_depth = max(1, int(args.depth))
@@ -3447,6 +4090,7 @@ def main() -> None:
                 ".ruff_cache",
             }
             lines: list[str] = [str(ws_root)]
+            tree_items: list[dict[str, Any]] = []
 
             def _walk(cur: Path, depth: int, prefix: str) -> None:
                 if depth > max_depth:
@@ -3460,31 +4104,196 @@ def main() -> None:
                     connector = "└── " if idx == len(entries) - 1 else "├── "
                     suffix = "/" if entry.is_dir() else ""
                     lines.append(f"{prefix}{connector}{entry.name}{suffix}")
+                    tree_items.append(
+                        {
+                            "path": str(entry.relative_to(ws_root)).replace("\\", "/"),
+                            "is_dir": entry.is_dir(),
+                        }
+                    )
                     if entry.is_dir() and depth < max_depth:
                         ext = "    " if idx == len(entries) - 1 else "│   "
                         _walk(entry, depth + 1, prefix + ext)
 
             _walk(ws_root, 1, "")
-            print("\n".join(lines))
+            if use_json:
+                _emit_json({"status": "ok", "root": str(ws_root), "entries": tree_items})
+            else:
+                print("\n".join(lines))
         elif args.ws_action == "read":
             ws_root = _ws_root(args.path)
             rel = args.file or args.file_pos
             if not rel:
+                if use_json:
+                    _emit_json_error("workspace", "Provide a relative file path to read.", code=2)
                 render_notice("Provide a relative file path to read.", level="error")
                 raise SystemExit(2)
             target_file = _ws_confine(ws_root, rel)
             if not target_file.is_file():
+                if use_json:
+                    _emit_json_error("workspace", f"File not found inside workspace: {rel}", code=1)
                 render_notice(f"File not found inside workspace: {rel}", level="error")
                 raise SystemExit(1)
             raw_bytes = target_file.read_bytes()
             if b"\x00" in raw_bytes[:4096]:
+                if use_json:
+                    _emit_json_error("workspace", f"Refusing to display binary file: {rel}", code=2)
                 render_notice(f"Refusing to display binary file: {rel}", level="error")
                 raise SystemExit(2)
             text_lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
             start_idx = max(1, int(args.start))
             end_idx = min(len(text_lines), max(start_idx, int(args.end)))
-            for ln_no in range(start_idx, end_idx + 1):
-                print(f"{ln_no:>5} | {text_lines[ln_no - 1]}")
+            if use_json:
+                _emit_json(
+                    {
+                        "status": "ok",
+                        "path": str(target_file.relative_to(ws_root)).replace("\\", "/"),
+                        "start": start_idx,
+                        "end": end_idx,
+                        "total_lines": len(text_lines),
+                        "lines": text_lines[start_idx - 1 : end_idx],
+                    }
+                )
+            else:
+                for ln_no in range(start_idx, end_idx + 1):
+                    print(f"{ln_no:>5} | {text_lines[ln_no - 1]}")
+        elif args.ws_action == "search":
+            ws_root = _ws_root(args.path)
+            q = str(args.query or "")
+            flags = 0 if args.case_sensitive else re.IGNORECASE
+            try:
+                rx = re.compile(q if args.regex else re.escape(q), flags)
+            except re.error as exc:
+                _cli_fail(f"Invalid search pattern: {exc}", code=2, use_json=use_json, command="workspace")
+            skip_dirs = {".git", "node_modules", "__pycache__", "studio_env", ".venv", "venv", "dist", "build"}
+            matches: list[dict[str, Any]] = []
+            max_res = max(1, int(args.max_results))
+            for dirpath, dirnames, filenames in _os.walk(ws_root):
+                dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+                for fname in filenames:
+                    fp = Path(dirpath) / fname
+                    if _is_protected_workspace_path(ws_root, fp):
+                        continue
+                    try:
+                        raw = fp.read_bytes()
+                        if b"\x00" in raw[:4096]:
+                            continue
+                        rel_p = str(fp.relative_to(ws_root)).replace("\\", "/")
+                        for idx, ln_txt in enumerate(raw.decode("utf-8", errors="replace").splitlines(), 1):
+                            if rx.search(ln_txt):
+                                matches.append({"file": rel_p, "line": idx, "text": ln_txt.strip()[:180]})
+                                if len(matches) >= max_res:
+                                    break
+                    except OSError:
+                        continue
+                    if len(matches) >= max_res:
+                        break
+                if len(matches) >= max_res:
+                    break
+            if use_json:
+                _emit_json({"status": "ok", "query": q, "count": len(matches), "matches": matches})
+            else:
+                render_table(
+                    f"Workspace Search: {q!r} ({len(matches)} matches)",
+                    [("File", "left", "cyan"), ("Line", "right", "yellow"), ("Match", "left", "white")],
+                    [[m["file"], m["line"], m["text"][:100]] for m in matches[:40]],
+                )
+        elif args.ws_action in ("diff", "git"):
+            ws_root = _ws_root(args.path)
+            target_rel = str(getattr(args, "file_pos", "") or "").strip()
+            if target_rel:
+                tpath = _ws_confine(ws_root, target_rel)
+                target_rel = str(tpath.relative_to(ws_root)).replace("\\", "/")
+            if not (ws_root / ".git").exists():
+                payload = {"status": "ok", "is_git": False, "branch": "-", "entries": [], "diff": ""}
+                if use_json:
+                    _emit_json(payload)
+                else:
+                    render_notice("Workspace is not a git repository.", level="warn")
+            else:
+                br = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(ws_root), capture_output=True, text=True, timeout=6)
+                st = subprocess.run(["git", "status", "--porcelain"], cwd=str(ws_root), capture_output=True, text=True, timeout=6)
+                diff_cmd = ["git", "diff"] + (["--", target_rel] if target_rel else [])
+                df = subprocess.run(diff_cmd, cwd=str(ws_root), capture_output=True, text=True, timeout=8)
+                branch = br.stdout.strip() if br.returncode == 0 else "-"
+                entries = [ln for ln in (st.stdout or "").splitlines() if ln.strip()]
+                diff_txt = (df.stdout or "")[:32768]
+                if use_json:
+                    _emit_json({"status": "ok", "is_git": True, "branch": branch, "entries": entries, "diff": diff_txt})
+                elif args.ws_action == "git":
+                    render_kv_panel("Workspace Git", [("Branch", branch), ("Changes", len(entries))], border_style="cyan")
+                    if entries:
+                        print("\n".join(entries[:40]))
+                else:
+                    render_diff_panel(target_rel or "workspace", diff_txt)
+        elif args.ws_action == "run":
+            ws_root = _ws_root(args.path)
+            raw_argv = [c for c in (getattr(args, "cmd", None) or []) if c != "--"]
+            if not raw_argv:
+                _cli_fail("Provide a command to run, e.g. `kcx workspace run python -m pytest -q`", code=2, use_json=use_json, command="workspace")
+            try:
+                argv = validate_terminal_command(raw_argv, ws_root)
+            except PermissionError as exc:
+                _cli_fail(str(exc), code=2, use_json=use_json, command="workspace")
+            exec_argv = resolve_executable_argv(argv)
+            t0_cmd = time.perf_counter()
+            proc = subprocess.run(
+                exec_argv,
+                shell=False,
+                cwd=str(ws_root),
+                capture_output=True,
+                text=True,
+                timeout=max(1, min(30, int(args.timeout))),
+            )
+            dt_ms = round((time.perf_counter() - t0_cmd) * 1000.0, 1)
+            res_cmd = {
+                "status": "ok" if proc.returncode == 0 else "error",
+                "ok": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "command": argv,
+                "stdout": (proc.stdout or "")[:32768],
+                "stderr": (proc.stderr or "")[:16384],
+                "duration_ms": dt_ms,
+            }
+            if use_json:
+                _emit_json(res_cmd)
+            else:
+                render_tool_result_card("run", " ".join(argv), proc.returncode == 0, (proc.stdout or proc.stderr or "").strip(), dt_ms)
+                if proc.stdout:
+                    print(proc.stdout.rstrip())
+                if proc.stderr:
+                    print(proc.stderr.rstrip())
+            if proc.returncode != 0:
+                raise SystemExit(proc.returncode)
+        elif args.ws_action == "index":
+            ws_root = _ws_root(args.path)
+            idx = WorkspaceContextIndex(ws_root)
+            res = idx.sync(force=bool(args.force)) if (args.sync or args.force) else idx.status()
+            if use_json:
+                _emit_json({"status": "ok", **res})
+            else:
+                render_kv_panel("Workspace Merkle-AST Index", [(k, v) for k, v in res.items()], border_style="cyan")
+        elif args.ws_action == "context":
+            ws_root = _ws_root(args.path)
+            idx = WorkspaceContextIndex(ws_root)
+            hits = idx.query(args.query, top_k=args.top_k, depth=args.depth)
+            st = idx.status()
+            if use_json:
+                _emit_json({"status": "ok", "root_hash": st.get("root_hash"), "query": args.query, "hits": hits})
+            else:
+                render_table(
+                    f"Context Index Query ({len(hits)} hits · #{str(st.get('root_hash', ''))[:8]})",
+                    [("Score", "right", "green"), ("Location", "left", "cyan"), ("Symbol", "left", "yellow"), ("Preview", "left", "white")],
+                    [[f"{h['score']:.4f}", f"{h['path']}:{h['start_line']}-{h['end_line']}", h.get("symbol") or "-", " ".join(str(h.get("snippet") or "").splitlines())[:80]] for h in hits],
+                )
+        elif args.ws_action == "map":
+            ws_root = _ws_root(args.path)
+            idx = WorkspaceContextIndex(ws_root)
+            rmap = idx.build_repo_map(focus_query=args.focus, max_chars=args.max_chars)
+            st = idx.status()
+            if use_json:
+                _emit_json({"status": "ok", "root_hash": st.get("root_hash"), "repo_map": rmap})
+            else:
+                print(rmap)
         elif args.ws_action == "init":
             ws_root = Path(args.path or ".").expanduser().resolve(strict=False)
             ws_root.mkdir(parents=True, exist_ok=True)
@@ -3501,6 +4310,183 @@ def main() -> None:
             )
         else:
             _get_subparser(parser, "workspace").print_help()
+            raise SystemExit(2)
+
+    elif args.command == "skills":
+        from lucid_machines.agents.skills import SkillLibrary, _slugify
+
+        use_json = bool(getattr(args, "json", False))
+        ws_root = Path(getattr(args, "workspace", ".") or ".").expanduser().resolve(strict=False)
+        store_skills = Path(getattr(args, "store_dir", "checkpoints/agent_harness")) / "skills"
+        extra_dirs = [d for d in (ws_root / "checkpoints/agent_harness/skills", ws_root / ".agent/skills", ws_root / ".agents/skills", ws_root / "skills") if d.is_dir() and d.resolve(strict=False) != store_skills.resolve(strict=False)]
+        slib = SkillLibrary(store_skills, extra_skill_dirs=extra_dirs)
+
+        if args.skills_action == "list":
+            cat = slib.summarize_catalog()
+            if use_json:
+                _emit_json({"status": "ok", "workspace": str(ws_root), "skills": cat})
+            elif not cat:
+                render_notice("No procedural skills discovered yet.", level="info")
+            else:
+                render_table(
+                    f"Procedural Skills ({len(cat)})",
+                    [("Slug", "left", "cyan"), ("Uses", "right", "white"), ("Success", "right", "green"), ("Description", "left", "white")],
+                    [[s["slug"], s["uses"], f"{int(s['success_rate'] * 100)}%", s["description"][:70]] for s in cat],
+                )
+        elif args.skills_action == "read":
+            sk = slib.get(args.slug) or slib.get(_slugify(args.slug))
+            if sk is None:
+                _cli_fail(f"Skill '{args.slug}' not found.", code=1, use_json=use_json, command="skills")
+            if use_json:
+                _emit_json({"status": "ok", "skill": sk.to_dict()})
+            else:
+                render_markdown(f"# {sk.name} (`{sk.slug}`)\n\n{sk.description}\n\n{sk.instructions}", title=f"Skill: {sk.slug}", border_style="cyan")
+        elif args.skills_action == "create":
+            helper_code = None
+            if getattr(args, "helper_file", None):
+                hp = Path(args.helper_file).expanduser().resolve(strict=False)
+                if not hp.is_file():
+                    _cli_fail(f"Helper file not found: {args.helper_file}", code=1, use_json=use_json, command="skills")
+                helper_code = hp.read_text(encoding="utf-8")
+            triggers = [t.strip() for t in str(args.triggers).split(",") if t.strip()] if args.triggers else None
+            sk = slib.create_skill(
+                name=args.name,
+                description=args.description,
+                instructions=args.instructions or "",
+                triggers=triggers,
+                helper_code=helper_code,
+            )
+            if use_json:
+                _emit_json({"status": "ok", "skill": sk.to_dict()})
+            else:
+                render_notice(f"Created skill `{sk.slug}` at {sk.source_path}", level="success")
+        elif args.skills_action == "delete":
+            deleted = slib.delete_skill(args.slug) or slib.delete_skill(_slugify(args.slug))
+            if not deleted:
+                _cli_fail(f"Skill '{args.slug}' not found.", code=1, use_json=use_json, command="skills")
+            if use_json:
+                _emit_json({"status": "ok", "deleted": True, "slug": _slugify(args.slug)})
+            else:
+                render_notice(f"Deleted skill `{args.slug}`.", level="success")
+        else:
+            _get_subparser(parser, "skills").print_help()
+            raise SystemExit(2)
+
+    elif args.command == "auth":
+        import os as _os
+        import urllib.request as _urlreq
+
+        use_json = bool(getattr(args, "json", False))
+        _ENV_KEY_MAP = {
+            "openai": ("OPENAI_API_KEY",),
+            "anthropic": ("ANTHROPIC_API_KEY",),
+            "gemini": ("GEMINI_API_KEY",),
+            "huggingface": ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"),
+            "openrouter": ("OPENROUTER_API_KEY",),
+        }
+
+        def _read_keyring_secret_torch_free(secret_name: str) -> str:
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    class CREDENTIALW(ctypes.Structure):
+                        _fields_ = [
+                            ("Flags", wintypes.DWORD),
+                            ("Type", wintypes.DWORD),
+                            ("TargetName", wintypes.LPWSTR),
+                            ("Comment", wintypes.LPWSTR),
+                            ("LastWritten", wintypes.FILETIME),
+                            ("CredentialBlobSize", wintypes.DWORD),
+                            ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                            ("Persist", wintypes.DWORD),
+                            ("AttributeCount", wintypes.DWORD),
+                            ("Attributes", ctypes.c_void_p),
+                            ("TargetAlias", wintypes.LPWSTR),
+                            ("UserName", wintypes.LPWSTR),
+                        ]
+
+                    advapi32 = ctypes.WinDLL("Advapi32.dll", use_last_error=True)
+                    advapi32.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+                    advapi32.CredReadW.restype = wintypes.BOOL
+                    advapi32.CredFree.argtypes = [ctypes.c_void_p]
+                    advapi32.CredFree.restype = None
+                    for svc in ("LucidMachines Studio", "Polysom Studio", "Triune Studio"):
+                        cred = ctypes.POINTER(CREDENTIALW)()
+                        if advapi32.CredReadW(f"{svc}:{secret_name}", 1, 0, ctypes.byref(cred)):
+                            try:
+                                blob = ctypes.string_at(cred.contents.CredentialBlob, cred.contents.CredentialBlobSize)
+                                val = blob.decode("utf-8", errors="ignore").strip()
+                                if val:
+                                    return val
+                            finally:
+                                advapi32.CredFree(cred)
+                except Exception:
+                    return ""
+                return ""
+            try:
+                import keyring
+
+                for svc in ("LucidMachines Studio", "Polysom Studio", "Triune Studio"):
+                    val = keyring.get_password(svc, secret_name) or ""
+                    if val:
+                        return val
+            except Exception:
+                pass
+            return ""
+
+        def _probe_ollama_live() -> bool:
+            host = (_os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
+            if not host.startswith(("http://", "https://")):
+                host = f"http://{host}"
+            try:
+                with _urlreq.urlopen(f"{host}/api/tags", timeout=0.4) as resp:
+                    return getattr(resp, "status", 200) == 200
+            except Exception:
+                return False
+
+        def _collect_auth_status() -> dict[str, dict[str, Any]]:
+            out: dict[str, dict[str, Any]] = {}
+            for pname in ("openai", "anthropic", "gemini", "huggingface", "openrouter"):
+                raw_k = next((_os.environ.get(ek, "") for ek in _ENV_KEY_MAP[pname] if _os.environ.get(ek)), "")
+                if not raw_k:
+                    kr_name = "hf_token" if pname == "huggingface" else f"byok:{pname}"
+                    raw_k = _read_keyring_secret_torch_free(kr_name)
+                configured = bool(raw_k)
+                out[pname] = {"configured": configured, "masked_key": _mask_secret_value(raw_k) if configured else "-"}
+            ol_live = _probe_ollama_live()
+            out["ollama"] = {"configured": ol_live, "masked_key": "live" if ol_live else "-"}
+            return out
+
+        if args.auth_action == "status":
+            prov_status = _collect_auth_status()
+            rows = [[p, "yes" if info["configured"] else "no", info["masked_key"]] for p, info in prov_status.items()]
+            if use_json:
+                _emit_json({"status": "ok", "providers": prov_status})
+            else:
+                render_table("Provider Auth Status", [("Provider", "left", "cyan"), ("Configured", "center", "green"), ("Key / Endpoint", "left", "dim")], rows)
+        elif args.auth_action == "set":
+            from lucid_machines.modules.manager import ModuleManager
+
+            mm = ModuleManager()
+            res = mm.save_byok_keys({args.provider: args.key})
+            if not res.get("success", True):
+                _cli_fail(str(res.get("message") or "Failed to save key"), code=1, use_json=use_json, command="auth")
+            if use_json:
+                _emit_json({"status": "ok", "provider": args.provider, "masked_key": _mask_secret_value(args.key)})
+            else:
+                render_notice(f"Saved {args.provider} key ({_mask_secret_value(args.key)}) in secure keyring.", level="success")
+        elif args.auth_action == "test":
+            prov_status = _collect_auth_status()
+            targets = [args.provider] if args.provider else list(prov_status.keys())
+            results = {p: bool((prov_status.get(p) or {}).get("configured", False)) for p in targets}
+            if use_json:
+                _emit_json({"status": "ok", "ready": results})
+            else:
+                render_table("Provider Readiness", [("Provider", "left", "cyan"), ("Ready", "center", "green")], [[p, "yes" if ok else "no"] for p, ok in results.items()])
+        else:
+            _get_subparser(parser, "auth").print_help()
             raise SystemExit(2)
 
     else:

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { SystemDrawing } from "./components/SystemDrawing";
 import { SurrealStudy } from "./components/SurrealStudy";
 import { ContactModal, type ContactPreset } from "./components/ContactModal";
+import { GateLoader } from "./components/GateLoader";
 import releaseManifest from "../release-manifest.json";
 
 const repository = `https://github.com/${releaseManifest.repository}`;
@@ -204,6 +205,7 @@ export default function App() {
   const [refracted, setRefracted] = useState(false);
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [contactPreset, setContactPreset] = useState<ContactPreset | null>(null);
+  const [gateReplayKey, setGateReplayKey] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const modalTrigger = useRef<HTMLButtonElement>(null);
   const contactTrigger = useRef<HTMLElement | null>(null);
@@ -220,6 +222,64 @@ export default function App() {
     updateHeader();
     window.addEventListener("scroll", updateHeader, { passive: true });
     return () => window.removeEventListener("scroll", updateHeader);
+  }, []);
+
+  useEffect(() => {
+    const rootEl = document.documentElement;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (!reduced) {
+      rootEl.classList.add("motion-ready");
+    }
+
+    const targets = Array.from(document.querySelectorAll<HTMLElement>("[data-reveal]"));
+    const revealObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add("is-visible");
+            revealObserver.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.08, rootMargin: "0px 0px -40px 0px" },
+    );
+    targets.forEach((el) => revealObserver.observe(el));
+
+    let rafId = 0;
+    const applyScrollMotion = () => {
+      rafId = 0;
+      const scrollY = window.scrollY;
+      const maxScroll = Math.max(1, rootEl.scrollHeight - window.innerHeight);
+      const progress = Math.min(1, Math.max(0, scrollY / maxScroll));
+      rootEl.style.setProperty("--scroll-progress", progress.toFixed(4));
+
+      if (!reduced) {
+        const heroParallax = Math.min(80, scrollY * 0.14);
+        rootEl.style.setProperty("--hero-parallax", `${heroParallax.toFixed(1)}px`);
+
+        document.querySelectorAll<HTMLElement>("[data-parallax]").forEach((el) => {
+          const factor = parseFloat(el.dataset.parallax || "0.06");
+          const rect = el.getBoundingClientRect();
+          const centerOffset = rect.top + rect.height * 0.5 - window.innerHeight * 0.5;
+          el.style.setProperty("--parallax-y", `${(-centerOffset * factor).toFixed(1)}px`);
+        });
+      }
+    };
+
+    const onScroll = () => {
+      if (!rafId) rafId = window.requestAnimationFrame(applyScrollMotion);
+    };
+    applyScrollMotion();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll, { passive: true });
+
+    return () => {
+      rootEl.classList.remove("motion-ready");
+      revealObserver.disconnect();
+      if (rafId) window.cancelAnimationFrame(rafId);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
   }, []);
 
   useEffect(() => {
@@ -286,6 +346,8 @@ export default function App() {
 
   return (
     <>
+      <GateLoader replayKey={gateReplayKey} />
+      <div className="scroll-progress-bar" aria-hidden="true" />
       <a className="skip-link" href="#main">
         Skip to content
       </a>
@@ -409,19 +471,28 @@ export default function App() {
               <Symbol className="seal-eye" />
               <span>Discover Junkie</span>
             </a>
-            <button
-              type="button"
-              className="perspective-control"
-              aria-pressed={refracted}
-              onClick={() => setRefracted(!refracted)}
-            >
-              <span className="perspective-icon" aria-hidden="true">
-                <i />
-                <i />
-              </span>
-              Change view
-              <span>{refracted ? "II" : "I"}</span>
-            </button>
+            <div className="hero-controls-row">
+              <button
+                type="button"
+                className="perspective-control"
+                onClick={() => setGateReplayKey((prev) => prev + 1)}
+              >
+                Enter gate
+              </button>
+              <button
+                type="button"
+                className="perspective-control"
+                aria-pressed={refracted}
+                onClick={() => setRefracted(!refracted)}
+              >
+                <span className="perspective-icon" aria-hidden="true">
+                  <i />
+                  <i />
+                </span>
+                Change view
+                <span>{refracted ? "II" : "I"}</span>
+              </button>
+            </div>
             <span className="hero-art-caption">Surreal studies, no. {refracted ? "02" : "01"}</span>
           </div>
 
@@ -444,7 +515,7 @@ export default function App() {
             </span>
           </div>
           <div className="model-gallery page-gutter">
-            <div className="model-content">
+            <div className="model-content" data-reveal="">
               <div className="model-heading">
                 <span className="model-preface">Introducing</span>
                 <h2>
@@ -471,7 +542,7 @@ export default function App() {
                 </button>
               </div>
             </div>
-            <figure className="model-visual">
+            <figure className="model-visual" data-parallax="0.06" data-reveal="">
               <span className="frame-outline" aria-hidden="true" />
               <span className="paper-moon" aria-hidden="true" />
               <div className="model-art-mat">
@@ -590,9 +661,14 @@ export default function App() {
                 <div className="system-command">
                   <span aria-hidden="true">$</span>
                   <code>{item.command}</code>
-                  <span>
+                  <a
+                    className="system-command-link"
+                    href={repository}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
                     Open source <Arrow />
-                  </span>
+                  </a>
                 </div>
               </div>
             ))}
@@ -755,8 +831,8 @@ export default function App() {
           </div>
         </section>
 
-        <section className="evidence-section page-gutter" aria-labelledby="evidence-title">
-          <div className="evidence-heading">
+        <section id="evidence" className="evidence-section page-gutter" aria-labelledby="evidence-title">
+          <div className="evidence-heading" data-reveal="">
             <p className="eyebrow">Research in practice</p>
             <h2 id="evidence-title">
               Ambitious models.
@@ -784,7 +860,7 @@ export default function App() {
               Reported Triune configuration. See methodology and hardware details.
             </span>
           </div>
-          <div className="evidence-stair" aria-hidden="true">
+          <div className="evidence-stair" aria-hidden="true" data-parallax="0.05">
             <SurrealStudy type={0} />
           </div>
         </section>
@@ -862,7 +938,7 @@ export default function App() {
 
           <div className="paper-cards-grid">
             {researchPapers.map((paper) => (
-              <article key={paper.id} className="paper-card">
+              <article key={paper.id} className="paper-card" data-reveal="">
                 <div className="paper-card-top">
                   <span className="eyebrow">{paper.number}</span>
                   <button
@@ -915,8 +991,8 @@ export default function App() {
         <section id="company" className="company-section section-space page-gutter">
           <SectionLabel number="04">Lucid Machines</SectionLabel>
           <div className="company-layout">
-            <div className="company-art" aria-hidden="true">
-              <div className="company-portal">
+            <div className="company-art" aria-hidden="true" data-reveal="">
+              <div className="company-portal" data-parallax="0.05">
                 <img src="/dream-sky.webp" width="1536" height="864" alt="" decoding="async" />
               </div>
               <Symbol className="company-symbol" />

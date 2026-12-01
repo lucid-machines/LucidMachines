@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import json
 import os
@@ -15,8 +16,6 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List
-
-from lucid_machines.runtime.sandbox import PythonSandbox
 
 _ALLOWED_LOCAL_HTTP_PORTS: frozenset[int] = frozenset({11434, *range(8000, 8021)})
 
@@ -92,6 +91,91 @@ class Tool:
 
     def run(self, *args: Any, **kwargs: Any) -> Any:
         return self.func(*args, **kwargs)
+
+
+_ARG_ALIASES: dict[str, tuple[str, ...]] = {
+    "path": ("file_path", "filepath", "filename", "file", "dir", "directory", "target"),
+    "directory": ("dir", "path", "folder"),
+    "target_text": ("old_text", "old_string", "search", "find", "before"),
+    "replacement_text": ("new_text", "new_string", "replace", "after"),
+    "pattern": ("query", "regex", "search", "term"),
+    "command": ("cmd", "shell_command", "script"),
+    "name_or_slug": ("slug", "skill", "name", "skill_name"),
+    "instructions": ("body", "content", "guide", "steps_text"),
+    "locals_json": ("locals", "args", "arguments", "params"),
+}
+
+
+def _coerce_arg_value(value: Any, param: inspect.Parameter) -> Any:
+    ann = param.annotation
+    if ann is inspect.Parameter.empty or value is None:
+        return value
+    ann_str = str(ann)
+    if (ann is int or ann_str == "int") and not isinstance(value, bool):
+        if isinstance(value, (int, float, str)):
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                return value
+    if (ann is float or ann_str == "float") and not isinstance(value, bool):
+        if isinstance(value, (int, float, str)):
+            try:
+                return float(value)
+            except (ValueError, TypeError):
+                return value
+    if ann is bool or ann_str == "bool":
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in {"true", "1", "yes"}:
+                return True
+            if low in {"false", "0", "no"}:
+                return False
+    if (ann is str or ann_str == "str") and isinstance(value, (dict, list)):
+        return json.dumps(value)
+    return value
+
+
+def _normalize_tool_kwargs(tool: Tool, raw_kwargs: Dict[str, Any]) -> tuple[Dict[str, Any], str | None]:
+    """Map common LLM argument aliases, coerce scalar types, and strip unknown extra kwargs."""
+    sig = inspect.signature(tool.func)
+    params = sig.parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    working = dict(raw_kwargs)
+
+    # Apply alias mappings only for parameters the tool actually accepts and doesn't already have
+    for canonical, aliases in _ARG_ALIASES.items():
+        if canonical in params and canonical not in working:
+            for alias in aliases:
+                if alias in working and alias not in params:
+                    working[canonical] = working.pop(alias)
+                    break
+
+    if accepts_var_kw:
+        return working, None
+
+    filtered: Dict[str, Any] = {}
+    for pname, param in params.items():
+        if pname in working:
+            filtered[pname] = _coerce_arg_value(working[pname], param)
+
+    missing = [
+        pname
+        for pname, param in params.items()
+        if param.default is inspect.Parameter.empty
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and pname not in filtered
+    ]
+    if missing:
+        expected = [
+            f"{pname}{'*' if p.default is inspect.Parameter.empty else ''}"
+            for pname, p in params.items()
+            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ]
+        return filtered, (
+            f"Missing required argument(s) {missing} for tool '{tool.name}'. "
+            f"Expected signature: {tool.name}({', '.join(expected)})"
+        )
+    return filtered, None
 
 
 class ToolRegistry:
@@ -183,12 +267,20 @@ class ToolRegistry:
                 memory.record_tool_outcome(name, success=False, latency_ms=0.0, error=err, context=context)
             return {"ok": False, "result": None, "error": err, "latency_ms": 0.0}
 
-        kwargs = dict(arguments or {})
+        raw_kwargs = dict(arguments or {})
+        kwargs, sig_err = _normalize_tool_kwargs(tool, raw_kwargs)
+        if sig_err is not None:
+            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            if memory is not None:
+                memory.record_tool_outcome(name, success=False, latency_ms=dt_ms, error=sig_err, context=context)
+            return {"ok": False, "result": None, "error": sig_err, "latency_ms": dt_ms}
         try:
             res = tool.run(**kwargs)
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            # Treat explicit {"status": "error"} returns as failures for learning accuracy
-            is_err_dict = isinstance(res, dict) and (res.get("status") == "error" or res.get("success") is False)
+            # Treat explicit error statuses / ok=False returns as failures for learning accuracy
+            is_err_dict = isinstance(res, dict) and (
+                res.get("status") == "error" or res.get("success") is False or res.get("ok") is False
+            )
             if is_err_dict:
                 err_msg = str(res.get("error") or res.get("message") or "Tool reported error")
                 if memory is not None:
@@ -221,8 +313,14 @@ class ToolRegistry:
             key=lambda t: (0 if t.name in preferred else 1, t.category, t.name),
         )
         for t in ordered:
-            schema_props = (t.parameters_schema or {}).get("properties") or {}
-            args_sig = ", ".join(schema_props.keys())
+            schema = t.parameters_schema or {}
+            schema_props = schema.get("properties") or {}
+            required_set = set(schema.get("required") or [])
+            arg_parts = [
+                f"{arg}{'*' if arg in required_set else ''}: {str((meta or {}).get('type', 'any'))}"
+                for arg, meta in schema_props.items()
+            ]
+            args_sig = ", ".join(arg_parts)
             star = " [preferred]" if t.name in preferred else ""
             hint_part = f" ({hints[t.name]})" if t.name in hints else ""
             lines.append(f"- {t.name}({args_sig}){star}: {t.description}{hint_part}")
@@ -278,6 +376,7 @@ def build_integrated_toolbelt(
     memory: Any = None,
     skills: Any = None,
     state_controller: Any = None,
+    context_index: Any = None,
     subagent_runner: Callable[[str, str | None], Any] | None = None,
     allow_shell: bool = False,
     allow_writes: bool = True,
@@ -285,15 +384,44 @@ def build_integrated_toolbelt(
 ) -> ToolRegistry:
     """Create a rich integrated ToolRegistry spanning filesystem, runtime, memory, skills & personas."""
     ws_state: Dict[str, Path] = {"root": Path(workspace).expanduser().resolve(strict=False)}
-    sandbox = PythonSandbox(timeout=10, max_memory_mb=256)
+    ctx_state: Dict[str, Any] = {"index": context_index}
+    sandbox_holder: Dict[str, Any] = {"instance": None}
+
+    def _get_sandbox() -> Any:
+        if sandbox_holder["instance"] is None:
+            from lucid_machines.runtime.sandbox import PythonSandbox
+
+            sandbox_holder["instance"] = PythonSandbox(timeout=10, max_memory_mb=256)
+        return sandbox_holder["instance"]
+
     reg = ToolRegistry()
     reg._workspace_root = ws_state["root"]
+
+    def _get_context_index() -> Any:
+        if ctx_state["index"] is None:
+            from .context_index import WorkspaceContextIndex
+
+            ctx_state["index"] = WorkspaceContextIndex(ws_state["root"])
+        return ctx_state["index"]
+
+    def _refresh_indexed_file(rel_path: str) -> str | None:
+        try:
+            idx = _get_context_index()
+            info = idx.refresh_file(rel_path)
+            return str(info.get("content_hash") or "") or None
+        except Exception:
+            return None
 
     def _rebind_ws(new_root: Path) -> Path:
         resolved = Path(new_root).expanduser().resolve(strict=True)
         if not resolved.is_dir():
             raise NotADirectoryError(f"Workspace root is not a directory: {new_root}")
         ws_state["root"] = resolved
+        if ctx_state["index"] is not None:
+            from .context_index import WorkspaceContextIndex
+
+            store_dir = getattr(ctx_state["index"], "store_dir", "checkpoints/agent_harness")
+            ctx_state["index"] = WorkspaceContextIndex(resolved, store_dir=store_dir)
         return resolved
 
     reg._rebind_fn = _rebind_ws
@@ -415,7 +543,9 @@ def build_integrated_toolbelt(
                 raise PermissionError(f"Refusing to write to protected workspace path: {path}")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-            return {"status": "ok", "path": str(target.relative_to(ws)).replace("\\", "/"), "bytes": len(content)}
+            rel = str(target.relative_to(ws)).replace("\\", "/")
+            chash = _refresh_indexed_file(rel)
+            return {"status": "ok", "path": rel, "bytes": len(content), "content_hash": chash}
 
         reg.register(
             "write_file",
@@ -441,7 +571,9 @@ def build_integrated_toolbelt(
                 raise ValueError("Target snippet does not match exact file text; read_file first.")
             count = raw.count(target_text)
             target.write_text(raw.replace(target_text, replacement_text), encoding="utf-8")
-            return {"status": "ok", "path": str(target.relative_to(ws)).replace("\\", "/"), "replacements": count}
+            rel = str(target.relative_to(ws)).replace("\\", "/")
+            chash = _refresh_indexed_file(rel)
+            return {"status": "ok", "path": rel, "replacements": count, "content_hash": chash}
 
         reg.register(
             "edit_file",
@@ -470,6 +602,7 @@ def build_integrated_toolbelt(
                 raise IsADirectoryError(f"Refusing to delete non-empty directory via delete_file: {path}")
             rel = str(target.relative_to(ws)).replace("\\", "/")
             target.unlink()
+            _refresh_indexed_file(rel)
             return {"status": "ok", "deleted": rel}
 
         reg.register(
@@ -500,10 +633,65 @@ def build_integrated_toolbelt(
         "git_status", "Show short git status of modified/untracked files.", tool_git_status, category="workspace"
     )
 
+    def tool_query_workspace_context(query: str, top_k: int = 6, depth: str = "limbic") -> dict[str, Any]:
+        idx = _get_context_index()
+        hits = idx.query(query, top_k=top_k, depth=depth)
+        st = idx.status()
+        return {"root_hash": st.get("root_hash"), "hits": hits, "count": len(hits)}
+
+    reg.register(
+        "query_workspace_context",
+        "Search the content-hashed AST + FTS5 + SimHash workspace index for relevant files and symbol ranges.",
+        tool_query_workspace_context,
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "top_k": {"type": "integer"},
+                "depth": {"type": "string"},
+            },
+            "required": ["query"],
+        },
+        category="workspace",
+    )
+
+    def tool_get_repo_map(focus_query: str = "", max_chars: int = 2600) -> dict[str, Any]:
+        idx = _get_context_index()
+        repo_map = idx.build_repo_map(focus_query=focus_query, max_chars=max_chars)
+        return {"root_hash": idx.status().get("root_hash"), "repo_map": repo_map}
+
+    reg.register(
+        "get_repo_map",
+        "Return a compact Merkle-stamped structural RepoMap of top workspace files and symbol signatures.",
+        tool_get_repo_map,
+        {
+            "type": "object",
+            "properties": {"focus_query": {"type": "string"}, "max_chars": {"type": "integer"}},
+        },
+        category="workspace",
+    )
+
+    def tool_index_workspace_status(sync: bool = False) -> dict[str, Any]:
+        idx = _get_context_index()
+        if sync:
+            return idx.sync()
+        return idx.status()
+
+    reg.register(
+        "index_workspace_status",
+        "Inspect (or incrementally sync) the content-hashed Merkle + AST + FTS5 workspace index.",
+        tool_index_workspace_status,
+        {
+            "type": "object",
+            "properties": {"sync": {"type": "boolean"}},
+        },
+        category="workspace",
+    )
+
     # ---- 2. Compute, Sandbox, HTTP & Shell ----
     def tool_run_python_sandbox(code: str, locals_json: str = "{}") -> dict[str, Any]:
         ctx = json.loads(locals_json) if locals_json else {}
-        return sandbox.execute_code(code, locals_dict=ctx)
+        return _get_sandbox().execute_code(code, locals_dict=ctx)
 
     reg.register(
         "run_python_sandbox",
@@ -768,10 +956,70 @@ def build_integrated_toolbelt(
 
     if skills is not None:
 
+        def tool_list_skills() -> list[dict[str, Any]]:
+            return skills.summarize_catalog()
+
+        reg.register(
+            "list_skills",
+            "List all available reusable skills in the SkillLibrary.",
+            tool_list_skills,
+            {"type": "object", "properties": {}},
+            category="skills",
+        )
+
+        def tool_read_skill(name_or_slug: str) -> dict[str, Any]:
+            from .skills import _slugify
+
+            sk = skills.skills.get(_slugify(name_or_slug))
+            if sk is None:
+                available = ", ".join(sorted(skills.skills.keys())) or "none"
+                return {"status": "error", "error": f"Skill '{name_or_slug}' not found. Available: {available}"}
+            return {
+                "slug": sk.slug,
+                "name": sk.name,
+                "description": sk.description,
+                "triggers": sk.triggers,
+                "recommended_tools": sk.recommended_tools,
+                "has_helper": bool(sk.helper_code),
+                "instructions": sk.instructions,
+                "helper_code": sk.helper_code or "",
+                "source_path": sk.source_path,
+            }
+
+        reg.register(
+            "read_skill",
+            "Read a skill's full SKILL.md instructions and optional helper.py source.",
+            tool_read_skill,
+            {
+                "type": "object",
+                "properties": {"name_or_slug": {"type": "string"}},
+                "required": ["name_or_slug"],
+            },
+            category="skills",
+        )
+
+        def tool_delete_skill(name_or_slug: str) -> dict[str, Any]:
+            deleted = skills.delete_skill(name_or_slug)
+            if not deleted:
+                return {"status": "error", "error": f"Skill '{name_or_slug}' not found."}
+            return {"status": "ok", "deleted": name_or_slug}
+
+        reg.register(
+            "delete_skill",
+            "Delete a skill from the SkillLibrary by name or slug.",
+            tool_delete_skill,
+            {
+                "type": "object",
+                "properties": {"name_or_slug": {"type": "string"}},
+                "required": ["name_or_slug"],
+            },
+            category="skills",
+        )
+
         def tool_create_skill(
             name: str,
             description: str,
-            instructions: str,
+            instructions: str = "",
             triggers: list[str] | None = None,
             steps: list[str] | None = None,
             recommended_tools: list[str] | None = None,
@@ -780,7 +1028,7 @@ def build_integrated_toolbelt(
             skill = skills.create_skill(
                 name,
                 description,
-                instructions,
+                instructions or description,
                 triggers=triggers,
                 steps=steps,
                 recommended_tools=recommended_tools,
@@ -803,7 +1051,7 @@ def build_integrated_toolbelt(
                     "recommended_tools": {"type": "array", "items": {"type": "string"}},
                     "helper_code": {"type": "string"},
                 },
-                "required": ["name", "description", "instructions"],
+                "required": ["name", "description"],
             },
             category="skills",
         )
@@ -832,10 +1080,24 @@ def build_integrated_toolbelt(
             from .skills import _slugify
 
             sk = skills.skills.get(_slugify(name_or_slug))
-            if sk is None or not sk.helper_code:
-                raise FileNotFoundError(f"Skill '{name_or_slug}' has no runnable helper.py.")
-            ctx = json.loads(locals_json) if locals_json else {}
-            res = sandbox.execute_code(sk.helper_code, locals_dict=ctx)
+            if sk is None:
+                available = ", ".join(sorted(skills.skills.keys())) or "none"
+                return {"status": "error", "error": f"Skill '{name_or_slug}' not found. Available: {available}"}
+            if not sk.helper_code:
+                return {
+                    "ok": True,
+                    "mode": "instructions_only",
+                    "slug": sk.slug,
+                    "name": sk.name,
+                    "instructions": sk.instructions,
+                    "recommended_tools": sk.recommended_tools,
+                    "message": "Skill has no runnable helper.py; follow the returned instructions using workspace tools.",
+                }
+            ctx = json.loads(locals_json) if isinstance(locals_json, str) and locals_json.strip() else (
+                locals_json if isinstance(locals_json, dict) else {}
+            )
+            ctx.setdefault("workspace_root", str(ws_state["root"]))
+            res = _get_sandbox().execute_code(sk.helper_code, locals_dict=ctx)
             ok_exec = bool(res.get("success", False))
             skills.record_outcome(sk.slug, ok_exec, verified=ok_exec)
             return res
