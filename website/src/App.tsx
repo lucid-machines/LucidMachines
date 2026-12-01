@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { SystemDrawing } from "./components/SystemDrawing";
 import { SurrealStudy } from "./components/SurrealStudy";
 import { ContactModal, type ContactPreset } from "./components/ContactModal";
-import { GateLoader } from "./components/GateLoader";
+import { GateLoader, type GateDirection } from "./components/GateLoader";
 import releaseManifest from "../release-manifest.json";
 
 const repository = `https://github.com/${releaseManifest.repository}`;
@@ -206,6 +206,8 @@ export default function App() {
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [contactPreset, setContactPreset] = useState<ContactPreset | null>(null);
   const [gateReplayKey, setGateReplayKey] = useState(0);
+  const [gateActive, setGateActive] = useState(false);
+  const [gateDirection, setGateDirection] = useState<GateDirection>("emerge");
   const [heroEntered, setHeroEntered] = useState(true);
   const [copiedKey, setCopiedKey] = useState("");
   const [evidenceDisplay, setEvidenceDisplay] = useState("1.52");
@@ -446,6 +448,18 @@ export default function App() {
     setContactPreset(preset);
   };
 
+  const triggerPortalTransition = () => {
+    if (gateActive) return;
+    setGateDirection(refracted ? "emerge" : "enter");
+    setGateReplayKey((prev) => prev + 1);
+  };
+
+  const handlePortalCrossed = () => {
+    if (gateReplayKey > 0) {
+      setRefracted((prev) => !prev);
+    }
+  };
+
   const navItems = [
     { href: "junkie", text: "The model" },
     { href: "systems", text: "Our systems" },
@@ -456,13 +470,21 @@ export default function App() {
 
   return (
     <>
-      <GateLoader replayKey={gateReplayKey} onComplete={() => setHeroEntered(true)} />
+      <GateLoader
+        replayKey={gateReplayKey}
+        direction={gateDirection}
+        onActiveChange={setGateActive}
+        onPortalCrossed={handlePortalCrossed}
+        onComplete={() => setHeroEntered(true)}
+      />
       <div className="scroll-progress-bar" aria-hidden="true" />
       <a className="skip-link" href="#main">
         Skip to content
       </a>
 
-      <header className={`site-header${headerScrolled ? " is-scrolled" : ""}`}>
+      <header
+        className={`site-header${headerScrolled ? " is-scrolled" : ""}${gateActive ? " is-gate-active" : ""}`}
+      >
         <div className="header-inner">
           <Brand />
           <nav className="desktop-nav" aria-label="Main navigation">
@@ -517,7 +539,10 @@ export default function App() {
       </header>
 
       <main id="main">
-        <section id="top" className={`hero-section${heroEntered ? " is-entered" : ""}`}>
+        <section
+          id="top"
+          className={`hero-section${heroEntered ? " is-entered" : ""}${gateActive ? " is-gate-active" : ""}`}
+        >
           <div className="hero-overline page-gutter">
             <p>
               <span className="status-dot" /> Independent artificial intelligence research
@@ -551,12 +576,11 @@ export default function App() {
             </div>
             <button
               type="button"
-              className="hero-gate-hotspot"
-              hidden={refracted}
-              aria-label="Enter the 3D desert gate intro"
-              onClick={() => setGateReplayKey((prev) => prev + 1)}
+              className={`hero-gate-hotspot${refracted ? " is-sky-arch" : ""}`}
+              aria-label={refracted ? "Return through the stone arch to the desert" : "Enter the 3D desert gate intro"}
+              onClick={triggerPortalTransition}
             >
-              <span>Step through the gate</span>
+              <span>{refracted ? "Return to the desert" : "Step through the gate"}</span>
             </button>
             <div className="hero-copy">
               <h1>
@@ -612,9 +636,9 @@ export default function App() {
               <button
                 type="button"
                 className="hero-gate-inline-trigger"
-                onClick={() => setGateReplayKey((prev) => prev + 1)}
+                onClick={triggerPortalTransition}
               >
-                &middot; Enter gate
+                &middot; {refracted ? "Return through arch" : "Enter gate"}
               </button>
             </span>
           </div>

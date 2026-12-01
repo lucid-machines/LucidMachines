@@ -221,7 +221,16 @@
   background: transparent;
   transition:
     background 300ms ease,
-    box-shadow 300ms ease;
+    box-shadow 300ms ease,
+    opacity 550ms var(--ease-editorial);
+}
+.site-header.is-gate-active {
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    background 300ms ease,
+    box-shadow 300ms ease,
+    opacity 240ms ease;
 }
 .site-header.is-scrolled {
   background: rgb(244 236 218 / 98%);
@@ -449,6 +458,13 @@
     color 360ms var(--ease-editorial),
     box-shadow 420ms var(--ease-editorial),
     background 420ms var(--ease-editorial);
+}
+.hero-gate-hotspot.is-sky-arch {
+  left: 58%;
+  top: 10%;
+  width: 22%;
+  height: 66%;
+  border-radius: 999px 999px 0 0;
 }
 .hero-gate-hotspot > span {
   opacity: 0;
@@ -3564,12 +3580,31 @@
   justify-content: space-between;
   background: #d99b76;
   color: #f6ead6;
-  animation: gate-loader-enter 320ms var(--ease-editorial) both;
-  transition: opacity 750ms var(--ease-editorial), visibility 750ms ease;
+  animation: gate-loader-enter 180ms var(--ease-editorial) both;
+  transition: opacity 850ms var(--ease-editorial), visibility 850ms ease;
 }
 .gate-loader.is-exiting {
   opacity: 0;
   pointer-events: none;
+}
+
+.hero-section .hero-copy,
+.hero-section .hero-overline,
+.hero-section .dream-seal,
+.hero-section .perspective-control,
+.hero-section .hero-art-caption,
+.hero-section .announcement {
+  transition: opacity 650ms var(--ease-editorial);
+}
+.hero-section.is-gate-active .hero-copy,
+.hero-section.is-gate-active .hero-overline,
+.hero-section.is-gate-active .dream-seal,
+.hero-section.is-gate-active .perspective-control,
+.hero-section.is-gate-active .hero-art-caption,
+.hero-section.is-gate-active .announcement {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms ease;
 }
 .gate-loader-canvas {
   position: absolute;
