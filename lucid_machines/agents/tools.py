@@ -103,6 +103,7 @@ _ARG_ALIASES: dict[str, tuple[str, ...]] = {
     "name_or_slug": ("slug", "skill", "name", "skill_name"),
     "instructions": ("body", "content", "guide", "steps_text"),
     "locals_json": ("locals", "args", "arguments", "params"),
+    "question": ("prompt", "query", "message"),
 }
 
 
@@ -1133,5 +1134,32 @@ def build_integrated_toolbelt(
             },
             category="metacognition",
         )
+
+    def tool_ask_user(question: str, options: list[str] | None = None) -> dict[str, Any]:
+        return {
+            "status": "non_interactive",
+            "question": str(question or "").strip(),
+            "options": [str(o) for o in (options or []) if str(o).strip()],
+            "answer": None,
+            "note": (
+                "Non-interactive run: proceed using sensible defaults, or prompt the end-user "
+                "at runtime inside generated code (e.g., Python input())."
+            ),
+        }
+
+    reg.register(
+        "ask_user",
+        "Ask the user a brief clarifying question when requirements are genuinely ambiguous. Do NOT use this to prompt end-users at runtime inside scripts you write (use Python input() in the script instead).",
+        tool_ask_user,
+        {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Concise clarifying question for the human operator."},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Optional quick choices."},
+            },
+            "required": ["question"],
+        },
+        category="interaction",
+    )
 
     return reg

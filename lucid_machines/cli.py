@@ -3090,7 +3090,33 @@ def main() -> None:
                 etype = ev.get("type")
                 if etype == "approval_required" and ev.get("action_id"):
                     aid = str(ev["action_id"])
-                    if tty_interactive:
+                    if ev.get("kind") == "question":
+                        if tty_interactive:
+                            q_text = str(ev.get("question") or ev.get("summary") or "Question from agent:")
+                            opts = [str(o) for o in (ev.get("options") or []) if str(o).strip()]
+                            opt_preview = (
+                                "\nOptions:\n" + "\n".join(f"  {i}. {opt}" for i, opt in enumerate(opts, 1))
+                                if opts
+                                else ""
+                            )
+                            render_approval_prompt_panel(
+                                aid,
+                                "ask_user",
+                                q_text,
+                                opt_preview.strip() or None,
+                            )
+                            try:
+                                reply = input("Answer > ").strip()
+                            except (EOFError, KeyboardInterrupt):
+                                reply = ""
+                            if opts and reply.isdigit() and 1 <= int(reply) <= len(opts):
+                                reply = opts[int(reply) - 1]
+                            approval_mgr.resolve(aid, approved=True, reason=reply or "Proceed with sensible defaults.")
+                        else:
+                            approval_mgr.resolve(
+                                aid, approved=True, reason="Non-interactive mode: proceed with sensible defaults."
+                            )
+                    elif tty_interactive:
                         render_approval_prompt_panel(
                             aid,
                             str(ev.get("tool") or ""),

@@ -9318,14 +9318,15 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
 
         def _local_pt_completion(messages, **_kwargs):
             recent = (
-                [messages[0], *messages[-5:]] if len(messages) > 6 else list(messages)
+                [messages[0], *messages[-6:]] if len(messages) > 7 else list(messages)
             ) if messages else []
             prompt_txt = "\n\n".join(
                 f"{m.get('role', 'user')}: {m.get('content', '')}" for m in recent
             ).strip() or "Hello"
             is_cpu = getattr(getattr(pytorch_state, "device", None), "type", "cpu") == "cpu"
-            default_max = 64 if is_cpu else 256
-            max_tok = max(1, int(_kwargs.get("max_new_tokens") or _kwargs.get("max_tokens") or default_max))
+            default_max = 384 if is_cpu else 1024
+            raw_max = int(_kwargs.get("max_new_tokens") or _kwargs.get("max_tokens") or default_max)
+            max_tok = max(64, min(512 if is_cpu else 2048, raw_max))
             temp = _kwargs.get("temperature")
             temperature = float(0.35 if temp is None else temp)
             with pytorch_state.worker_lock:

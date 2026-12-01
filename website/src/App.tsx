@@ -206,12 +206,27 @@ export default function App() {
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [contactPreset, setContactPreset] = useState<ContactPreset | null>(null);
   const [gateReplayKey, setGateReplayKey] = useState(0);
+  const [heroEntered, setHeroEntered] = useState(true);
+  const [copiedKey, setCopiedKey] = useState("");
+  const [evidenceDisplay, setEvidenceDisplay] = useState("1.52");
   const dialog = useRef<HTMLDialogElement>(null);
   const modalTrigger = useRef<HTMLButtonElement>(null);
   const contactTrigger = useRef<HTMLElement | null>(null);
   const mobileTrigger = useRef<HTMLButtonElement>(null);
   const systemTabs = useRef<(HTMLButtonElement | null)[]>([]);
+  const heroCompRef = useRef<HTMLDivElement>(null);
+  const evidenceRef = useRef<HTMLElement>(null);
   const system = systems[activeSystem];
+
+  const handleCopyText = (key: string, value: string) => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(value).catch(() => {});
+    }
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? "" : prev));
+    }, 1800);
+  };
 
   useEffect(() => {
     setSelectedOs(detectClientOs());
@@ -232,6 +247,11 @@ export default function App() {
     }
 
     const targets = Array.from(document.querySelectorAll<HTMLElement>("[data-reveal]"));
+    for (const el of targets) {
+      if (el.getBoundingClientRect().top < window.innerHeight * 0.96) {
+        el.classList.add("is-visible");
+      }
+    }
     const revealObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -241,9 +261,11 @@ export default function App() {
           }
         }
       },
-      { threshold: 0.08, rootMargin: "0px 0px -40px 0px" },
+      { threshold: 0.06, rootMargin: "0px 0px -24px 0px" },
     );
-    targets.forEach((el) => revealObserver.observe(el));
+    targets.forEach((el) => {
+      if (!el.classList.contains("is-visible")) revealObserver.observe(el);
+    });
 
     let rafId = 0;
     const applyScrollMotion = () => {
@@ -279,6 +301,93 @@ export default function App() {
       if (rafId) window.cancelAnimationFrame(rafId);
       window.removeEventListener("scroll", onScroll);
       window.removeEventListener("resize", onScroll);
+    };
+  }, []);
+
+  useEffect(() => {
+    const heroEl = heroCompRef.current;
+    if (!heroEl) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) return;
+
+    let targetX = 0;
+    let targetY = 0;
+    let curX = 0;
+    let curY = 0;
+    let rafId = 0;
+
+    const tick = () => {
+      curX += (targetX - curX) * 0.09;
+      curY += (targetY - curY) * 0.09;
+      heroEl.style.setProperty("--mouse-x", `${curX.toFixed(2)}px`);
+      heroEl.style.setProperty("--mouse-y", `${curY.toFixed(2)}px`);
+      if (Math.abs(targetX - curX) > 0.05 || Math.abs(targetY - curY) > 0.05) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const rect = heroEl.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      targetX = ((ev.clientX - rect.left) / rect.width - 0.5) * 16;
+      targetY = ((ev.clientY - rect.top) / rect.height - 0.5) * 10;
+      if (!rafId) rafId = window.requestAnimationFrame(tick);
+    };
+
+    const onLeave = () => {
+      targetX = 0;
+      targetY = 0;
+      if (!rafId) rafId = window.requestAnimationFrame(tick);
+    };
+
+    heroEl.addEventListener("pointermove", onMove, { passive: true });
+    heroEl.addEventListener("pointerleave", onLeave, { passive: true });
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      heroEl.removeEventListener("pointermove", onMove);
+      heroEl.removeEventListener("pointerleave", onLeave);
+    };
+  }, []);
+
+  useEffect(() => {
+    const sec = evidenceRef.current;
+    if (!sec) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    if (reduced) return;
+    if (sec.getBoundingClientRect().top < window.innerHeight * 0.9) return;
+
+    let animated = false;
+    let rafId = 0;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && !animated) {
+            animated = true;
+            obs.disconnect();
+            const start = performance.now();
+            const duration = 850;
+            const step = (now: number) => {
+              const t = Math.min(1, (now - start) / duration);
+              const eased = 1 - Math.pow(1 - t, 3);
+              setEvidenceDisplay((1.52 * eased).toFixed(2));
+              if (t < 1) {
+                rafId = window.requestAnimationFrame(step);
+              } else {
+                setEvidenceDisplay("1.52");
+              }
+            };
+            rafId = window.requestAnimationFrame(step);
+          }
+        }
+      },
+      { threshold: 0.25 },
+    );
+    obs.observe(sec);
+    return () => {
+      obs.disconnect();
+      if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, []);
 
@@ -340,13 +449,14 @@ export default function App() {
   const navItems = [
     { href: "junkie", text: "The model" },
     { href: "systems", text: "Our systems" },
+    { href: "downloads", text: "Downloads" },
     { href: "research", text: "Research" },
     { href: "company", text: "The company" },
   ];
 
   return (
     <>
-      <GateLoader replayKey={gateReplayKey} />
+      <GateLoader replayKey={gateReplayKey} onComplete={() => setHeroEntered(true)} />
       <div className="scroll-progress-bar" aria-hidden="true" />
       <a className="skip-link" href="#main">
         Skip to content
@@ -407,7 +517,7 @@ export default function App() {
       </header>
 
       <main id="main">
-        <section id="top" className="hero-section">
+        <section id="top" className={`hero-section${heroEntered ? " is-entered" : ""}`}>
           <div className="hero-overline page-gutter">
             <p>
               <span className="status-dot" /> Independent artificial intelligence research
@@ -415,7 +525,10 @@ export default function App() {
             <span className="hero-edition">Independent minds. Fundamental progress.</span>
           </div>
 
-          <div className={`hero-composition${refracted ? " is-refracted" : ""}`}>
+          <div
+            ref={heroCompRef}
+            className={`hero-composition${refracted ? " is-refracted" : ""}`}
+          >
             <div className="hero-art">
               <img
                 className="dream-world world-one"
@@ -434,7 +547,17 @@ export default function App() {
                 width="1536"
                 height="864"
               />
+              <div className="atmospheric-veil" aria-hidden="true" />
             </div>
+            <button
+              type="button"
+              className="hero-gate-hotspot"
+              hidden={refracted}
+              aria-label="Enter the 3D desert gate intro"
+              onClick={() => setGateReplayKey((prev) => prev + 1)}
+            >
+              <span>Step through the gate</span>
+            </button>
             <div className="hero-copy">
               <h1>
                 Intelligence,
@@ -471,29 +594,29 @@ export default function App() {
               <Symbol className="seal-eye" />
               <span>Discover Junkie</span>
             </a>
-            <div className="hero-controls-row">
+            <button
+              type="button"
+              className="perspective-control"
+              aria-pressed={refracted}
+              onClick={() => setRefracted(!refracted)}
+            >
+              <span className="perspective-icon" aria-hidden="true">
+                <i />
+                <i />
+              </span>
+              Change view
+              <span>{refracted ? "II" : "I"}</span>
+            </button>
+            <span className="hero-art-caption">
+              Surreal studies, no. {refracted ? "02" : "01"}{" "}
               <button
                 type="button"
-                className="perspective-control"
+                className="hero-gate-inline-trigger"
                 onClick={() => setGateReplayKey((prev) => prev + 1)}
               >
-                Enter gate
+                &middot; Enter gate
               </button>
-              <button
-                type="button"
-                className="perspective-control"
-                aria-pressed={refracted}
-                onClick={() => setRefracted(!refracted)}
-              >
-                <span className="perspective-icon" aria-hidden="true">
-                  <i />
-                  <i />
-                </span>
-                Change view
-                <span>{refracted ? "II" : "I"}</span>
-              </button>
-            </div>
-            <span className="hero-art-caption">Surreal studies, no. {refracted ? "02" : "01"}</span>
+            </span>
           </div>
 
           <a className="announcement page-gutter" href="#junkie">
@@ -677,19 +800,36 @@ export default function App() {
             <span>
               Lucid Machines v1.0.0 — Triune, CentroidSteer, Polysom Studio &amp; Polysom KCX (kcx).
             </span>
-            <a href={releaseTag} target="_blank" rel="noreferrer">
-              Download v1.0.0 release <Arrow />
-            </a>
+            <div className="systems-footnote-links">
+              <a href="#downloads" className="systems-downloads-jump">
+                Install &amp; checksums <span aria-hidden="true">&darr;</span>
+              </a>
+              <a href={releaseTag} target="_blank" rel="noreferrer">
+                GitHub v1.0.0 release <Arrow />
+              </a>
+            </div>
           </div>
+        </section>
 
-          <div className="release-distro-bar" id="downloads" aria-labelledby="downloads-title">
-            <div className="release-distro-head">
-              <div>
-                <p className="eyebrow">Distribution &amp; Verification · v1.0.0</p>
-                <h3 id="downloads-title">
-                  Polysom Studio &amp; <code>kcx</code> CLI
-                </h3>
-              </div>
+        <section
+          id="downloads"
+          className="downloads-section section-space page-gutter"
+          aria-labelledby="downloads-title"
+        >
+          <SectionLabel number="02 · B">Distribution &amp; verification</SectionLabel>
+          <div className="section-heading downloads-heading" data-reveal="">
+            <h2 id="downloads-title">
+              Run Lucid Machines
+              <br />
+              <em>
+                on your machine<span className="blue-period">.</span>
+              </em>
+            </h2>
+            <div className="downloads-heading-meta">
+              <p>
+                Polysom Studio &amp; <code>kcx</code> CLI v1.0.0 binaries, wheel, bootstrap scripts,
+                and SHA-256 verification digests.
+              </p>
               <div className="os-switcher" role="group" aria-label="Target operating system">
                 {(["windows", "macos", "linux"] as const).map((osId) => (
                   <button
@@ -704,7 +844,9 @@ export default function App() {
                 ))}
               </div>
             </div>
+          </div>
 
+          <div className="release-distro-bar" data-reveal="">
             {selectedOs === "windows" && (
               <div className="release-os-panel">
                 <div className="release-primary-actions">
@@ -728,14 +870,26 @@ export default function App() {
                   >
                     {releaseManifest.checksumFilename}
                   </a>
-                  . Windows may flag unsigned community software; only continue when the
-                  published digest matches the file you downloaded.
+                  . Windows may flag unsigned community software; only continue when the published
+                  digest matches the file you downloaded.
                 </p>
-                <pre className="release-cmd-block">
-                  <code>
-                    {`Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}
-                  </code>
-                </pre>
+                <div className="release-cmd-wrap">
+                  <pre className="release-cmd-block">
+                    <code>{`Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}</code>
+                  </pre>
+                  <button
+                    type="button"
+                    className="copy-cmd-btn"
+                    onClick={() =>
+                      handleCopyText(
+                        "cmd-windows",
+                        `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`,
+                      )
+                    }
+                  >
+                    {copiedKey === "cmd-windows" ? "Copied" : "Copy"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -761,8 +915,8 @@ export default function App() {
                 </div>
                 <p className="release-smartscreen-note">
                   Build a standalone macOS <code>PolysomStudio.app</code> bundle with{" "}
-                  <code>kcx build-native</code>, or launch directly after installing. Verify
-                  the release artifacts against{" "}
+                  <code>kcx build-native</code>, or launch directly after installing. Verify the
+                  release artifacts against{" "}
                   <a
                     href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
@@ -772,11 +926,25 @@ export default function App() {
                   </a>{" "}
                   (SmartScreen only applies on Windows).
                 </p>
-                <pre className="release-cmd-block">
-                  <code>
-                    {`shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
-                  </code>
-                </pre>
+                <div className="release-cmd-wrap">
+                  <pre className="release-cmd-block">
+                    <code>
+                      {`shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
+                    </code>
+                  </pre>
+                  <button
+                    type="button"
+                    className="copy-cmd-btn"
+                    onClick={() =>
+                      handleCopyText(
+                        "cmd-macos",
+                        `shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`,
+                      )
+                    }
+                  >
+                    {copiedKey === "cmd-macos" ? "Copied" : "Copy"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -805,11 +973,25 @@ export default function App() {
                   or install the Python package directly. Verify integrity with{" "}
                   <code>sha256sum -c {releaseManifest.checksumFilename}</code> before launching.
                 </p>
-                <pre className="release-cmd-block">
-                  <code>
-                    {`sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
-                  </code>
-                </pre>
+                <div className="release-cmd-wrap">
+                  <pre className="release-cmd-block">
+                    <code>
+                      {`sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
+                    </code>
+                  </pre>
+                  <button
+                    type="button"
+                    className="copy-cmd-btn"
+                    onClick={() =>
+                      handleCopyText(
+                        "cmd-linux",
+                        `sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`,
+                      )
+                    }
+                  >
+                    {copiedKey === "cmd-linux" ? "Copied" : "Copy"}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -831,7 +1013,12 @@ export default function App() {
           </div>
         </section>
 
-        <section id="evidence" className="evidence-section page-gutter" aria-labelledby="evidence-title">
+        <section
+          ref={evidenceRef}
+          id="evidence"
+          className="evidence-section page-gutter"
+          aria-labelledby="evidence-title"
+        >
           <div className="evidence-heading" data-reveal="">
             <p className="eyebrow">Research in practice</p>
             <h2 id="evidence-title">
@@ -842,7 +1029,8 @@ export default function App() {
           </div>
           <div className="evidence-measurement">
             <div className="measurement-number">
-              1.52<span>B</span>
+              {evidenceDisplay}
+              <span>B</span>
             </div>
             <p>
               parameters trained within an
@@ -936,55 +1124,67 @@ export default function App() {
             </div>
           </div>
 
-          <div className="paper-cards-grid">
-            {researchPapers.map((paper) => (
-              <article key={paper.id} className="paper-card" data-reveal="">
-                <div className="paper-card-top">
-                  <span className="eyebrow">{paper.number}</span>
-                  <button
-                    type="button"
-                    className="paper-contact-link"
-                    onClick={(event) => {
-                      const paperName =
-                        paper.id === "centroidsteer" ? "CentroidSteer" : "Triune Architecture";
-                      openContact(
-                        {
-                          channel: "founder",
-                          context: `${paper.number} — ${paperName}`,
-                          subject: `Inquiry regarding ${paper.number}: ${paperName}`,
-                        },
-                        event.currentTarget,
-                      );
-                    }}
-                  >
-                    {paper.contact}
-                  </button>
-                </div>
-                <h3>{paper.title}</h3>
-                <p>{paper.summary}</p>
-                <div className="paper-card-links">
-                  <a
-                    className="release-cta-link"
-                    href={paper.pdfHref}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Read PDF <Arrow />
-                  </a>
-                  <a
-                    className="inline-link"
-                    href={paper.sourceHref}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    LaTeX &amp; benchmarks <Arrow />
-                  </a>
-                </div>
-                <pre className="bibtex-block">
-                  <code>{paper.bibtex}</code>
-                </pre>
-              </article>
-            ))}
+          <div className="research-papers-block">
+            <div className="research-papers-header">
+              <span className="eyebrow">Selected preprints &middot; CC BY 4.0</span>
+            </div>
+            <div className="paper-cards-grid">
+              {researchPapers.map((paper) => (
+                <article key={paper.id} className="paper-card" data-reveal="">
+                  <div className="paper-card-top">
+                    <span className="eyebrow">{paper.number}</span>
+                    <button
+                      type="button"
+                      className="paper-contact-link"
+                      onClick={(event) => {
+                        const paperName =
+                          paper.id === "centroidsteer" ? "CentroidSteer" : "Triune Architecture";
+                        openContact(
+                          {
+                            channel: "founder",
+                            context: `${paper.number} — ${paperName}`,
+                            subject: `Inquiry regarding ${paper.number}: ${paperName}`,
+                          },
+                          event.currentTarget,
+                        );
+                      }}
+                    >
+                      {paper.contact}
+                    </button>
+                  </div>
+                  <h3>{paper.title}</h3>
+                  <p>{paper.summary}</p>
+                  <div className="paper-card-links">
+                    <a
+                      className="release-cta-link"
+                      href={paper.pdfHref}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      Read PDF <Arrow />
+                    </a>
+                    <a
+                      className="inline-link"
+                      href={paper.sourceHref}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      LaTeX &amp; benchmarks <Arrow />
+                    </a>
+                    <button
+                      type="button"
+                      className="copy-bibtex-btn"
+                      onClick={() => handleCopyText(`bib-${paper.id}`, paper.bibtex)}
+                    >
+                      {copiedKey === `bib-${paper.id}` ? "Copied BibTeX" : "Copy BibTeX"}
+                    </button>
+                  </div>
+                  <pre className="bibtex-block">
+                    <code>{paper.bibtex}</code>
+                  </pre>
+                </article>
+              ))}
+            </div>
           </div>
         </section>
 

@@ -17,6 +17,69 @@ from .skills import SkillLibrary
 from .tools import ToolRegistry, build_integrated_toolbelt
 
 
+def _repair_json_candidate(raw: str) -> dict[str, Any] | None:
+    """Attempt bounded structural repair on malformed or truncated single-object LLM JSON."""
+    text = str(raw or "").strip()
+    if not text or "{" not in text:
+        return None
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)(?:\s*```|$)", text, re.I)
+    if fenced:
+        text = fenced.group(1).strip()
+    start = text.find("{")
+    if start == -1:
+        return None
+    cand = text[start:]
+
+    # Fix double-escaped JSON emitted by small models (e.g. {\"thought\": ..., \"action\": ...})
+    if re.search(r'\\"(?:thought|reasoning|action|tool|arguments|args|answer)\\"\s*:', cand):
+        cand = cand.replace('\\"', '"')
+
+    # Escape raw newlines inside JSON string literals and strip trailing commas
+    def _try_parse(s: str) -> dict[str, Any] | None:
+        cleaned = re.sub(r",\s*([}\]])", r"\1", s)
+        # Recover at most 1 missing outer closing brace (never manufacture empty arguments: {})
+        for closing in ("", "}"):
+            attempt = cleaned + closing
+            try:
+                obj = json.loads(attempt)
+                if isinstance(obj, dict):
+                    if "arguments" in obj and obj["arguments"] == {} and closing:
+                        continue
+                    return obj
+            except json.JSONDecodeError:
+                pass
+        return None
+
+    parsed = _try_parse(cand)
+    if parsed is not None:
+        return parsed
+
+    # Escape literal newlines/CRs inside strings
+    rebuilt: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in cand:
+        if escaped:
+            rebuilt.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            rebuilt.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            rebuilt.append(ch)
+            in_str = not in_str
+            continue
+        if in_str and ch in ("\n", "\r"):
+            rebuilt.append("\\n" if ch == "\n" else "")
+            continue
+        rebuilt.append(ch)
+    if in_str:
+        rebuilt.append('"')
+    return _try_parse("".join(rebuilt))
+
+
 def _extract_json_objects(text: str) -> list[dict[str, Any]]:
     """Extract JSON action objects from raw model output (plain JSON, multi-block, or fenced ```json)."""
     objs: list[dict[str, Any]] = []
@@ -46,6 +109,10 @@ def _extract_json_objects(text: str) -> list[dict[str, Any]]:
                 idx = end_idx
             except json.JSONDecodeError:
                 idx = brace + 1
+    if not objs and "{" in text:
+        repaired = _repair_json_candidate(text)
+        if repaired is not None:
+            objs.append(repaired)
     return objs
 
 
@@ -448,8 +515,10 @@ class AgentHarness:
             "Available Tools (use JSON action format when calling without native tool_calls):\n"
             f"{catalog}\n\n"
             "Response Protocol:\n"
-            '- To use a tool, reply with JSON: {"thought": "why this step", "action": "<tool_name>", "arguments": {...}}\n'
-            "- To alter your persona or create/remember skills or user needs mid-task, call `shift_persona_state`, `create_skill`, `remember_user_preference`, or `record_lesson`.\n"
+            '- To use a tool, reply with ONE valid JSON object (no outer quotes): {"thought": "why this step", "action": "<tool_name>", "arguments": {...}}\n'
+            "- For coding tasks, write or edit workspace files directly using `write_file` / `edit_file`.\n"
+            "- Only call `create_skill` if the user explicitly asks to create a reusable skill.\n"
+            "- If a requested script needs user input when executed, write standard `input()` / CLI argument handling inside the script rather than calling `ask_user`.\n"
             '- When ready to reply to the user, reply with JSON: {"thought": "summary check", "action": "final", "answer": "<your verified response>"} or plain text without an action block.'
         )
         return "\n\n".join(blocks)

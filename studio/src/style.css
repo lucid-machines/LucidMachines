@@ -10414,6 +10414,21 @@ body {
   border-left-color: var(--accent-emerald);
 }
 
+.ps-ide-trace-card.reflection {
+  border-left-color: var(--text-dim);
+  opacity: 0.9;
+}
+
+.ps-ide-question-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-glow, var(--border-color));
+}
+
 .ps-ide-approval-bar {
   display: flex;
   align-items: center;

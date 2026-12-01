@@ -12,9 +12,15 @@ import json
 import os
 import re
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
+
+_GGUF_HEADER_CACHE: dict[tuple[str, int, int], Optional[dict[str, Any]]] = {}
+_GGUF_CACHE_LOCK = threading.Lock()
+_WSL_HOMES_CACHE: tuple[float, list[Path]] = (0.0, [])
+_WSL_CACHE_LOCK = threading.Lock()
 
 _SKIP_DIR_NAMES = frozenset(
     {
@@ -91,6 +97,17 @@ def _dir_weights_bytes(model_dir: Path) -> int:
 
 def parse_gguf_header(gguf_path: Path, max_kv: int = 96) -> Optional[dict[str, Any]]:
     """Parse scalar architecture metadata from a GGUF binary header without loading weights."""
+    cache_key: Optional[tuple[str, int, int]] = None
+    try:
+        st = gguf_path.stat()
+        cache_key = (str(gguf_path), int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
+        with _GGUF_CACHE_LOCK:
+            if cache_key in _GGUF_HEADER_CACHE:
+                return _GGUF_HEADER_CACHE[cache_key]
+    except OSError:
+        return None
+
+    parsed_result: Optional[dict[str, Any]] = None
     try:
         with open(gguf_path, "rb") as f:
             if f.read(4) != b"GGUF":
@@ -110,57 +127,60 @@ def parse_gguf_header(gguf_path: Path, max_kv: int = 96) -> Optional[dict[str, A
                 ln = struct.unpack("<Q", f.read(8))[0]
                 f.seek(ln, 1)
 
-            def _read_val(vtype: int, key: str = "") -> Any:
+            def _read_val(vtype: int, key: str = "") -> tuple[Any, bool]:
                 if vtype == 0:
-                    return struct.unpack("<B", f.read(1))[0]
+                    return struct.unpack("<B", f.read(1))[0], False
                 if vtype == 1:
-                    return struct.unpack("<b", f.read(1))[0]
+                    return struct.unpack("<b", f.read(1))[0], False
                 if vtype == 2:
-                    return struct.unpack("<H", f.read(2))[0]
+                    return struct.unpack("<H", f.read(2))[0], False
                 if vtype == 3:
-                    return struct.unpack("<h", f.read(2))[0]
+                    return struct.unpack("<h", f.read(2))[0], False
                 if vtype == 4:
-                    return struct.unpack("<I", f.read(4))[0]
+                    return struct.unpack("<I", f.read(4))[0], False
                 if vtype == 5:
-                    return struct.unpack("<i", f.read(4))[0]
+                    return struct.unpack("<i", f.read(4))[0], False
                 if vtype == 6:
-                    return struct.unpack("<f", f.read(4))[0]
+                    return struct.unpack("<f", f.read(4))[0], False
                 if vtype == 7:
-                    return bool(struct.unpack("<B", f.read(1))[0])
+                    return bool(struct.unpack("<B", f.read(1))[0]), False
                 if vtype == 8:
-                    return _read_str()
+                    return _read_str(), False
                 if vtype == 10:
-                    return struct.unpack("<Q", f.read(8))[0]
+                    return struct.unpack("<Q", f.read(8))[0], False
                 if vtype == 11:
-                    return struct.unpack("<q", f.read(8))[0]
+                    return struct.unpack("<q", f.read(8))[0], False
                 if vtype == 12:
-                    return struct.unpack("<d", f.read(8))[0]
+                    return struct.unpack("<d", f.read(8))[0], False
                 if vtype == 9:
                     et = struct.unpack("<I", f.read(4))[0]
                     clen = struct.unpack("<Q", f.read(8))[0]
                     if key == "tokenizer.ggml.tokens":
-                        return clen
+                        return clen, True
                     elem_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
                     if et in elem_sizes:
                         f.seek(clen * elem_sizes[et], 1)
                     elif et == 8:
+                        if clen > 4096:
+                            return None, True
                         for _ in range(clen):
                             _skip_str()
-                    return None
-                return None
+                    return None, False
+                return None, False
 
             meta: dict[str, Any] = {}
             for _ in range(min(int(n_kv), max_kv)):
                 k = _read_str()
                 vt = struct.unpack("<I", f.read(4))[0]
-                val = _read_val(vt, key=k)
+                val, stop_now = _read_val(vt, key=k)
                 if k == "tokenizer.ggml.tokens" and isinstance(val, int):
                     meta["vocab_size"] = val
-                    # Tokens array usually follows architecture keys; stop before merges/scores.
                     if "general.architecture" in meta:
                         break
                 elif not k.startswith("tokenizer.") and val is not None:
                     meta[k] = val
+                if stop_now and "general.architecture" in meta:
+                    break
 
             arch = str(meta.get("general.architecture") or "").strip()
             layers = meta.get(f"{arch}.block_count") or meta.get("llama.block_count")
@@ -169,7 +189,7 @@ def parse_gguf_header(gguf_path: Path, max_kv: int = 96) -> Optional[dict[str, A
             ffn_dim = meta.get(f"{arch}.feed_forward_length") or meta.get("llama.feed_forward_length")
             vocab_size = meta.get("vocab_size") or meta.get(f"{arch}.vocab_size")
             file_type = meta.get("general.file_type")
-            return {
+            parsed_result = {
                 "architecture": arch or "gguf",
                 "name": str(meta.get("general.name") or gguf_path.stem),
                 "num_layers": int(layers) if layers is not None else None,
@@ -179,8 +199,15 @@ def parse_gguf_header(gguf_path: Path, max_kv: int = 96) -> Optional[dict[str, A
                 "vocab_size": int(vocab_size) if vocab_size is not None else None,
                 "quantization": _GGUF_FILE_TYPES.get(int(file_type), "GGUF") if file_type is not None else None,
             }
+            return parsed_result
     except Exception:
         return None
+    finally:
+        if cache_key is not None:
+            with _GGUF_CACHE_LOCK:
+                if len(_GGUF_HEADER_CACHE) >= 512:
+                    _GGUF_HEADER_CACHE.clear()
+                _GGUF_HEADER_CACHE[cache_key] = parsed_result
 
 
 _NON_CAUSAL_MODEL_PREFIXES = (
@@ -287,24 +314,60 @@ def _build_hf_scan_entry(
 
 
 def _collect_wsl_user_homes() -> list[Path]:
-    """Enumerate WSL user home directories at most once per scan."""
-    homes: list[Path] = []
+    """Enumerate WSL user home directories with a short TTL cache to avoid slow UNC re-stats."""
+    global _WSL_HOMES_CACHE
     if os.name != "nt":
-        return homes
+        return []
+    now = time.monotonic()
+    with _WSL_CACHE_LOCK:
+        cached_ts, cached_homes = _WSL_HOMES_CACHE
+        if cached_ts > 0.0 and (now - cached_ts) < 60.0:
+            return list(cached_homes)
+
+    homes: list[Path] = []
     wsl_root = Path("\\\\wsl.localhost")
-    if not wsl_root.exists():
-        return homes
+    if wsl_root.exists():
+        try:
+            for distro in wsl_root.iterdir():
+                home_base = distro / "home"
+                if not home_base.is_dir():
+                    continue
+                for user_dir in home_base.iterdir():
+                    if user_dir.is_dir():
+                        homes.append(user_dir)
+        except OSError:
+            pass
+
+    with _WSL_CACHE_LOCK:
+        _WSL_HOMES_CACHE = (time.monotonic(), list(homes))
+    return homes
+
+
+def _walk_model_root(root: Path, max_depth: int = 4) -> tuple[list[Path], list[Path]]:
+    """Single-pass bounded walk returning (config_dirs, gguf_files) while skipping system/venv trees."""
+    config_dirs: list[Path] = []
+    gguf_files: list[Path] = []
+    if not root.is_dir():
+        return config_dirs, gguf_files
+    base_depth = len(root.parts)
     try:
-        for distro in wsl_root.iterdir():
-            home_base = distro / "home"
-            if not home_base.is_dir():
-                continue
-            for user_dir in home_base.iterdir():
-                if user_dir.is_dir():
-                    homes.append(user_dir)
+        for cur_root, dirnames, filenames in os.walk(root):
+            cur_p = Path(cur_root)
+            depth = len(cur_p.parts) - base_depth
+            dirnames[:] = sorted(
+                d for d in dirnames if d.lower() not in _SKIP_DIR_NAMES and not d.startswith(".git")
+            )
+            if depth >= max_depth:
+                dirnames.clear()
+            if "config.json" in filenames:
+                config_dirs.append(cur_p)
+                dirnames.clear()
+            for fname in sorted(filenames):
+                if fname.lower().endswith(".gguf"):
+                    gguf_files.append(cur_p / fname)
     except OSError:
         pass
-    return homes
+    return config_dirs, gguf_files
 
 
 def _resolve_wsl_subpaths(wsl_homes: list[Path], rel_subpath: str) -> list[Path]:
@@ -781,8 +844,8 @@ def scan_pc_models(
             if not v_root.is_dir():
                 continue
             scanned_roots.append(str(v_root))
-            for cfg_file in v_root.rglob("config.json"):
-                mdir = cfg_file.parent
+            cfg_dirs, _ = _walk_model_root(v_root, max_depth=max_depth)
+            for mdir in cfg_dirs:
                 cfg_meta = _parse_hf_config_dir(mdir)
                 if cfg_meta is None:
                     continue
@@ -812,8 +875,8 @@ def scan_pc_models(
             if not h_root.is_dir():
                 continue
             scanned_roots.append(str(h_root))
-            for cfg_file in h_root.rglob("config.json"):
-                mdir = cfg_file.parent
+            cfg_dirs, gguf_list = _walk_model_root(h_root, max_depth=max_depth)
+            for mdir in cfg_dirs:
                 cfg_meta = _parse_hf_config_dir(mdir)
                 if cfg_meta is None:
                     continue
@@ -830,33 +893,36 @@ def scan_pc_models(
                         spec_fallback="Hermes Model",
                     )
                 )
-            for gguf_f in h_root.rglob("*.gguf"):
-                rel = str(gguf_f).replace("\\", "/")
-                sz = _format_size(gguf_f.stat().st_size)
-                meta = parse_gguf_header(gguf_f) or {}
-                n_l, h_d = meta.get("num_layers"), meta.get("hidden_dim")
-                spec = f"{n_l}L / {h_d}D" if (n_l and h_d) else "GGUF"
-                _add(
-                    {
-                        "id": rel,
-                        "name": gguf_f.name,
-                        "path": rel,
-                        "source": "hermes",
-                        "object": "hermes",
-                        "kind": "gguf",
-                        "num_layers": n_l,
-                        "hidden_dim": h_d,
-                        "num_heads": meta.get("num_heads"),
-                        "ffn_dim": meta.get("ffn_dim"),
-                        "vocab_size": meta.get("vocab_size"),
-                        "quantization": meta.get("quantization", "GGUF"),
-                        "size_formatted": sz,
-                        "has_weights": True,
-                        "can_load_direct": False,
-                        "can_transmute": True,
-                        "description": f"Hermes GGUF: {gguf_f.name} ({spec}, {sz})",
-                    }
-                )
+            for gguf_f in gguf_list:
+                try:
+                    rel = str(gguf_f).replace("\\", "/")
+                    sz = _format_size(gguf_f.stat().st_size)
+                    meta = parse_gguf_header(gguf_f) or {}
+                    n_l, h_d = meta.get("num_layers"), meta.get("hidden_dim")
+                    spec = f"{n_l}L / {h_d}D" if (n_l and h_d) else "GGUF"
+                    _add(
+                        {
+                            "id": rel,
+                            "name": gguf_f.name,
+                            "path": rel,
+                            "source": "hermes",
+                            "object": "hermes",
+                            "kind": "gguf",
+                            "num_layers": n_l,
+                            "hidden_dim": h_d,
+                            "num_heads": meta.get("num_heads"),
+                            "ffn_dim": meta.get("ffn_dim"),
+                            "vocab_size": meta.get("vocab_size"),
+                            "quantization": meta.get("quantization", "GGUF"),
+                            "size_formatted": sz,
+                            "has_weights": True,
+                            "can_load_direct": False,
+                            "can_transmute": True,
+                            "description": f"Hermes GGUF: {gguf_f.name} ({spec}, {sz})",
+                        }
+                    )
+                except OSError:
+                    continue
             for ref in _read_hermes_config_refs(h_root):
                 ref_p = Path(ref)
                 if ref_p.is_file() and ref_p.suffix.lower() == ".gguf":
@@ -892,7 +958,8 @@ def scan_pc_models(
             if not lm_root.is_dir():
                 continue
             scanned_roots.append(str(lm_root))
-            for item in lm_root.rglob("*.gguf"):
+            cfg_dirs, gguf_list = _walk_model_root(lm_root, max_depth=max_depth)
+            for item in gguf_list:
                 try:
                     rel = str(item).replace("\\", "/")
                     sz = _format_size(item.stat().st_size)
@@ -922,8 +989,7 @@ def scan_pc_models(
                     )
                 except OSError:
                     continue
-            for cfg_f in lm_root.rglob("config.json"):
-                mdir = cfg_f.parent
+            for mdir in cfg_dirs:
                 cfg_meta = _parse_hf_config_dir(mdir)
                 if cfg_meta is None:
                     continue

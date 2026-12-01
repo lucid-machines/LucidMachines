@@ -311,6 +311,175 @@ class TestStudioApiAndKcxCliOverhaul(unittest.TestCase):
             self.assertEqual(sub.returncode, 0, msg=sub.stderr)
             self.assertIn('"providers"', sub.stdout)
 
+    def test_ask_user_interactive_and_non_interactive(self) -> None:
+        from lucid_machines.agents.engine import AgentHarness
+        from lucid_machines.agents.loops import ApprovalGateManager, run_agent_loop
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            store = ws / ".store"
+            mgr = ApprovalGateManager()
+            events: list[dict] = []
+
+            turns = iter(
+                [
+                    {
+                        "content": json.dumps(
+                            {
+                                "thought": "Need count",
+                                "action": "ask_user",
+                                "arguments": {"question": "How many tracks?", "options": ["3", "5"]},
+                            }
+                        )
+                    },
+                    {"content": json.dumps({"thought": "Got answer", "action": "final", "answer": "Will download 5."})},
+                ]
+            )
+            harness = AgentHarness(
+                workspace=ws,
+                store_dir=store,
+                completion_fn=lambda *_, **__: next(turns),
+            )
+
+            def _emit(ev: dict) -> None:
+                events.append(ev)
+                if ev.get("type") == "approval_required" and ev.get("kind") == "question":
+                    mgr.resolve(ev["action_id"], approved=True, reason="5")
+
+            res = run_agent_loop(
+                harness=harness,
+                goal="Download songs script",
+                mode="react",
+                autonomy="supervised",
+                emit=_emit,
+                approval_manager=mgr,
+            )
+            self.assertEqual(res["answer"], "Will download 5.")
+            self.assertTrue(any(e.get("type") == "approval_required" and e.get("kind") == "question" for e in events))
+
+            # Non-interactive autonomous fallback should execute without error
+            turns_auto = iter(
+                [
+                    {"content": json.dumps({"thought": "Ask", "action": "ask_user", "arguments": {"question": "Count?"}})},
+                    {"content": json.dumps({"thought": "Done", "action": "final", "answer": "Used defaults"})},
+                ]
+            )
+            res_auto = run_agent_loop(
+                harness=AgentHarness(workspace=ws, store_dir=store, completion_fn=lambda *_, **__: next(turns_auto)),
+                goal="Download songs script",
+                mode="react",
+                autonomy="autonomous_sandbox",
+                emit=lambda _ev: None,
+            )
+            self.assertEqual(res_auto["answer"], "Used defaults")
+
+    def test_json_repair_double_escaped_and_truncated(self) -> None:
+        from lucid_machines.agents.engine import _parse_model_turn
+
+        double_escaped = r'{\"thought\": \"Write script\", \"action\": \"write_file\", \"arguments\": {\"path\": \"dl.py\", \"content\": \"print(1)\"}}'
+        thought1, calls1, ans1 = _parse_model_turn({"content": double_escaped})
+        self.assertIsNone(ans1)
+        self.assertEqual(calls1[0]["name"], "write_file")
+        self.assertEqual(calls1[0]["arguments"]["path"], "dl.py")
+
+        truncated = '{"thought": "Save file", "action": "write_file", "arguments": {"path": "a.py", "content": "x=1",}'
+        _, calls2, ans2 = _parse_model_turn({"content": truncated})
+        self.assertIsNone(ans2)
+        self.assertEqual(calls2[0]["name"], "write_file")
+        self.assertEqual(calls2[0]["arguments"]["path"], "a.py")
+
+    def test_parse_error_does_not_spam_tool_cards_or_loop(self) -> None:
+        from lucid_machines.agents.engine import AgentHarness
+        from lucid_machines.agents.loops import run_agent_loop
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            events: list[dict] = []
+            # Unrecoverable truncated action key string
+            bad_json = '{"thought": "oops", "action": '
+            harness = AgentHarness(
+                workspace=ws,
+                store_dir=ws / ".store",
+                completion_fn=lambda *_, **__: {"content": bad_json},
+            )
+            res = run_agent_loop(
+                harness=harness,
+                goal="Write hello.py",
+                mode="react",
+                autonomy="autonomous_sandbox",
+                max_steps=6,
+                emit=events.append,
+            )
+            self.assertFalse(any(e.get("type") == "tool_call" and e.get("tool") == "__parse_error__" for e in events))
+            reflections = [e for e in events if e.get("type") == "reflection" and e.get("reason") == "json_format_retry"]
+            self.assertEqual(len(reflections), 2)
+            self.assertIn("Stopped after 2 malformed tool JSON responses", res["answer"])
+
+    def test_workspace_coding_loop_omits_create_skill_noise(self) -> None:
+        from lucid_machines.agents.engine import AgentHarness
+        from lucid_machines.agents.loops import run_agent_loop
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ws = Path(tmpdir)
+            harness = AgentHarness(
+                workspace=ws,
+                store_dir=ws / ".store",
+                completion_fn=lambda *_, **__: {"content": json.dumps({"action": "final", "answer": "ok"})},
+            )
+            run_agent_loop(
+                harness=harness,
+                goal="Create a python script to download songs",
+                mode="react",
+                autonomy="autonomous_sandbox",
+                emit=lambda _e: None,
+            )
+            self.assertNotIn("create_skill", harness.tools.names())
+            self.assertIn("write_file", harness.tools.names())
+            self.assertIn("ask_user", harness.tools.names())
+
+    def test_local_pt_completion_budget(self) -> None:
+        from pathlib import Path as _P
+
+        routes_src = (_P(__file__).resolve().parents[1] / "lucid_machines" / "api" / "routes.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("default_max = 384 if is_cpu else 1024", routes_src)
+
+    def test_model_scanner_bounded_walk_and_gguf_cache(self) -> None:
+        import struct
+        from lucid_machines.runtime.model_scanner import _GGUF_HEADER_CACHE, _walk_model_root, parse_gguf_header
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / ".git").mkdir()
+            (root / ".git" / "bad.gguf").write_bytes(b"NOPE")
+            model_dir = root / "org" / "my-model"
+            model_dir.mkdir(parents=True)
+            (model_dir / "config.json").write_text('{"model_type": "llama"}', encoding="utf-8")
+
+            gguf_path = root / "tiny.gguf"
+            # Construct minimal valid GGUF v3 header with 1 string KV ("general.architecture" = "llama")
+            buf = bytearray(b"GGUF")
+            buf += struct.pack("<IQQ", 3, 0, 1)
+            k = b"general.architecture"
+            buf += struct.pack("<Q", len(k)) + k
+            buf += struct.pack("<I", 8)  # GGUF string
+            v = b"llama"
+            buf += struct.pack("<Q", len(v)) + v
+            gguf_path.write_bytes(bytes(buf))
+
+            cfg_dirs, gguf_files = _walk_model_root(root, max_depth=4)
+            self.assertEqual([p.name for p in cfg_dirs], ["my-model"])
+            self.assertEqual([p.name for p in gguf_files], ["tiny.gguf"])
+
+            _GGUF_HEADER_CACHE.clear()
+            m1 = parse_gguf_header(gguf_path)
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1["architecture"], "llama")
+            self.assertGreaterEqual(len(_GGUF_HEADER_CACHE), 1)
+            m2 = parse_gguf_header(gguf_path)
+            self.assertEqual(m1, m2)
+
 
 if __name__ == "__main__":
     unittest.main()

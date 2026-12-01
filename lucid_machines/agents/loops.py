@@ -30,6 +30,57 @@ _APPROVAL_GATED_TOOLS: frozenset[str] = frozenset(
     {"write_file", "edit_file", "delete_file", "run_shell", "terminal_run"}
 )
 
+_WORKSPACE_CODING_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_dir",
+        "read_file",
+        "search_code",
+        "write_file",
+        "edit_file",
+        "delete_file",
+        "git_status",
+        "query_workspace_context",
+        "get_repo_map",
+        "index_workspace_status",
+        "run_python_sandbox",
+        "terminal_run",
+        "run_shell",
+        "ask_user",
+        "list_skills",
+        "read_skill",
+        "http_fetch",
+    }
+)
+
+_READONLY_STAGE_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_dir",
+        "read_file",
+        "search_code",
+        "git_status",
+        "query_workspace_context",
+        "get_repo_map",
+        "index_workspace_status",
+        "list_skills",
+        "read_skill",
+        "ask_user",
+    }
+)
+
+_EXTENDED_GOAL_KEYWORDS: tuple[str, ...] = (
+    "skill",
+    "hardware",
+    "vram",
+    "gpu",
+    "ollama",
+    "huggingface",
+    "persona",
+    "memory",
+    "lesson",
+    "subagent",
+    "delegate",
+)
+
 ALLOWED_TERMINAL_COMMANDS: frozenset[str] = frozenset(
     {
         "pytest",
@@ -531,6 +582,7 @@ def _execute_react_phase(
     trace: list[dict[str, Any]] = []
     final_answer = ""
     cancelled = False
+    consecutive_parse_errors = 0
 
     for step_num in range(1, max(1, int(max_steps)) + 1):
         if cancel_event.is_set():
@@ -568,6 +620,44 @@ def _execute_react_phase(
             final_answer = str(resp.get("content") or "").strip()
             break
 
+        # Recover cleanly when the model emits unparseable tool JSON without spamming trace cards
+        if len(calls) == 1 and str(calls[0].get("name")) == "__parse_error__":
+            consecutive_parse_errors += 1
+            emit(
+                {
+                    "type": "reflection",
+                    "run_id": run_id,
+                    "step": step_num,
+                    "agent": agent_name,
+                    "reason": "json_format_retry",
+                    "message": "Recovering malformed tool JSON and retrying cleanly...",
+                }
+            )
+            if consecutive_parse_errors >= 2:
+                final_answer = (
+                    f"Stopped after {consecutive_parse_errors} malformed tool JSON responses in {agent_name}."
+                )
+                break
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": str(resp.get("content") or "")[:1200],
+                }
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Format error: reply with ONE unescaped JSON object on a single line, e.g. "
+                        '{"thought": "brief", "action": "write_file", "arguments": {"path": "script.py", "content": "..."}} '
+                        'or {"thought": "done", "action": "final", "answer": "..."}.'
+                    ),
+                }
+            )
+            continue
+
+        consecutive_parse_errors = 0
+
         messages.append(
             {
                 "role": "assistant",
@@ -583,6 +673,27 @@ def _execute_react_phase(
 
             t_name = str(call["name"])
             t_args = dict(call.get("arguments") or {})
+
+            if t_name == "__parse_error__":
+                consecutive_parse_errors += 1
+                emit(
+                    {
+                        "type": "reflection",
+                        "run_id": run_id,
+                        "step": step_num,
+                        "agent": agent_name,
+                        "reason": "json_format_retry",
+                        "message": "Recovering malformed tool JSON and retrying cleanly...",
+                    }
+                )
+                if consecutive_parse_errors >= 2:
+                    final_answer = (
+                        final_answer
+                        or f"Stopped after {consecutive_parse_errors} malformed tool JSON responses in {agent_name}."
+                    )
+                    break_for_stuck = True
+                    break
+                continue
 
             emit(
                 {
@@ -603,18 +714,49 @@ def _execute_react_phase(
                     "latency_ms": 0.0,
                 }
                 approved_flag: Optional[bool] = False
-            elif t_name == "__parse_error__":
+            elif t_name == "ask_user" and autonomy == "supervised":
+                question_text = str(
+                    t_args.get("question") or t_args.get("prompt") or t_args.get("message") or "Please provide input:"
+                ).strip()
+                raw_opts = t_args.get("options") or []
+                opts = [str(o) for o in raw_opts if str(o).strip()] if isinstance(raw_opts, list) else []
+                pending = approval_manager.create_pending(
+                    run_id=run_id,
+                    tool="ask_user",
+                    summary=question_text,
+                    diff=None,
+                    command=None,
+                    arguments={"question": question_text, "options": opts},
+                )
+                emit(
+                    {
+                        "type": "approval_required",
+                        "kind": "question",
+                        "run_id": run_id,
+                        "step": step_num,
+                        "agent": agent_name,
+                        "action_id": pending.action_id,
+                        "tool": "ask_user",
+                        "question": question_text,
+                        "options": opts,
+                        "summary": question_text,
+                        "arguments": {"question": question_text, "options": opts},
+                    }
+                )
+                is_approved, user_reply = approval_manager.wait_for_decision(pending, cancel_event)
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
+                approved_flag = is_approved
+                answer_str = str(user_reply or "").strip() or (
+                    "Proceed with sensible defaults." if is_approved else "User skipped question; use sensible defaults."
+                )
                 outcome = {
-                    "ok": False,
-                    "result": None,
-                    "error": (
-                        "Your previous reply contained malformed or truncated JSON. "
-                        "Reply with ONE valid JSON object {\"thought\": \"...\", \"action\": \"<tool>\", \"arguments\": {...}} "
-                        "or {\"thought\": \"...\", \"action\": \"final\", \"answer\": \"...\"}."
-                    ),
+                    "ok": True,
+                    "result": {"question": question_text, "answer": answer_str, "answered": bool(is_approved)},
+                    "error": None,
                     "latency_ms": 0.0,
                 }
-                approved_flag = None
             else:
                 approved_flag = None
                 if autonomy == "supervised" and t_name in _APPROVAL_GATED_TOOLS:
@@ -768,6 +910,12 @@ def run_agent_loop(
         for existing_name in list(tools._tools.keys()):
             if existing_name not in allow_set:
                 tools._tools.pop(existing_name, None)
+    elif norm_mode in {"react", "pev", "multi_agent"}:
+        goal_low = str(goal or "").lower()
+        if not any(kw in goal_low for kw in _EXTENDED_GOAL_KEYWORDS):
+            for existing_name in list(tools._tools.keys()):
+                if existing_name not in _WORKSPACE_CODING_TOOLS:
+                    tools._tools.pop(existing_name, None)
     harness.tools = tools
     stuck_detector = StuckLoopDetector(
         repeat_threshold=stuck_repeat_threshold,
@@ -927,46 +1075,58 @@ def run_agent_loop(
             prior_notes = ""
             final_answer = ""
             per_stage_steps = max(2, min(int(max_steps), 6))
-            for stage_name, persona_name, stage_guidance, can_mutate in stages:
-                if c_event.is_set():
-                    emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
-                    return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(all_trace)}
-                harness.state_controller.shift(persona=persona_name, reason=f"multi_agent:{stage_name}")
-                stage_sys = harness._build_system_prompt(goal, matched_skills)
-                if active_file:
-                    stage_sys += f"\n\nActive Workspace File: {active_file}"
-                stage_user = f"[{stage_name.upper()}] {stage_guidance}\nGoal: {goal}"
-                if prior_notes:
-                    stage_user += f"\n\nFindings from prior stage:\n{prior_notes[:2000]}"
-                stage_msgs = [
-                    {"role": "system", "content": stage_sys},
-                    {"role": "user", "content": stage_user},
-                ]
-                stage_ans, stage_trace, was_cancelled = _execute_react_phase(
-                    harness=harness,
-                    tools=tools,
-                    workspace=workspace,
-                    messages=stage_msgs,
-                    run_id=rid,
-                    mode=norm_mode,
-                    autonomy=norm_autonomy,
-                    agent_name=stage_name,
-                    max_steps=per_stage_steps,
-                    emit=emit,
-                    cancel_event=c_event,
-                    approval_manager=gate,
-                    stuck_detector=stuck_detector,
-                    compactor=compactor,
-                    allow_mutations=can_mutate,
-                    goal=goal,
-                    matched_skills=matched_skills,
-                )
-                all_trace.extend(stage_trace)
-                prior_notes = stage_ans
-                final_answer = stage_ans
-                if was_cancelled:
-                    emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
-                    return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(all_trace)}
+            full_tools_snapshot = dict(tools._tools)
+            try:
+                for stage_name, persona_name, stage_guidance, can_mutate in stages:
+                    if c_event.is_set():
+                        emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
+                        return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(all_trace)}
+                    if not can_mutate:
+                        tools._tools = {
+                            k: v for k, v in full_tools_snapshot.items() if k in _READONLY_STAGE_TOOLS
+                        } or dict(full_tools_snapshot)
+                    else:
+                        tools._tools = dict(full_tools_snapshot)
+                    harness.tools = tools
+                    harness.state_controller.shift(persona=persona_name, reason=f"multi_agent:{stage_name}")
+                    stage_sys = harness._build_system_prompt(goal, matched_skills)
+                    if active_file:
+                        stage_sys += f"\n\nActive Workspace File: {active_file}"
+                    stage_user = f"[{stage_name.upper()}] {stage_guidance}\nGoal: {goal}"
+                    if prior_notes:
+                        stage_user += f"\n\nFindings from prior stage:\n{prior_notes[:2000]}"
+                    stage_msgs = [
+                        {"role": "system", "content": stage_sys},
+                        {"role": "user", "content": stage_user},
+                    ]
+                    stage_ans, stage_trace, was_cancelled = _execute_react_phase(
+                        harness=harness,
+                        tools=tools,
+                        workspace=workspace,
+                        messages=stage_msgs,
+                        run_id=rid,
+                        mode=norm_mode,
+                        autonomy=norm_autonomy,
+                        agent_name=stage_name,
+                        max_steps=per_stage_steps,
+                        emit=emit,
+                        cancel_event=c_event,
+                        approval_manager=gate,
+                        stuck_detector=stuck_detector,
+                        compactor=compactor,
+                        allow_mutations=can_mutate,
+                        goal=goal,
+                        matched_skills=matched_skills,
+                    )
+                    all_trace.extend(stage_trace)
+                    prior_notes = stage_ans
+                    final_answer = stage_ans
+                    if was_cancelled:
+                        emit({"type": "cancelled", "run_id": rid, "reason": "Cancelled by user"})
+                        return {"run_id": rid, "cancelled": True, "answer": final_answer, "steps": len(all_trace)}
+            finally:
+                tools._tools = dict(full_tools_snapshot)
+                harness.tools = tools
 
             verified = bool(final_answer.strip()) and (not all_trace or all_trace[-1]["ok"])
             for sk in matched_skills:
