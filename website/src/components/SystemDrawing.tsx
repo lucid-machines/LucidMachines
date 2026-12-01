@@ -1,4 +1,30 @@
-export function SystemDrawing({ type }: { type: number }) {
+import { useEffect, useState } from "react";
+import { ManifoldCanvas } from "./ManifoldCanvas";
+
+interface SystemDrawingProps {
+  type: number;
+  active?: boolean;
+}
+
+export function SystemDrawing({ type, active = true }: SystemDrawingProps) {
+  const [interactive, setInteractive] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+    if (!reduced) {
+      setInteractive(true);
+    }
+  }, []);
+
+  if (interactive) {
+    return (
+      <div className="manifold-canvas-wrap">
+        <ManifoldCanvas type={type} active={active} />
+      </div>
+    );
+  }
+
   if (type === 0) {
     return (
       <svg

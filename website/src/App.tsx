@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { SystemDrawing } from "./components/SystemDrawing";
 import { SurrealStudy } from "./components/SurrealStudy";
 import { ContactModal, type ContactPreset } from "./components/ContactModal";
-import { GateLoader, type GateDirection } from "./components/GateLoader";
+import { HeroCanvas } from "./components/HeroCanvas";
 import releaseManifest from "../release-manifest.json";
 
 const repository = `https://github.com/${releaseManifest.repository}`;
@@ -205,10 +205,7 @@ export default function App() {
   const [refracted, setRefracted] = useState(false);
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [contactPreset, setContactPreset] = useState<ContactPreset | null>(null);
-  const [gateReplayKey, setGateReplayKey] = useState(0);
-  const [gateActive, setGateActive] = useState(false);
-  const [gateDirection, setGateDirection] = useState<GateDirection>("emerge");
-  const [heroEntered, setHeroEntered] = useState(true);
+  const [portalTransitioning, setPortalTransitioning] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
   const [evidenceDisplay, setEvidenceDisplay] = useState("1.52");
   const dialog = useRef<HTMLDialogElement>(null);
@@ -448,16 +445,8 @@ export default function App() {
     setContactPreset(preset);
   };
 
-  const triggerPortalTransition = () => {
-    if (gateActive) return;
-    setGateDirection(refracted ? "emerge" : "enter");
-    setGateReplayKey((prev) => prev + 1);
-  };
-
-  const handlePortalCrossed = () => {
-    if (gateReplayKey > 0) {
-      setRefracted((prev) => !prev);
-    }
+  const toggleWorld = () => {
+    setRefracted((prev) => !prev);
   };
 
   const navItems = [
@@ -470,20 +459,13 @@ export default function App() {
 
   return (
     <>
-      <GateLoader
-        replayKey={gateReplayKey}
-        direction={gateDirection}
-        onActiveChange={setGateActive}
-        onPortalCrossed={handlePortalCrossed}
-        onComplete={() => setHeroEntered(true)}
-      />
       <div className="scroll-progress-bar" aria-hidden="true" />
       <a className="skip-link" href="#main">
         Skip to content
       </a>
 
       <header
-        className={`site-header${headerScrolled ? " is-scrolled" : ""}${gateActive ? " is-gate-active" : ""}`}
+        className={`site-header${headerScrolled ? " is-scrolled" : ""}`}
       >
         <div className="header-inner">
           <Brand />
@@ -541,7 +523,7 @@ export default function App() {
       <main id="main">
         <section
           id="top"
-          className={`hero-section${heroEntered ? " is-entered" : ""}${gateActive ? " is-gate-active" : ""}`}
+          className="hero-section is-entered"
         >
           <div className="hero-overline page-gutter">
             <p>
@@ -552,7 +534,7 @@ export default function App() {
 
           <div
             ref={heroCompRef}
-            className={`hero-composition${refracted ? " is-refracted" : ""}`}
+            className={`hero-composition${refracted ? " is-refracted" : ""}${portalTransitioning ? " is-portal-transitioning" : ""}`}
           >
             <div className="hero-art">
               <img
@@ -572,15 +554,16 @@ export default function App() {
                 width="1536"
                 height="864"
               />
+              <HeroCanvas refracted={refracted} onTransitioningChange={setPortalTransitioning} />
               <div className="atmospheric-veil" aria-hidden="true" />
             </div>
             <button
               type="button"
               className={`hero-gate-hotspot${refracted ? " is-sky-arch" : ""}`}
-              aria-label={refracted ? "Return through the stone arch to the desert" : "Enter the 3D desert gate intro"}
-              onClick={triggerPortalTransition}
+              aria-label={refracted ? "Return through the stone arch to the desert" : "Step through the desert portal"}
+              onClick={toggleWorld}
             >
-              <span>{refracted ? "Return to the desert" : "Step through the gate"}</span>
+              <span>{refracted ? "Return to the desert" : "Step through portal"}</span>
             </button>
             <div className="hero-copy">
               <h1>
@@ -622,7 +605,7 @@ export default function App() {
               type="button"
               className="perspective-control"
               aria-pressed={refracted}
-              onClick={() => setRefracted(!refracted)}
+              onClick={toggleWorld}
             >
               <span className="perspective-icon" aria-hidden="true">
                 <i />
@@ -636,9 +619,9 @@ export default function App() {
               <button
                 type="button"
                 className="hero-gate-inline-trigger"
-                onClick={triggerPortalTransition}
+                onClick={toggleWorld}
               >
-                &middot; {refracted ? "Return through arch" : "Enter gate"}
+                &middot; {refracted ? "Return to desert" : "Step through portal"}
               </button>
             </span>
           </div>
@@ -798,7 +781,7 @@ export default function App() {
                   <span>Architecture study 0{index + 1}</span>
                 </div>
                 <div className="system-drawing">
-                  <SystemDrawing type={index} />
+                  <SystemDrawing type={index} active={activeSystem === index} />
                 </div>
                 <div className="system-features">
                   {item.features.map((feature) => (
