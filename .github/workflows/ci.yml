@@ -218,6 +218,11 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
+      - name: Verify published release manifest
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: pnpm run check:release-manifest
+
       - name: TypeScript typecheck
         run: pnpm exec tsc --noEmit
 

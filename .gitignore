@@ -73,6 +73,7 @@ studio/publish/
 # Secrets
 .env
 .env.*
+!.env.example
 
 # Nested repositories
 TransformerEngine/

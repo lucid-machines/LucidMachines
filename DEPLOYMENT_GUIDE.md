@@ -176,26 +176,35 @@ gh release create v1.0.0 `
 
 ## 7. Deploying the Project Website (`website/`)
 
-The live project website is hosted at **`https://lucidmachines.co`** (deployed from `website/` via Vercel). The source is a React/Vite application (`index.html`, `src/*`, `public/*`) built to `website/dist/`.
+The live project website is hosted at **`https://lucidmachines.co`** (deployed from `website/` via Vercel). The source is a React/Vite application (`index.html`, `src/*`, `public/*`) plus a zero-dependency Vercel Serverless Function (`api/contact.ts`) for the Resend-backed contact modal. Production builds run `vite build && node scripts/prerender.mjs` to emit a fully prerendered `website/dist/index.html` so search crawlers and URL inspection tools can preview the entire page immediately.
 
 ### Local Smoke Test
 ```powershell
 Set-Location website
 pnpm install --frozen-lockfile
 pnpm run build
+node --test scripts/test-contact-api.mjs
 pnpm run preview -- --host 127.0.0.1 --port 4173
 # Open http://127.0.0.1:4173/
 ```
 
-### Option A: GitHub Pages
+### Option A: Vercel (Recommended — Full SSR Preview + Resend Contact API)
+Deploy the `website/` directory directly (via Vercel Git integration with **Root Directory** = `website`, or via the CLI below) so `website/api/contact.ts` and `website/vercel.json` deploy alongside the prerendered Vite output:
+```bash
+VERCEL_TOKEN="<YOUR_VERCEL_TOKEN>" npx vercel deploy website --prod --yes
+```
+
+Configure the following environment variables in Vercel (**Project Settings -> Environment Variables**, also listed in `website/.env.example`):
+- `RESEND_API_KEY` *(required for modal delivery)* — Resend API key
+- `RESEND_FROM_EMAIL` *(optional, defaults to `Lucid Machines <contact@lucidmachines.co>`)* — verified Resend sender identity
+- `CONTACT_RECIPIENT_GENERAL` *(optional, defaults to `contact@lucidmachines.co`)*
+- `CONTACT_RECIPIENT_FOUNDER` *(optional, defaults to `founder@lucidmachines.co`)*
+
+### Option B: GitHub Pages (Static Only)
 1. In your GitHub repository, navigate to **Settings -> Pages**.
 2. Set **Source** to **GitHub Actions** (or deploy from branch `/website/dist` folder).
 3. Use a workflow in `.github/workflows/pages.yml` configured with `actions/configure-pages@v5`, `actions/upload-pages-artifact@v3` (`path: "website/dist"`), and `actions/deploy-pages@v4`.
-
-### Option B: Vercel
-```bash
-VERCEL_TOKEN="<YOUR_VERCEL_TOKEN>" npx vercel deploy website/dist --prod --yes
-```
+4. If hosting static-only outside Vercel, set `VITE_CONTACT_API_URL` at build time to your hosted `/api/contact` endpoint.
 
 ### Option C: Netlify
 ```bash

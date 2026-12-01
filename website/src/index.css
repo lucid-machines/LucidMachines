@@ -2885,10 +2885,18 @@
   gap: 8px;
 }
 .paper-contact-link {
+  background: none;
+  border: 0;
+  padding: 0;
   font-family: var(--mono);
   font-size: 10.5px;
   color: var(--plum);
   text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.paper-contact-link:hover {
+  color: var(--accent);
 }
 .paper-card h3 {
   font-family: var(--serif);
@@ -2928,12 +2936,261 @@
   font-size: 11px;
   color: #6b584d;
 }
-.company-contact-row a {
+.company-contact-row a,
+.company-contact-row .contact-trigger-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: var(--plum);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.company-contact-row .contact-trigger-link:hover {
+  color: var(--accent);
+}
+.footer-bottom a,
+.footer-bottom .contact-trigger-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.contact-dialog .dialog-header {
+  margin-bottom: 28px;
+}
+.contact-dialog .dialog-content h2 {
+  display: block;
+  margin-top: 14px;
+  font-family: var(--serif);
+  font-size: clamp(42px, 5.5vw, 58px);
+  font-weight: 400;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: -0.035em;
+}
+.contact-dialog .dialog-content h2 em {
+  font-style: italic;
+}
+.contact-channel-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 24px;
+}
+.contact-channel-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 13px 16px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease;
+}
+.contact-channel-option:hover:not(:disabled) {
+  border-color: var(--plum);
+}
+.contact-channel-option.is-active {
+  background: var(--plum);
+  border-color: var(--plum);
+  color: var(--paper);
+}
+.contact-channel-option:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+.contact-channel-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+.contact-channel-email {
+  font-family: var(--mono);
+  font-size: 10px;
+  opacity: 0.82;
+}
+.contact-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  background: #e9dbc4;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--ink);
+}
+.contact-context-clear {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--plum);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.contact-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 22px;
+}
+.contact-field-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.contact-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.contact-field > span {
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7d695a;
+}
+.contact-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.contact-char-count {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #978273;
+}
+.contact-field input,
+.contact-field textarea {
+  width: 100%;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  background: #faf4e8;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.5;
+  border-radius: 0;
+  transition: border-color 160ms ease;
+}
+.contact-field textarea {
+  resize: vertical;
+  min-height: 116px;
+}
+.contact-field input:focus,
+.contact-field textarea:focus {
+  outline: 2px solid var(--plum);
+  outline-offset: 1px;
+  border-color: var(--plum);
+}
+.contact-field input:disabled,
+.contact-field textarea:disabled {
+  opacity: 0.65;
+}
+.contact-honeypot {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+.contact-status {
+  padding: 13px 16px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.contact-status-error {
+  border-color: var(--accent);
+  background: #f7e8e3;
+  color: #6a2e1d;
+}
+.contact-status-error a {
+  display: inline-block;
+  margin-top: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
   color: var(--plum);
   text-decoration: underline;
 }
-.footer-bottom a {
-  color: inherit;
+.contact-success {
+  margin-top: 22px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  background: #e9dbc4;
+}
+.contact-success .eyebrow {
+  color: var(--plum);
+}
+.contact-success-title {
+  margin-top: 10px;
+  font-family: var(--serif);
+  font-size: 28px;
+  line-height: 1.15;
+}
+.contact-success-copy {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: #5c4b42;
+}
+.contact-submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+.contact-dialog .primary-button {
+  margin-top: 0;
+  border: 0;
+  cursor: pointer;
+}
+.contact-dialog .primary-button:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+.contact-dialog .light-button {
+  margin-top: 0;
+  padding: 15px 20px;
+  border: 1px solid var(--line);
+  border-radius: 30px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+.contact-dialog .light-button:hover {
+  background: var(--paper);
+  color: var(--ink);
+}
+.contact-fallback-note {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #7d695a;
+}
+.contact-fallback-note a {
+  color: var(--plum);
   text-decoration: underline;
 }
 
@@ -2942,6 +3199,10 @@
     padding: 18px 16px;
   }
   .paper-cards-grid {
+    grid-template-columns: 1fr;
+  }
+  .contact-channel-switch,
+  .contact-field-row {
     grid-template-columns: 1fr;
   }
 }

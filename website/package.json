@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "build": "vite build && node scripts/prerender.mjs",
+    "check:release-manifest": "node scripts/verify-release-manifest.mjs",
     "preview": "vite preview",
     "format": "oxfmt"
   },

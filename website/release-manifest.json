@@ -1,0 +1,26 @@
+{
+  "repository": "lucid-machines/triune",
+  "tag": "v1.0.0",
+  "checksumFilename": "SHA256SUMS.txt",
+  "checksumSha256": "823b244ba7118bcdf981b5d31f5ff8341e14271e8d45b6cce28b545144f00a51",
+  "assets": [
+    {
+      "filename": "PolysomStudio-1.0.0-win-x64.zip",
+      "sha256": "d9bde3031c0910479ddf77aa8848608848cf87f0697317cfb8e02115b1fb2a00",
+      "label": "Windows portable application (.zip)",
+      "os": "windows"
+    },
+    {
+      "filename": "lucid_machines-1.0.0-py3-none-any.whl",
+      "sha256": "a8fb0b752103ffb68d33f6efb32cb1890189769215db4ff04ff0012975471246",
+      "label": "Python wheel (.whl)",
+      "os": "all"
+    },
+    {
+      "filename": "lucid_machines-1.0.0.tar.gz",
+      "sha256": "6487b707b2cb0806de8f990eac87c62ea8343a0880b6b4ac30179dad189a1408",
+      "label": "Source distribution (.tar.gz)",
+      "os": "all"
+    }
+  ]
+}

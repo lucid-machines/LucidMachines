@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { SystemDrawing } from "./components/SystemDrawing";
 import { SurrealStudy } from "./components/SurrealStudy";
+import { ContactModal, type ContactPreset } from "./components/ContactModal";
+import releaseManifest from "../release-manifest.json";
 
-const repository = "https://github.com/lucid-machines/triune";
-const releaseTag = `${repository}/releases/tag/v1.0.0`;
-const releaseDownloadBase = `${repository}/releases/download/v1.0.0`;
+const repository = `https://github.com/${releaseManifest.repository}`;
+const releaseTag = `${repository}/releases/tag/${releaseManifest.tag}`;
+const releaseDownloadBase = `${repository}/releases/download/${releaseManifest.tag}`;
+const releaseInstallerScript = `${repository}/blob/${releaseManifest.tag}/studio/installer/install_studio.sh`;
 
 type PlatformId = "windows" | "macos" | "linux";
 
@@ -15,32 +18,26 @@ interface ReleaseArtifact {
   os: PlatformId | "all";
 }
 
-const releaseArtifacts: ReleaseArtifact[] = [
-  {
-    filename: "PolysomStudioSetup.exe",
-    sha256: "88c82cb448fefc1253165f1245f643b73edb49a5877f0303f616d6523cd28407",
-    label: "Windows Installer (.exe)",
-    os: "windows",
-  },
-  {
-    filename: "PolysomStudio-1.0.0-win-x64.zip",
-    sha256: "b151ac0ae3d2a7ff24678036086492f2089521e5d10ec55a6dc30ad552f9e2a4",
-    label: "Windows Portable (.zip)",
-    os: "windows",
-  },
-  {
-    filename: "lucid_machines-1.0.0-py3-none-any.whl",
-    sha256: "577f19bd71de655c7b6ef441ba4f73c7a0954b6826b47b4df3fc6637a5fe5c49",
-    label: "Python Wheel (.whl)",
-    os: "all",
-  },
-  {
-    filename: "lucid_machines-1.0.0.tar.gz",
-    sha256: "9f6c9c1e011a4bdb854eb2112c2f66c53739b526fb4858d753521ac57d9b6c6f",
-    label: "Source Distribution (.tar.gz)",
-    os: "all",
-  },
-];
+const releaseArtifacts = releaseManifest.assets as ReleaseArtifact[];
+function requireReleaseArtifact(
+  predicate: (artifact: ReleaseArtifact) => boolean,
+  description: string,
+): ReleaseArtifact {
+  const artifact = releaseArtifacts.find(predicate);
+  if (!artifact) {
+    throw new Error(`The release manifest must provide ${description}.`);
+  }
+  return artifact;
+}
+
+const windowsPortable = requireReleaseArtifact(
+  (artifact) => artifact.os === "windows",
+  "a Windows portable bundle",
+);
+const pythonWheel = requireReleaseArtifact(
+  (artifact) => artifact.filename.endsWith(".whl"),
+  "a Python wheel",
+);
 
 function detectClientOs(): PlatformId {
   if (typeof navigator === "undefined") return "linux";
@@ -202,15 +199,21 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeSection, setActiveSection] = useState("");
   const [activeSystem, setActiveSystem] = useState(0);
-  const [selectedOs, setSelectedOs] = useState<PlatformId>(() => detectClientOs());
+  const [selectedOs, setSelectedOs] = useState<PlatformId>("windows");
   const [activeProgram, setActiveProgram] = useState(0);
   const [refracted, setRefracted] = useState(false);
   const [headerScrolled, setHeaderScrolled] = useState(false);
+  const [contactPreset, setContactPreset] = useState<ContactPreset | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const modalTrigger = useRef<HTMLButtonElement>(null);
+  const contactTrigger = useRef<HTMLElement | null>(null);
   const mobileTrigger = useRef<HTMLButtonElement>(null);
   const systemTabs = useRef<(HTMLButtonElement | null)[]>([]);
   const system = systems[activeSystem];
+
+  useEffect(() => {
+    setSelectedOs(detectClientOs());
+  }, []);
 
   useEffect(() => {
     const updateHeader = () => setHeaderScrolled(window.scrollY > 80);
@@ -267,6 +270,11 @@ export default function App() {
   const openBrief = () => {
     dialog.current?.showModal();
     document.body.style.overflow = "hidden";
+  };
+
+  const openContact = (preset: ContactPreset, trigger?: HTMLElement | null) => {
+    contactTrigger.current = trigger ?? null;
+    setContactPreset(preset);
   };
 
   const navItems = [
@@ -469,7 +477,7 @@ export default function App() {
               <div className="model-art-mat">
                 <img
                   src="/dream-mind.webp"
-                  loading="lazy"
+                  decoding="async"
                   width="1024"
                   height="1280"
                   alt="A surreal marble head with floating sections, clouds, and a sun, resting on an impossible staircase"
@@ -626,38 +634,30 @@ export default function App() {
                 <div className="release-primary-actions">
                   <a
                     className="release-cta-link"
-                    href={`${releaseDownloadBase}/PolysomStudio-1.0.0-win-x64.zip`}
+                    href={`${releaseDownloadBase}/${windowsPortable.filename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
-                    PolysomStudio-1.0.0-win-x64.zip <Arrow />
-                  </a>
-                  <a
-                    className="release-cta-link secondary"
-                    href={`${releaseDownloadBase}/PolysomStudioSetup.exe`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    PolysomStudioSetup.exe <Arrow />
+                    Download Windows portable bundle <Arrow />
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  Windows SmartScreen notice: Unsigned community builds may show &ldquo;Windows
-                  protected your PC&rdquo; &mdash; select{" "}
-                  <strong>More info &rarr; Run anyway</strong> after verifying the SHA-256 digest
-                  below against{" "}
+                  Version 1.0.0 publishes a portable Windows bundle, not an installer. Extract it
+                  to a user-writable folder, use the included launcher, and verify the SHA-256
+                  digest below against{" "}
                   <a
-                    href={`${releaseDownloadBase}/SHA256SUMS.txt`}
+                    href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
-                    SHA256SUMS.txt
+                    {releaseManifest.checksumFilename}
                   </a>
-                  .
+                  . Windows may flag unsigned community software; only continue when the
+                  published digest matches the file you downloaded.
                 </p>
                 <pre className="release-cmd-block">
                   <code>
-                    {`Get-FileHash PolysomStudio-1.0.0-win-x64.zip -Algorithm SHA256\npip install lucid-machines && kcx studio`}
+                    {`Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}
                   </code>
                 </pre>
               </div>
@@ -668,7 +668,7 @@ export default function App() {
                 <div className="release-primary-actions">
                   <a
                     className="release-cta-link"
-                    href={`${repository}/blob/main/studio/installer/install_studio.sh`}
+                    href={releaseInstallerScript}
                     target="_blank"
                     rel="noreferrer"
                   >
@@ -676,29 +676,29 @@ export default function App() {
                   </a>
                   <a
                     className="release-cta-link secondary"
-                    href={`${releaseDownloadBase}/lucid_machines-1.0.0-py3-none-any.whl`}
+                    href={`${releaseDownloadBase}/${pythonWheel.filename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
-                    lucid_machines-1.0.0-py3-none-any.whl <Arrow />
+                    {pythonWheel.filename} <Arrow />
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
                   Build a standalone macOS <code>PolysomStudio.app</code> bundle with{" "}
                   <code>kcx build-native</code>, or launch directly after installing. Verify
-                  downloads against{" "}
+                  the release artifacts against{" "}
                   <a
-                    href={`${releaseDownloadBase}/SHA256SUMS.txt`}
+                    href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
-                    SHA256SUMS.txt
+                    {releaseManifest.checksumFilename}
                   </a>{" "}
                   (SmartScreen only applies on Windows).
                 </p>
                 <pre className="release-cmd-block">
                   <code>
-                    {`shasum -a 256 lucid_machines-1.0.0-py3-none-any.whl\npip install lucid-machines && kcx studio`}
+                    {`shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
                   </code>
                 </pre>
               </div>
@@ -709,7 +709,7 @@ export default function App() {
                 <div className="release-primary-actions">
                   <a
                     className="release-cta-link"
-                    href={`${repository}/blob/main/studio/installer/install_studio.sh`}
+                    href={releaseInstallerScript}
                     target="_blank"
                     rel="noreferrer"
                   >
@@ -717,22 +717,21 @@ export default function App() {
                   </a>
                   <a
                     className="release-cta-link secondary"
-                    href={`${releaseDownloadBase}/lucid_machines-1.0.0-py3-none-any.whl`}
+                    href={`${releaseDownloadBase}/${pythonWheel.filename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
-                    lucid_machines-1.0.0-py3-none-any.whl <Arrow />
+                    {pythonWheel.filename} <Arrow />
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
                   Generate a portable Linux <code>AppDir</code> with <code>kcx build-native</code>{" "}
                   or install the Python package directly. Verify integrity with{" "}
-                  <code>sha256sum -c SHA256SUMS.txt</code> (Windows builds additionally require
-                  clicking past SmartScreen).
+                  <code>sha256sum -c {releaseManifest.checksumFilename}</code> before launching.
                 </p>
                 <pre className="release-cmd-block">
                   <code>
-                    {`sha256sum -c SHA256SUMS.txt\npip install lucid-machines && kcx studio`}
+                    {`sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
                   </code>
                 </pre>
               </div>
@@ -866,9 +865,24 @@ export default function App() {
               <article key={paper.id} className="paper-card">
                 <div className="paper-card-top">
                   <span className="eyebrow">{paper.number}</span>
-                  <a href={`mailto:${paper.contact}`} className="paper-contact-link">
+                  <button
+                    type="button"
+                    className="paper-contact-link"
+                    onClick={(event) => {
+                      const paperName =
+                        paper.id === "centroidsteer" ? "CentroidSteer" : "Triune Architecture";
+                      openContact(
+                        {
+                          channel: "founder",
+                          context: `${paper.number} — ${paperName}`,
+                          subject: `Inquiry regarding ${paper.number}: ${paperName}`,
+                        },
+                        event.currentTarget,
+                      );
+                    }}
+                  >
                     {paper.contact}
-                  </a>
+                  </button>
                 </div>
                 <h3>{paper.title}</h3>
                 <p>{paper.summary}</p>
@@ -903,7 +917,7 @@ export default function App() {
           <div className="company-layout">
             <div className="company-art" aria-hidden="true">
               <div className="company-portal">
-                <img src="/dream-sky.webp" width="1536" height="864" alt="" loading="lazy" />
+                <img src="/dream-sky.webp" width="1536" height="864" alt="" decoding="async" />
               </div>
               <Symbol className="company-symbol" />
               <span>Independent by nature.</span>
@@ -927,9 +941,21 @@ export default function App() {
                 Get to know our work <Arrow />
               </a>
               <div className="company-contact-row">
-                <a href="mailto:contact@lucidmachines.co">contact@lucidmachines.co</a>
+                <button
+                  type="button"
+                  className="contact-trigger-link"
+                  onClick={(event) => openContact({ channel: "general" }, event.currentTarget)}
+                >
+                  contact@lucidmachines.co
+                </button>
                 <span>&middot;</span>
-                <a href="mailto:founder@lucidmachines.co">founder@lucidmachines.co</a>
+                <button
+                  type="button"
+                  className="contact-trigger-link"
+                  onClick={(event) => openContact({ channel: "founder" }, event.currentTarget)}
+                >
+                  founder@lucidmachines.co
+                </button>
               </div>
             </div>
           </div>
@@ -983,10 +1009,23 @@ export default function App() {
           <Symbol />
         </div>
         <div className="footer-bottom">
-          <span>&copy; {new Date().getFullYear()} Lucid Machines</span>
+          <span suppressHydrationWarning>&copy; {new Date().getFullYear()} Lucid Machines</span>
           <span>
-            <a href="mailto:contact@lucidmachines.co">contact@lucidmachines.co</a> &middot;{" "}
-            <a href="mailto:founder@lucidmachines.co">founder@lucidmachines.co</a>
+            <button
+              type="button"
+              className="contact-trigger-link"
+              onClick={(event) => openContact({ channel: "general" }, event.currentTarget)}
+            >
+              contact@lucidmachines.co
+            </button>{" "}
+            &middot;{" "}
+            <button
+              type="button"
+              className="contact-trigger-link"
+              onClick={(event) => openContact({ channel: "founder" }, event.currentTarget)}
+            >
+              founder@lucidmachines.co
+            </button>
           </span>
           <span>Independent artificial intelligence research &middot; Clarity, by design.</span>
         </div>
@@ -1050,6 +1089,12 @@ export default function App() {
           </a>
         </div>
       </dialog>
+
+      <ContactModal
+        preset={contactPreset}
+        returnFocusTo={contactTrigger.current}
+        onClose={() => setContactPreset(null)}
+      />
     </>
   );
 }
