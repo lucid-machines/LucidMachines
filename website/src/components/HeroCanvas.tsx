@@ -5,7 +5,7 @@ interface HeroCanvasProps {
   onTransitioningChange?: (transitioning: boolean) => void;
 }
 
-const TRANSITION_MS = 1150;
+const TRANSITION_MS = 920;
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -98,40 +98,40 @@ vec2 coverUv(vec2 fragUv, float posX, float scaleFactor) {
 }
 
 float depthDesert(vec2 uv) {
-  float d = 0.06;
+  float d = 0.10;
   // Foreground desert floor
-  float floorD = smoothstep(0.70, 0.98, uv.y);
-  d = mix(d, 0.92, floorD);
-  // Diagonal staircase corridor
+  float floorD = smoothstep(0.66, 0.98, uv.y);
+  d = mix(d, 0.88, floorD);
+  // Diagonal staircase corridor (broad C1 feathering so UV bends smoothly)
   float stairDist = sdSeg(uv, vec2(0.22, 0.89), vec2(0.55, 0.25));
-  float stairMask = 1.0 - smoothstep(0.014, 0.042, stairDist);
-  float stairDepth = mix(0.76, 0.52, smoothstep(0.89, 0.25, uv.y));
+  float stairMask = 1.0 - smoothstep(0.03, 0.14, stairDist);
+  float stairDepth = mix(0.72, 0.48, smoothstep(0.89, 0.25, uv.y));
   d = max(d, stairMask * stairDepth);
   // Terracotta planet
   float orbDist = length((uv - vec2(0.842, 0.215)) * vec2(1.78, 1.0));
-  d = mix(d, 0.42, 1.0 - smoothstep(0.145, 0.178, orbDist));
+  d = mix(d, 0.42, 1.0 - smoothstep(0.11, 0.24, orbDist));
   // Monumental stone gate frame
   float outerGate = sdBox2(uv - vec2(0.662, 0.495), vec2(0.095, 0.295));
-  d = mix(d, 0.72, 1.0 - smoothstep(-0.01, 0.015, outerGate));
-  // Deep non-Euclidean doorway recess
+  d = mix(d, 0.68, 1.0 - smoothstep(-0.04, 0.11, outerGate));
+  // Soft doorway recess
   float innerDoor = sdBox2(uv - vec2(0.662, 0.530), vec2(0.044, 0.235));
-  d = mix(d, 0.12, 1.0 - smoothstep(-0.006, 0.008, innerDoor));
+  d = mix(d, 0.18, 1.0 - smoothstep(-0.03, 0.09, innerDoor));
   return d;
 }
 
 float depthSky(vec2 uv) {
-  float d = 0.08;
+  float d = 0.12;
   // Lavender tiled terrace
-  d = mix(d, 0.92, smoothstep(0.67, 0.98, uv.y));
+  d = mix(d, 0.88, smoothstep(0.62, 0.98, uv.y));
   // Foreground clouds & orb
   float orbDist = length((uv - vec2(0.14, 0.27)) * vec2(1.78, 1.0));
-  d = mix(d, 0.54, 1.0 - smoothstep(0.02, 0.04, orbDist));
+  d = mix(d, 0.50, 1.0 - smoothstep(0.03, 0.13, orbDist));
   // Curved arch outer frame
   float outerArch = sdBox2(uv - vec2(0.690, 0.415), vec2(0.155, 0.365));
-  d = mix(d, 0.74, 1.0 - smoothstep(-0.01, 0.018, outerArch));
-  // Deep arch ocean + spiral stairs recess
+  d = mix(d, 0.68, 1.0 - smoothstep(-0.04, 0.12, outerArch));
+  // Soft arch ocean + spiral stairs recess
   float innerArch = sdBox2(uv - vec2(0.690, 0.435), vec2(0.098, 0.335));
-  d = mix(d, 0.14, 1.0 - smoothstep(-0.008, 0.010, innerArch));
+  d = mix(d, 0.20, 1.0 - smoothstep(-0.03, 0.10, innerArch));
   return d;
 }
 
@@ -148,6 +148,9 @@ vec3 texDesertAlive(vec2 uv, float t) {
   vec3 col = texture(u_desert, suv).rgb;
   float glint = pow(max(0.0, w1 * 0.55 + w2 * 0.45), 3.0) * exp(-abs(uv.x - 0.662) * 32.0);
   col += vec3(0.92, 0.95, 1.0) * glint * 0.085 * seaMask;
+  float sunPulse = 0.5 + 0.5 * sin(t * 0.65);
+  vec2 orbDelta = (uv - vec2(0.842, 0.215)) * vec2(1.78, 1.0);
+  col += vec3(0.98, 0.76, 0.52) * exp(-dot(orbDelta, orbDelta) * 18.0) * 0.045 * sunPulse;
   return col;
 }
 
@@ -167,6 +170,9 @@ vec3 texSkyAlive(vec2 uv, float t) {
   vec3 col = mix(baseCol, texture(u_sky, suv).rgb, waterMask);
   float glint = pow(max(0.0, w1 * 0.5 + w2 * 0.5), 3.0) * exp(-abs(uv.x - 0.658) * 28.0);
   col += vec3(1.0, 0.78, 0.48) * glint * 0.095 * waterMask;
+  float sunPulse = 0.5 + 0.5 * sin(t * 0.6 + 1.2);
+  vec2 sunsetDelta = (uv - vec2(0.658, 0.555)) * vec2(1.78, 1.0);
+  col += vec3(1.0, 0.80, 0.54) * exp(-dot(sunsetDelta, sunsetDelta) * 28.0) * 0.045 * sunPulse * boxMask;
   return col;
 }
 
@@ -218,8 +224,8 @@ void main() {
   // Subtle 2.5D depth parallax
   float dD = depthDesert(baseD);
   float dS = depthSky(baseS);
-  vec2 paraD = baseD - u_pointer * (dD - 0.42) * 0.014;
-  vec2 paraS = baseS - u_pointer * (dS - 0.42) * 0.014;
+  vec2 paraD = baseD - u_pointer * (dD - 0.42) * 0.0085;
+  vec2 paraS = baseS - u_pointer * (dS - 0.42) * 0.0085;
 
   // Fast-path rest state when no transition is running
   if (p <= 0.0005) {
@@ -328,9 +334,11 @@ function createTextureFromImage(
   return tex;
 }
 
-function quinticEase(t: number): number {
+function smoothPortalEase(t: number): number {
   const x = Math.max(0, Math.min(1, t));
-  return x * x * x * (x * (x * 6 - 15) + 10);
+  const smooth = x * x * (3 - 2 * x);
+  const cubicOut = 1 - Math.pow(1 - x, 3);
+  return 0.35 * smooth + 0.65 * cubicOut;
 }
 
 export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps) {
@@ -427,7 +435,7 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         progressRef.current = frozenProgress;
       } else if (animStartRef.current !== null) {
         const rawT = Math.min(1, (now - animStartRef.current) / TRANSITION_MS);
-        const eased = quinticEase(rawT);
+        const eased = smoothPortalEase(rawT);
         progressRef.current =
           animFromRef.current + (targetRef.current - animFromRef.current) * eased;
         if (rawT >= 1) {
@@ -498,10 +506,13 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
     tryCompleteLoad();
 
     const onPointerMove = (ev: PointerEvent) => {
+      if (!inView) return;
       const rect = canvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
-      targetPx = ((ev.clientX - rect.left) / rect.width - 0.5) * 2;
-      targetPy = ((ev.clientY - rect.top) / rect.height - 0.5) * 2;
+      const nx = ((ev.clientX - rect.left) / rect.width - 0.5) * 2;
+      const ny = ((ev.clientY - rect.top) / rect.height - 0.5) * 2;
+      targetPx = Math.max(-1, Math.min(1, nx));
+      targetPy = Math.max(-1, Math.min(1, ny));
     };
     const onPointerLeave = () => {
       targetPx = 0;
@@ -516,7 +527,14 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         ? new IntersectionObserver(
             (entries) => {
               inView = entries.some((e) => e.isIntersecting);
-              if (inView) scheduleFrame();
+              if (inView) {
+                scheduleFrame();
+              } else {
+                targetPx = 0;
+                targetPy = 0;
+                smoothPx = 0;
+                smoothPy = 0;
+              }
             },
             { threshold: 0.01 },
           )

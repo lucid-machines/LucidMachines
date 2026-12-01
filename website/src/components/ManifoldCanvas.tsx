@@ -53,15 +53,7 @@ function rotProject(
   };
 }
 
-function drawGridAndHud(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  topLeft: string,
-  topRight: string,
-  botLeft: string,
-  botRight: string,
-) {
+function drawGridBackground(ctx: CanvasRenderingContext2D, w: number, h: number) {
   ctx.save();
   ctx.strokeStyle = "rgba(107, 52, 35, 0.085)";
   ctx.lineWidth = 1;
@@ -76,9 +68,21 @@ function drawGridAndHud(
     ctx.lineTo(w - 10, y + 0.5);
   }
   ctx.stroke();
+  ctx.restore();
+}
 
-  // Registration crosshairs
+function drawHudOverlay(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  topLeft: string,
+  topRight: string,
+  botLeft: string,
+  botRight: string,
+) {
+  ctx.save();
   ctx.strokeStyle = "rgba(43, 31, 36, 0.28)";
+  ctx.lineWidth = 1;
   const m = 12;
   ctx.beginPath();
   for (const [cx, cy] of [
@@ -123,9 +127,16 @@ function drawTriuneLattice(
   yaw: number,
   pitch: number,
 ) {
-  const cx = w * 0.46;
+  drawGridBackground(ctx, w, h);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(14, 28, w - 28, h - 54);
+  ctx.clip();
+
+  const cx = w * 0.43;
   const cy = h * 0.53;
-  const scale = Math.min(w, h) * 0.275;
+  const scale = Math.min(w, h) * 0.265;
 
   const layers = [
     { y: 1.05, label: "L2 · REFLEX", exitRatio: "31.3% EXIT", highlight: false },
@@ -133,12 +144,11 @@ function drawTriuneLattice(
     { y: -1.05, label: "L8 · CORTEX", exitRatio: "40.3% EXIT", highlight: false },
   ];
 
-  // Draw 3 architectural planes (back to front by projected center y/z)
   const planeCorners: Vec3[] = [
-    { x: -1.35, y: 0, z: -0.95 },
-    { x: 1.35, y: 0, z: -0.95 },
-    { x: 1.35, y: 0, z: 0.95 },
-    { x: -1.35, y: 0, z: 0.95 },
+    { x: -1.3, y: 0, z: -0.9 },
+    { x: 1.3, y: 0, z: -0.9 },
+    { x: 1.3, y: 0, z: 0.9 },
+    { x: -1.3, y: 0, z: 0.9 },
   ];
 
   const sortedLayers = [...layers].sort((a, b) => {
@@ -147,19 +157,20 @@ function drawTriuneLattice(
     return zb - za;
   });
 
-  // Vertical backbone + GLA recurrence rings + MoE nodes
   const nodes: { p: Vec3; expert: number; layerIdx: number }[] = [];
   for (let li = 0; li < layers.length; li++) {
     const ly = layers[li].y;
     for (let ei = 0; ei < 4; ei++) {
       const ang = (ei / 4) * Math.PI * 2 + 0.45;
       nodes.push({
-        p: { x: Math.cos(ang) * 0.78, y: ly, z: Math.sin(ang) * 0.56 },
+        p: { x: Math.cos(ang) * 0.76, y: ly, z: Math.sin(ang) * 0.54 },
         expert: ei,
         layerIdx: li,
       });
     }
   }
+
+  const callouts: { anchor: Projected; label: string; highlight: boolean; targetY: number }[] = [];
 
   for (const layer of sortedLayers) {
     const pts = planeCorners.map((c) =>
@@ -175,12 +186,12 @@ function drawTriuneLattice(
     ctx.lineWidth = layer.highlight ? 1.4 : 1;
     ctx.stroke();
 
-    // GLA constant-state ring on plane
+    // GLA constant-state ring
     ctx.beginPath();
     for (let s = 0; s <= 32; s++) {
       const a = (s / 32) * Math.PI * 2;
       const gp = rotProject(
-        { x: Math.cos(a) * 0.36, y: layer.y, z: Math.sin(a) * 0.28 },
+        { x: Math.cos(a) * 0.35, y: layer.y, z: Math.sin(a) * 0.27 },
         yaw,
         pitch,
         cx,
@@ -194,13 +205,31 @@ function drawTriuneLattice(
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
-    // Plane tag on right edge
-    const tagP = rotProject({ x: 1.56, y: layer.y, z: 0 }, yaw, pitch, cx, cy, scale);
-    ctx.font = MONO_SMALL;
-    ctx.fillStyle = layer.highlight ? VERMILION : INK;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(`${layer.label}  [${layer.exitRatio}]`, tagP.x, tagP.y);
+    // Pick rightmost corner of this plane for a clean leader callout
+    let rightPt = pts[0];
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].x > rightPt.x) rightPt = pts[i];
+    }
+    const clampedY = Math.max(42, Math.min(h - 40, rightPt.y));
+    callouts.push({
+      anchor: rightPt,
+      label: `${layer.label}  [${layer.exitRatio}]`,
+      highlight: layer.highlight,
+      targetY: clampedY,
+    });
+  }
+
+  // De-overlap right-hand callout labels vertically (min 16px separation)
+  callouts.sort((a, b) => a.targetY - b.targetY);
+  for (let i = 1; i < callouts.length; i++) {
+    if (callouts[i].targetY - callouts[i - 1].targetY < 16) {
+      callouts[i].targetY = Math.min(h - 40, callouts[i - 1].targetY + 16);
+    }
+  }
+  for (let i = callouts.length - 2; i >= 0; i--) {
+    if (callouts[i + 1].targetY - callouts[i].targetY < 16) {
+      callouts[i].targetY = Math.max(42, callouts[i + 1].targetY - 16);
+    }
   }
 
   // Inter-layer sparse routing filaments + animated token pulses
@@ -253,7 +282,26 @@ function drawTriuneLattice(
     ctx.stroke();
   }
 
-  drawGridAndHud(
+  // Draw external leader lines & non-overlapping layer callouts
+  for (const c of callouts) {
+    const labelX = Math.min(w - 138, Math.max(c.anchor.x + 14, w * 0.68));
+    ctx.beginPath();
+    ctx.moveTo(c.anchor.x, c.anchor.y);
+    ctx.lineTo(labelX - 5, c.targetY);
+    ctx.strokeStyle = c.highlight ? VERMILION : "rgba(43, 31, 36, 0.35)";
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+
+    ctx.font = MONO_SMALL;
+    ctx.fillStyle = c.highlight ? VERMILION : INK;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(c.label, labelX, c.targetY);
+  }
+
+  ctx.restore();
+
+  drawHudOverlay(
     ctx,
     w,
     h,
@@ -272,29 +320,36 @@ function drawLayerStreamingPipeline(
   yaw: number,
   pitch: number,
 ) {
-  const cx = w * 0.5;
+  drawGridBackground(ctx, w, h);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(14, 28, w - 28, h - 54);
+  ctx.clip();
+
+  const cx = w * 0.49;
   const cy = h * 0.54;
   const scale = Math.min(w, h) * 0.255;
   const activeIdx = Math.floor(t * 1.15) % 10;
   const prefetchIdx = (activeIdx + 1) % 10;
 
-  // Draw 10 host RAM layer slabs on the left
+  // Draw 10 host RAM layer slabs on the left (bounded yaw prevents crossing GPU box)
   const slabBoxes: { idx: number; z: number; corners: Projected[]; isAct: boolean; isPref: boolean }[] = [];
   for (let i = 0; i < 10; i++) {
     const y = 1.12 - i * 0.245;
     const isAct = i === activeIdx;
     const isPref = i === prefetchIdx;
-    const xShift = isAct ? 0.16 : isPref ? 0.08 : 0;
+    const xShift = isAct ? 0.14 : isPref ? 0.07 : 0;
     const pts = [
       { x: -1.48 + xShift, y: y + 0.07, z: -0.45 },
-      { x: -0.32 + xShift, y: y + 0.07, z: -0.45 },
-      { x: -0.32 + xShift, y: y + 0.07, z: 0.45 },
+      { x: -0.34 + xShift, y: y + 0.07, z: -0.45 },
+      { x: -0.34 + xShift, y: y + 0.07, z: 0.45 },
       { x: -1.48 + xShift, y: y + 0.07, z: 0.45 },
       { x: -1.48 + xShift, y: y - 0.06, z: 0.45 },
-      { x: -0.32 + xShift, y: y - 0.06, z: 0.45 },
-      { x: -0.32 + xShift, y: y - 0.06, z: -0.45 },
-    ].map((p) => rotProject(p, yaw * 0.65, pitch * 0.75, cx, cy, scale));
-    const center = rotProject({ x: -0.9, y, z: 0 }, yaw * 0.65, pitch * 0.75, cx, cy, scale);
+      { x: -0.34 + xShift, y: y - 0.06, z: 0.45 },
+      { x: -0.34 + xShift, y: y - 0.06, z: -0.45 },
+    ].map((p) => rotProject(p, yaw, pitch * 0.7, cx, cy, scale));
+    const center = rotProject({ x: -0.91, y, z: 0 }, yaw, pitch * 0.7, cx, cy, scale);
     slabBoxes.push({ idx: i, z: center.z, corners: pts, isAct, isPref });
   }
 
@@ -313,7 +368,6 @@ function drawLayerStreamingPipeline(
     ctx.lineWidth = s.isAct ? 1.4 : 0.9;
     ctx.stroke();
 
-    // Front lip
     ctx.beginPath();
     ctx.moveTo(p[3].x, p[3].y);
     ctx.lineTo(p[4].x, p[4].y);
@@ -322,12 +376,12 @@ function drawLayerStreamingPipeline(
     ctx.stroke();
   }
 
-  // GPU Working Set enclosure on right
-  const gpuTop = rotProject({ x: 0.95, y: 0.52, z: 0 }, yaw * 0.65, pitch * 0.75, cx, cy, scale);
-  const gpuBot = rotProject({ x: 0.95, y: -0.52, z: 0 }, yaw * 0.65, pitch * 0.75, cx, cy, scale);
+  // GPU Working Set enclosure pinned safely on the right half
+  const gpuTop = rotProject({ x: 0.96, y: 0.52, z: 0 }, yaw * 0.45, pitch * 0.55, cx, cy, scale);
+  const gpuBot = rotProject({ x: 0.96, y: -0.52, z: 0 }, yaw * 0.45, pitch * 0.55, cx, cy, scale);
   const boxW = Math.min(w * 0.26, 175);
   const boxH = Math.max(120, Math.abs(gpuBot.y - gpuTop.y) + 52);
-  const gx = gpuTop.x - boxW * 0.5;
+  const gx = Math.max(w * 0.54, gpuTop.x - boxW * 0.5);
   const gy = (gpuTop.y + gpuBot.y) * 0.5 - boxH * 0.5;
 
   ctx.strokeStyle = INK;
@@ -342,7 +396,6 @@ function drawLayerStreamingPipeline(
   ctx.textBaseline = "bottom";
   ctx.fillText("GPU WORKING SET", gx, gy - 6);
 
-  // Active compute slot
   ctx.fillStyle = VERMILION;
   ctx.fillRect(gx + 12, gy + 14, boxW - 24, (boxH - 38) * 0.52);
   ctx.fillStyle = "#f4ecda";
@@ -351,7 +404,6 @@ function drawLayerStreamingPipeline(
   ctx.font = MONO_FONT;
   ctx.fillText(`LAYER ${String(activeIdx).padStart(2, "0")} · COMPUTE`, gx + boxW * 0.5, gy + 14 + (boxH - 38) * 0.26);
 
-  // Prefetch slot
   ctx.save();
   ctx.setLineDash([4, 3]);
   ctx.strokeStyle = VERMILION;
@@ -360,8 +412,8 @@ function drawLayerStreamingPipeline(
   ctx.fillStyle = INK;
   ctx.fillText(`LAYER ${String(prefetchIdx).padStart(2, "0")} · PREFETCH`, gx + boxW * 0.5, gy + 24 + (boxH - 38) * 0.76);
 
-  // Streaming DMA pulse bus between RAM & GPU
-  const busStart = rotProject({ x: -0.15, y: 1.12 - activeIdx * 0.245, z: 0 }, yaw * 0.65, pitch * 0.75, cx, cy, scale);
+  // Streaming DMA pulse bus between active RAM slab & GPU compute slot
+  const busStart = rotProject({ x: -0.18, y: 1.12 - activeIdx * 0.245, z: 0 }, yaw, pitch * 0.7, cx, cy, scale);
   const busEndX = gx;
   const busEndY = gy + 14 + (boxH - 38) * 0.26;
 
@@ -387,14 +439,16 @@ function drawLayerStreamingPipeline(
   ctx.fillStyle = VERMILION;
   ctx.fill();
 
-  const hostLabelP = rotProject({ x: -0.9, y: 1.58, z: 0 }, yaw * 0.65, pitch * 0.75, cx, cy, scale);
+  const hostLabelP = rotProject({ x: -0.91, y: 1.58, z: 0 }, yaw, pitch * 0.7, cx, cy, scale);
   ctx.font = MONO_SMALL;
   ctx.fillStyle = SEPIA;
   ctx.textAlign = "center";
   ctx.textBaseline = "bottom";
-  ctx.fillText("HOST PINNED RAM", hostLabelP.x, hostLabelP.y - 6);
+  ctx.fillText("HOST PINNED RAM", hostLabelP.x, Math.max(40, hostLabelP.y - 6));
 
-  drawGridAndHud(
+  ctx.restore();
+
+  drawHudOverlay(
     ctx,
     w,
     h,
@@ -413,9 +467,16 @@ function drawStiefelManifold(
   yaw: number,
   pitch: number,
 ) {
+  drawGridBackground(ctx, w, h);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(14, 28, w - 28, h - 54);
+  ctx.clip();
+
   const cx = w * 0.5;
-  const cy = h * 0.51;
-  const scale = Math.min(w, h) * 0.31;
+  const cy = h * 0.52;
+  const scale = Math.min(w, h) * 0.295;
 
   // Geodesic latitude / longitude wireframe sphere representing Stiefel manifold V_k(R^n)
   for (let lat = -2; lat <= 2; lat++) {
@@ -455,13 +516,13 @@ function drawStiefelManifold(
     ctx.stroke();
   }
 
-  // Tangent subspace plane at north-east centroid pole
-  const tilt = 0.18 * Math.sin(t * 0.7);
+  // Tangent subspace plane at north pole
+  const tilt = 0.16 * Math.sin(t * 0.7);
   const tangentCorners = [
-    { x: -0.95, y: 0.72 - tilt, z: -0.75 },
-    { x: 0.95, y: 0.72 + tilt, z: -0.75 },
-    { x: 0.95, y: 0.72 + tilt, z: 0.75 },
-    { x: -0.95, y: 0.72 - tilt, z: 0.75 },
+    { x: -0.92, y: 0.74 - tilt, z: -0.72 },
+    { x: 0.92, y: 0.74 + tilt, z: -0.72 },
+    { x: 0.92, y: 0.74 + tilt, z: 0.72 },
+    { x: -0.92, y: 0.74 - tilt, z: 0.72 },
   ].map((p) => rotProject(p, yaw, pitch, cx, cy, scale));
 
   ctx.beginPath();
@@ -513,7 +574,6 @@ function drawStiefelManifold(
     ctx.fill();
   }
 
-  // Draw k_c activation steering vectors + parallel transport arc
   for (const c of centroidPts) {
     ctx.beginPath();
     ctx.moveTo(origin.x, origin.y);
@@ -528,14 +588,44 @@ function drawStiefelManifold(
     ctx.fill();
   }
 
-  // Parallel transport geodesic label
+  // External tangent label anchored to rightmost (or leftmost) corner with leader line
+  let rightCorner = tangentCorners[0];
+  let leftCorner = tangentCorners[0];
+  for (let i = 1; i < tangentCorners.length; i++) {
+    if (tangentCorners[i].x > rightCorner.x) rightCorner = tangentCorners[i];
+    if (tangentCorners[i].x < leftCorner.x) leftCorner = tangentCorners[i];
+  }
+
   ctx.font = MONO_SMALL;
   ctx.fillStyle = VERMILION;
-  ctx.textAlign = "left";
   ctx.textBaseline = "middle";
-  ctx.fillText("T_Q Gr(k,n) // sCholQR2", tangentCorners[1].x + 6, tangentCorners[1].y);
+  if (rightCorner.x + 145 < w - 16) {
+    const lx = rightCorner.x + 14;
+    const ly = Math.max(44, Math.min(h - 42, rightCorner.y));
+    ctx.beginPath();
+    ctx.moveTo(rightCorner.x, rightCorner.y);
+    ctx.lineTo(lx - 4, ly);
+    ctx.strokeStyle = "rgba(160, 59, 36, 0.6)";
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+    ctx.textAlign = "left";
+    ctx.fillText("T_Q Gr(k,n) // sCholQR2", lx, ly);
+  } else {
+    const lx = leftCorner.x - 14;
+    const ly = Math.max(44, Math.min(h - 42, leftCorner.y));
+    ctx.beginPath();
+    ctx.moveTo(leftCorner.x, leftCorner.y);
+    ctx.lineTo(lx + 4, ly);
+    ctx.strokeStyle = "rgba(160, 59, 36, 0.6)";
+    ctx.lineWidth = 0.85;
+    ctx.stroke();
+    ctx.textAlign = "right";
+    ctx.fillText("T_Q Gr(k,n) // sCholQR2", lx, ly);
+  }
 
-  drawGridAndHud(
+  ctx.restore();
+
+  drawHudOverlay(
     ctx,
     w,
     h,
@@ -562,46 +652,71 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     let dragging = false;
     let lastX = 0;
     let lastY = 0;
-    let userYaw = 0.48;
-    let userPitch = 0.34;
+    let userYaw = type === 1 ? 0.14 : 0.48;
+    let userPitch = type === 1 ? 0.28 : 0.34;
+    let velYaw = 0;
+    let velPitch = 0;
     let hoverX = 0;
     let hoverY = 0;
     let smoothYaw = userYaw;
     let smoothPitch = userPitch;
+    let currentDpr = 1;
 
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.floor(rect.width * dpr);
-      const h = Math.floor(rect.height * dpr);
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
+      // Measure unrotated layout box via clientWidth/clientHeight so panel rotation never causes buffer skew
+      const cw = canvas.clientWidth || 680;
+      const ch = canvas.clientHeight || 420;
+      currentDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const pw = Math.floor(cw * currentDpr);
+      const ph = Math.floor(ch * currentDpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
       }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
     resize();
 
     const draw = (now: number) => {
       rafId = 0;
       if (closed || !inView || document.hidden) return;
-      const rect = canvas.getBoundingClientRect();
-      const w = rect.width || 680;
-      const h = rect.height || 420;
+
+      const w = canvas.clientWidth || 680;
+      const h = canvas.clientHeight || 420;
       const t = now * 0.001;
 
       if (!dragging) {
-        userYaw += 0.0022;
-      }
-      smoothYaw += (userYaw + hoverX * 0.24 - smoothYaw) * 0.09;
-      smoothPitch += (userPitch + hoverY * 0.16 - smoothPitch) * 0.09;
+        userYaw += velYaw;
+        userPitch += velPitch;
+        velYaw *= 0.92;
+        velPitch *= 0.9;
+        if (Math.abs(velYaw) < 1e-5) velYaw = 0;
+        if (Math.abs(velPitch) < 1e-5) velPitch = 0;
 
-      ctx.clearRect(0, 0, w, h);
+        if (type !== 1) {
+          userYaw += 0.002;
+        }
+      }
+
+      if (type === 1) {
+        userYaw = Math.max(-0.42, Math.min(0.42, userYaw));
+      }
+      userPitch = Math.max(-0.45, Math.min(0.58, userPitch));
+
+      const idleBreathYaw = type === 1 && !dragging ? Math.sin(t * 0.55) * 0.12 : 0;
+      smoothYaw += (userYaw + idleBreathYaw + hoverX * 0.18 - smoothYaw) * 0.1;
+      smoothPitch += (userPitch + hoverY * 0.14 - smoothPitch) * 0.1;
+
+      // Identity clear across full physical pixel backing store so zero smear stripes remain
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.restore();
+      ctx.setTransform(currentDpr, 0, 0, currentDpr, 0, 0);
+
       if (type === 0) {
         drawTriuneLattice(ctx, w, h, t, smoothYaw, smoothPitch);
       } else if (type === 1) {
-        drawLayerStreamingPipeline(ctx, w, h, t, smoothYaw * 0.45, smoothPitch);
+        drawLayerStreamingPipeline(ctx, w, h, t, smoothYaw, smoothPitch);
       } else {
         drawStiefelManifold(ctx, w, h, t, smoothYaw, smoothPitch);
       }
@@ -617,6 +732,8 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
 
     const onDown = (ev: PointerEvent) => {
       dragging = true;
+      velYaw = 0;
+      velPitch = 0;
       lastX = ev.clientX;
       lastY = ev.clientY;
       canvas.setPointerCapture(ev.pointerId);
@@ -624,12 +741,19 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     const onMove = (ev: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       if (rect.width && rect.height) {
-        hoverX = (ev.clientX - rect.left) / rect.width - 0.5;
-        hoverY = (ev.clientY - rect.top) / rect.height - 0.5;
+        hoverX = Math.max(-0.5, Math.min(0.5, (ev.clientX - rect.left) / rect.width - 0.5));
+        hoverY = Math.max(-0.5, Math.min(0.5, (ev.clientY - rect.top) / rect.height - 0.5));
       }
       if (!dragging) return;
-      userYaw += (ev.clientX - lastX) * 0.009;
-      userPitch = Math.max(-0.65, Math.min(0.85, userPitch + (ev.clientY - lastY) * 0.007));
+      const dy = (ev.clientX - lastX) * 0.0085;
+      const dp = (ev.clientY - lastY) * 0.0065;
+      userYaw += dy;
+      userPitch = Math.max(-0.45, Math.min(0.58, userPitch + dp));
+      if (type === 1) {
+        userYaw = Math.max(-0.42, Math.min(0.42, userYaw));
+      }
+      velYaw = dy * 0.6;
+      velPitch = dp * 0.6;
       lastX = ev.clientX;
       lastY = ev.clientY;
     };
@@ -660,6 +784,12 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
         : null;
     obs?.observe(canvas);
 
+    const resizeObs =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => resize())
+        : null;
+    resizeObs?.observe(canvas);
+
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerup", onUp);
@@ -673,6 +803,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
       closed = true;
       if (rafId) window.cancelAnimationFrame(rafId);
       obs?.disconnect();
+      resizeObs?.disconnect();
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);
