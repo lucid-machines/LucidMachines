@@ -1,0 +1,276 @@
+"""Post-Training Conformal CALM+JEV Calibration & Evolutionary Self-Mutation CLI for Junkie v2."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lucid_machines.data import load_tokenizer
+from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.jev import ConformalCALMHaltingCalibrator
+from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator, VerifiedReplayBuffer
+from lucid_machines.trainer.self_mutation import SelfMutationEngine
+
+
+def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+def load_model_from_checkpoint_or_preset(
+    *,
+    checkpoint_path: Optional[Path],
+    preset: str,
+    vocab_size: int,
+    device: torch.device,
+) -> tuple[JunkieV2Transformer, dict[str, Any]]:
+    ckpt: dict[str, Any] | None = None
+    if checkpoint_path is not None and checkpoint_path.is_file():
+        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        raw_cfg = dict(ckpt.get("model_config") or {})
+    else:
+        cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
+        if cfg_file.is_file():
+            raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+        else:
+            spec = get_model_spec(preset)
+            raw_cfg = {**spec.to_dict(), **(spec.extra_config or {})}
+
+    valid_keys = set(JunkieV2Config.__dataclass_fields__.keys())
+    cfg_kwargs = {k: v for k, v in raw_cfg.items() if k in valid_keys}
+    cfg_kwargs["vocab_size"] = int(raw_cfg.get("vocab_size", vocab_size))
+    cfg = JunkieV2Config(**cfg_kwargs)
+
+    use_bf16 = device.type == "cuda"
+    prev_dtype = torch.get_default_dtype()
+    if use_bf16:
+        torch.set_default_dtype(torch.bfloat16)
+    try:
+        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        with ctx:
+            model = JunkieV2Transformer(cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    if device.type != "cuda":
+        model = model.to(device)
+    if ckpt is not None and "model_state_dict" in ckpt:
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+    return model, cfg.__dict__
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Calibrate Conformal CALM+JEV and evolve Junkie v2")
+    p.add_argument("--checkpoint", type=Path, default=None)
+    p.add_argument("--preset", type=str, default="junkie-v2-toy")
+    p.add_argument("--output_dir", type=Path, default=Path("checkpoints/junkie_v2_evolved"))
+    p.add_argument("--fineweb_bin", type=Path, default=None)
+    p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    p.add_argument("--seq_len", type=int, default=128)
+    p.add_argument("--calibrate_calm_jev", action="store_true")
+    p.add_argument("--ref_loops", type=int, default=4)
+    p.add_argument("--alpha", type=float, default=0.05)
+    p.add_argument("--calib_batches", type=int, default=4)
+    p.add_argument("--generations", type=int, default=2)
+    p.add_argument("--population_size", type=int, default=4)
+    p.add_argument("--top_k_verify", type=int, default=2)
+    p.add_argument("--enable_mitosis", action="store_true")
+    p.add_argument("--enable_promotion", action="store_true")
+    p.add_argument("--max_forgetting_tol", type=float, default=0.05)
+    p.add_argument("--device", type=str, default="cpu", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--seed", type=int, default=42)
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
+    args = build_parser().parse_args(argv)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
+
+    tokenizer = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
+    vocab_size = int(tokenizer.get_vocab_size()) if tokenizer is not None else 4096
+    model, model_cfg = load_model_from_checkpoint_or_preset(
+        checkpoint_path=args.checkpoint,
+        preset=args.preset,
+        vocab_size=vocab_size,
+        device=device,
+    )
+    vocab_size = int(model.vocab_size)
+    seq_len = max(16, int(args.seq_len))
+
+    # Build holdout anchor batches (memmap holdout tail or deterministic synthetic fallback)
+    anchor_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    if args.fineweb_bin is not None and args.fineweb_bin.is_file():
+        mm = np.memmap(args.fineweb_bin, dtype=np.uint16, mode="r")
+        total = int(mm.shape[0])
+        if total >= seq_len + 2:
+            start_tail = max(0, total - (max(4, args.calib_batches) * seq_len + 16))
+            for b_i in range(max(2, args.calib_batches)):
+                pos = min(total - (seq_len + 1), start_tail + b_i * max(1, seq_len // 2))
+                chunk = np.asarray(mm[pos : pos + seq_len + 1], dtype=np.int64)
+                x = torch.from_numpy(chunk[:-1].copy()).unsqueeze(0).to(device)
+                y = torch.from_numpy(chunk[1:].copy()).unsqueeze(0).to(device)
+                anchor_batches.append((x, y))
+    if not anchor_batches:
+        gen_t = torch.Generator(device="cpu").manual_seed(args.seed)
+        for _ in range(max(2, args.calib_batches)):
+            toks = torch.randint(0, vocab_size, (2, seq_len + 1), generator=gen_t)
+            anchor_batches.append((toks[:, :-1].to(device), toks[:, 1:].to(device)))
+
+    calib_dict: Optional[dict[str, Any]] = None
+    if args.calibrate_calm_jev:
+        calib_res = ConformalCALMHaltingCalibrator.calibrate(
+            model,
+            [x for x, _ in anchor_batches],
+            ref_loops=args.ref_loops,
+            alpha=args.alpha,
+            min_loops=model.config.min_loops,
+        )
+        model.halting_gate.apply_calibration(calib_res)
+        calib_dict = calib_res.__dict__
+        _atomic_write_json(calib_dict, out_dir / "calm_jev_calibration.json")
+
+    def _encode_items(items: list[dict[str, Any]]) -> tuple[torch.Tensor, torch.Tensor]:
+        inps: list[list[int]] = []
+        lbls: list[list[int]] = []
+        for it in items:
+            prompt = str(it.get("prompt", ""))
+            target = str(it.get("target", ""))
+            if tokenizer is not None:
+                p_ids = [t % vocab_size for t in tokenizer.encode(prompt + "\n").ids]
+                t_ids = [t % vocab_size for t in tokenizer.encode(target).ids]
+            else:
+                p_ids = [min(vocab_size - 2, b + 4) for b in prompt.encode("utf-8", errors="replace")]
+                t_ids = [min(vocab_size - 2, b + 4) for b in target.encode("utf-8", errors="replace")]
+            max_p = max(4, seq_len - min(len(t_ids) + 1, max(4, seq_len // 2)))
+            if len(p_ids) > max_p:
+                p_ids = p_ids[-max_p:]
+            full = (p_ids + t_ids + [3])[: seq_len + 1]
+            full_lbl = (([-100] * len(p_ids)) + t_ids + [3])[: seq_len + 1]
+            while len(full) < seq_len + 1:
+                full.append(0)
+                full_lbl.append(-100)
+            inps.append(full[:-1])
+            lbls.append(full_lbl[1:])
+        return torch.tensor(inps, dtype=torch.long, device=device), torch.tensor(lbls, dtype=torch.long, device=device)
+
+    task_gen = ProgrammaticTaskGenerator(seed=args.seed + 55)
+    ver_samples = [
+        *[s for s in task_gen.generate_batch("modular_chain", 2, difficulty=1)],
+        *[s for s in task_gen.generate_batch("python_trace", 2, difficulty=1)],
+    ]
+    ver_x, ver_y = _encode_items([{"prompt": s.prompt, "target": s.target} for s in ver_samples])
+
+    replay_db = out_dir / "evolve_replay.sqlite"
+    replay = VerifiedReplayBuffer(replay_db, surprise_threshold=0.0)
+    for s in ver_samples:
+        replay.record(
+            s.prompt,
+            s.target,
+            loop_count_t=4,
+            surprise_score=0.75,
+            verifier_passed=task_gen.verify_sample(s, s.target),
+            family=s.family,
+        )
+
+    @torch.no_grad()
+    def _anchor_eval() -> float:
+        was = model.training
+        model.eval()
+        try:
+            losses: list[float] = []
+            for x, y in anchor_batches[:2]:
+                out = model(x, num_loops=2, adaptive_halt=False, return_dict=True, update_stats=False)
+                losses.append(float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1)).item()))
+            return sum(losses) / max(1, len(losses))
+        finally:
+            model.train(was)
+
+    @torch.no_grad()
+    def _verifier_eval() -> dict[str, Any]:
+        was = model.training
+        model.eval()
+        try:
+            out = model(ver_x, num_loops=min(4, args.ref_loops), adaptive_halt=False, return_dict=True, update_stats=False)
+            p_loss = float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), ver_y.reshape(-1), ignore_index=-100).item())
+            # Exact next-token accuracy on supervised verifier target positions
+            preds = out.logits.argmax(dim=-1)
+            mask = ver_y != -100
+            pass_rate = float((preds[mask] == ver_y[mask]).float().mean().item()) if bool(mask.any().item()) else 0.0
+            return {"pass_rate": pass_rate, "prog_loss": p_loss, "verified_count": int(mask.sum().item()), "total_count": int(mask.sum().item())}
+        finally:
+            model.train(was)
+
+    engine = SelfMutationEngine(
+        model,
+        replay,
+        _encode_items,
+        _anchor_eval,
+        _verifier_eval,
+        anchor_batches[0][0],
+        max_forgetting_tol=args.max_forgetting_tol,
+        ledger_path=out_dir / "mutation_history.jsonl",
+        device=device,
+    )
+
+    reports: list[dict[str, Any]] = []
+    for g in range(1, max(0, int(args.generations)) + 1):
+        rep = engine.run_generation(
+            generation=g,
+            population_size=args.population_size,
+            top_k_verify=args.top_k_verify,
+            enable_mitosis=bool(args.enable_mitosis),
+            enable_promotion=bool(args.enable_promotion),
+        )
+        reports.append(rep.__dict__)
+
+    evolved_cfg = {**model_cfg, **model.config.__dict__, "num_experts": model.num_experts, "num_plastic_experts": model.num_plastic_experts}
+    _atomic_torch_save(
+        {
+            "preset": args.preset,
+            "model_config": evolved_cfg,
+            "model_state_dict": model.state_dict(),
+            "calibration": calib_dict,
+            "generations": len(reports),
+        },
+        out_dir / "evolved_best.pt",
+    )
+    summary = {
+        "preset": args.preset,
+        "checkpoint": str(args.checkpoint) if args.checkpoint else None,
+        "num_experts": model.num_experts,
+        "num_plastic_experts": model.num_plastic_experts,
+        "calibration": calib_dict,
+        "generations": reports,
+    }
+    _atomic_write_json(summary, out_dir / "evolution_summary.json")
+    print(json.dumps(summary, indent=2, default=str))
+    return summary
+
+
+if __name__ == "__main__":
+    main()

@@ -30,6 +30,11 @@ from .junkie_evolution import (
     VerifiedReplayBuffer,
 )
 from .logger import NullLogger, WandbLogger
+from .self_mutation import (
+    EvolutionGenerationReport,
+    MutationCandidateResult,
+    SelfMutationEngine,
+)
 from .trainer import Trainer
 
 __all__ = [
@@ -64,4 +69,7 @@ __all__ = [
     "ProgrammaticTaskGenerator",
     "VerifiedReplayBuffer",
     "SleepConsolidationEngine",
+    "MutationCandidateResult",
+    "EvolutionGenerationReport",
+    "SelfMutationEngine",
 ]

@@ -1,3 +1,4 @@
+import copy
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -209,6 +210,8 @@ class MoE_FFN(nn.Module):
         self._recorded_hidden_snapshot: torch.Tensor | None = None
         self._oja_probe_cache: dict[tuple[int, int, int, str, int | None], torch.Tensor] = {}
         self._skip_subspace_stats: bool = False
+        self._expert_surprise_ema: torch.Tensor | None = None
+        self._expert_surprise_count: torch.Tensor | None = None
         self.register_buffer("_overflow_counter", torch.tensor(0, dtype=torch.long), persistent=False)
         self.register_buffer("_global_step", torch.tensor(0, dtype=torch.long))
 
@@ -422,6 +425,11 @@ class MoE_FFN(nn.Module):
         counts = self.last_counts.tolist() if self.last_counts is not None else [0] * self.num_experts
         logic_toks = sum(counts[: self.num_logic_experts])
         plastic_toks = sum(counts[self.num_logic_experts :])
+        surp_ema = (
+            [round(float(v), 5) for v in self._expert_surprise_ema.tolist()]
+            if getattr(self, "_expert_surprise_ema", None) is not None
+            else [0.0] * self.num_experts
+        )
         return {
             "num_experts": self.num_experts,
             "num_logic_experts": self.num_logic_experts,
@@ -431,6 +439,341 @@ class MoE_FFN(nn.Module):
             "logic_tokens": logic_toks,
             "plastic_tokens": plastic_toks,
             "counts": counts,
+            "expert_surprise_ema": surp_ema,
+        }
+
+    @torch.no_grad()
+    def record_expert_surprise(self, surprise: float, ema_decay: float = 0.9) -> None:
+        """Attribute step-level JEV surprise onto recently active experts via EMA."""
+        ema = getattr(self, "_expert_surprise_ema", None)
+        cnt = getattr(self, "_expert_surprise_count", None)
+        if ema is None or ema.numel() != self.num_experts:
+            ema = torch.zeros(self.num_experts, dtype=torch.float32)
+            cnt = torch.zeros(self.num_experts, dtype=torch.long)
+            self._expert_surprise_ema = ema
+            self._expert_surprise_count = cnt
+        if self.last_counts is None or self.last_counts.numel() != self.num_experts:
+            return
+        counts_cpu = self.last_counts.detach().to(device="cpu", dtype=torch.float32)
+        active = counts_cpu > 0
+        if not bool(active.any().item()):
+            return
+        decay = min(0.999, max(0.0, float(ema_decay)))
+        val = float(surprise)
+        ema[active] = decay * ema[active] + (1.0 - decay) * val
+        cnt[active] += counts_cpu[active].to(torch.long)
+
+    @torch.no_grad()
+    def diagnose_expert_overload(
+        self,
+        *,
+        surprise_threshold: float = 0.2,
+        rank_energy: float = 0.85,
+    ) -> list[dict[str, Any]]:
+        """Score each expert's spectral rank saturation and accumulated JEV surprise."""
+        ema = getattr(self, "_expert_surprise_ema", None)
+        if ema is None or ema.numel() != self.num_experts:
+            ema = torch.zeros(self.num_experts, dtype=torch.float32)
+        counts = self.last_counts.detach().to(device="cpu", dtype=torch.float32) if self.last_counts is not None else None
+        tot_toks = float(counts.sum().item()) if counts is not None and float(counts.sum().item()) > 0 else 1.0
+
+        diag: list[dict[str, Any]] = []
+        for idx, exp in enumerate(self.experts):
+            w = getattr(exp[0], "weight", None)
+            if w is None and hasattr(exp[0], "original_layer"):
+                w = getattr(exp[0].original_layer, "weight", None)
+            eff_rank = 1
+            rank_ratio = 0.0
+            if w is not None and w.ndim == 2:
+                try:
+                    sv = torch.linalg.svdvals(w.detach().float().cpu())
+                    s2 = sv**2
+                    cum = torch.cumsum(s2, dim=0) / s2.sum().clamp_min(1e-12)
+                    hits = (cum >= float(rank_energy)).nonzero()
+                    eff_rank = int(hits[0].item()) + 1 if len(hits) > 0 else len(sv)
+                    rank_ratio = float(eff_rank) / max(1.0, float(len(sv)))
+                except Exception:
+                    eff_rank = max(1, min(w.shape) // 2)
+                    rank_ratio = 0.5
+            surp = float(ema[idx].item())
+            tok_share = (float(counts[idx].item()) / tot_toks) if counts is not None and idx < counts.numel() else 0.0
+            overload = surp * (0.5 + rank_ratio)
+            diag.append(
+                {
+                    "expert_idx": idx,
+                    "partition": "plastic" if idx >= self.num_logic_experts else "logic",
+                    "surprise_ema": round(surp, 5),
+                    "effective_rank": eff_rank,
+                    "rank_ratio": round(rank_ratio, 4),
+                    "token_share": round(tok_share, 4),
+                    "overload_score": round(overload, 5),
+                    "overloaded": bool(surp >= float(surprise_threshold) and rank_ratio >= 0.4),
+                }
+            )
+        return diag
+
+    def _invalidate_packed_caches(self) -> None:
+        """Detach packed BMM buffers before mutating expert ModuleList topology."""
+        for exp in self.experts:
+            for p in exp.parameters():
+                was_req = p.requires_grad
+                p.data = p.data.detach().clone()
+                p.requires_grad_(was_req)
+        self._w1_packed_storage = None
+        self._w2_packed_storage = None
+        self._oja_probe_cache = {}
+        self._recorded_centroids_snapshot = None
+        self._recorded_hidden_snapshot = None
+
+    @staticmethod
+    def _insert_row_in_tensor(t: torch.Tensor, insert_idx: int, new_row: torch.Tensor) -> torch.Tensor:
+        return torch.cat([t[:insert_idx], new_row.unsqueeze(0), t[insert_idx:]], dim=0).contiguous()
+
+    @torch.no_grad()
+    def _resize_per_expert_buffers_insert(self, insert_idx: int, src_idx: int, *, halve_load: bool = False) -> None:
+        buf_names = (
+            "expert_bias",
+            "expert_load_ratio",
+            "last_centroids",
+            "last_hidden_centroids",
+            "last_contrastive_centroids",
+            "last_hidden_contrastive_centroids",
+            "last_input_subspace",
+            "last_hidden_subspace",
+        )
+        for bname in buf_names:
+            buf = self._buffers.get(bname)
+            if buf is None:
+                continue
+            new_row = buf[src_idx].clone()
+            updated = self._insert_row_in_tensor(buf, insert_idx, new_row)
+            if halve_load and bname == "expert_load_ratio":
+                updated[src_idx] = updated[src_idx] * 0.5
+                updated[insert_idx] = updated[insert_idx] * 0.5
+            self._buffers[bname] = updated
+
+        for attr, default_val in (("_expert_surprise_ema", 0.0), ("_expert_surprise_count", 0)):
+            arr = getattr(self, attr, None)
+            if arr is not None and arr.ndim == 1:
+                row = arr[src_idx].clone()
+                if default_val == 0 and attr == "_expert_surprise_count":
+                    row.zero_()
+                setattr(self, attr, self._insert_row_in_tensor(arr, insert_idx, row))
+        self.last_counts = None
+        self.last_requested_counts = None
+        self.last_accepted_counts = None
+        self.last_dropped_counts = None
+
+    @torch.no_grad()
+    def _swap_experts_state(self, idx_a: int, idx_b: int) -> None:
+        if idx_a == idx_b:
+            return
+        exps = list(self.experts)
+        exps[idx_a], exps[idx_b] = exps[idx_b], exps[idx_a]
+        self.experts = nn.ModuleList(exps)
+
+        for proj in (self.router, self.loop_router_proj):
+            if proj is None:
+                continue
+            proj.weight.data[[idx_a, idx_b]] = proj.weight.data[[idx_b, idx_a]]
+            if proj.bias is not None:
+                proj.bias.data[[idx_a, idx_b]] = proj.bias.data[[idx_b, idx_a]]
+
+        for bname in (
+            "expert_bias",
+            "expert_load_ratio",
+            "last_centroids",
+            "last_hidden_centroids",
+            "last_contrastive_centroids",
+            "last_hidden_contrastive_centroids",
+            "last_input_subspace",
+            "last_hidden_subspace",
+        ):
+            buf = self._buffers.get(bname)
+            if buf is not None:
+                buf[[idx_a, idx_b]] = buf[[idx_b, idx_a]]
+
+        for attr in ("_expert_surprise_ema", "_expert_surprise_count"):
+            arr = getattr(self, attr, None)
+            if arr is not None and arr.ndim == 1 and max(idx_a, idx_b) < arr.numel():
+                arr[[idx_a, idx_b]] = arr[[idx_b, idx_a]]
+
+    @staticmethod
+    def _expand_linear_outputs_insert(
+        proj: nn.Linear,
+        insert_idx: int,
+        src_idx: int,
+        *,
+        bias_pair_shift: float = 0.0,
+        new_bias_offset: float = 0.0,
+    ) -> nn.Linear:
+        in_f = proj.in_features
+        out_f = proj.out_features
+        has_bias = proj.bias is not None
+        new_proj = nn.Linear(in_f, out_f + 1, bias=has_bias, device=proj.weight.device, dtype=proj.weight.dtype)
+        with torch.no_grad():
+            w_row = proj.weight.data[src_idx : src_idx + 1].clone()
+            new_proj.weight.data.copy_(
+                torch.cat([proj.weight.data[:insert_idx], w_row, proj.weight.data[insert_idx:]], dim=0)
+            )
+            if has_bias and proj.bias is not None and new_proj.bias is not None:
+                b_val = proj.bias.data[src_idx : src_idx + 1].clone() + float(new_bias_offset)
+                new_proj.bias.data.copy_(
+                    torch.cat([proj.bias.data[:insert_idx], b_val, proj.bias.data[insert_idx:]], dim=0)
+                )
+                if bias_pair_shift != 0.0:
+                    parent_pos = src_idx if insert_idx > src_idx else src_idx + 1
+                    new_proj.bias.data[parent_pos] += float(bias_pair_shift)
+                    new_proj.bias.data[insert_idx] += float(bias_pair_shift)
+        return new_proj
+
+    @torch.no_grad()
+    def split_expert(
+        self,
+        expert_idx: int,
+        *,
+        noise_scale: float = 1e-3,
+        max_experts: int = 16,
+    ) -> dict[str, Any]:
+        """Expert Mitosis: clone an overloaded expert with symmetric orthogonal splitting."""
+        idx = int(expert_idx)
+        if idx < 0 or idx >= self.num_experts:
+            raise ValueError(f"expert_idx {idx} out of bounds [0, {self.num_experts})")
+        if self.num_experts >= int(max_experts):
+            raise ValueError(f"Cannot split expert: num_experts={self.num_experts} >= max_experts={max_experts}")
+
+        self._invalidate_packed_caches()
+        is_plastic = idx >= self.num_logic_experts
+        insert_idx = self.num_experts if is_plastic else self.num_logic_experts
+
+        parent = self.experts[idx]
+        child = copy.deepcopy(parent)
+
+        # Symmetric orthogonal split along primary activation centroid / subspace direction
+        w0_p = getattr(parent[0], "weight", None)
+        w0_c = getattr(child[0], "weight", None)
+        if w0_p is not None and w0_c is not None and w0_p.ndim == 2:
+            sub_dir = self.last_input_subspace[idx, :, 0].float()
+            if float(sub_dir.norm().item()) <= 1e-6:
+                sub_dir = self.last_centroids[idx].float()
+            if float(sub_dir.norm().item()) <= 1e-6:
+                gen = torch.Generator(device="cpu").manual_seed(4242 + idx * 31 + self.num_experts)
+                sub_dir = torch.randn(w0_p.size(1), generator=gen, dtype=torch.float32)
+            u = F.normalize(sub_dir.to(device=w0_p.device, dtype=torch.float32), p=2, dim=0)
+            gen_h = torch.Generator(device="cpu").manual_seed(7777 + idx * 17 + self.num_experts)
+            v = torch.randn(w0_p.size(0), generator=gen_h, dtype=torch.float32).to(device=w0_p.device)
+            v = F.normalize(v, p=2, dim=0)
+            delta = (float(noise_scale) * torch.outer(v, u)).to(dtype=w0_p.dtype)
+            w0_p.data.add_(delta)
+            w0_c.data.sub_(delta)
+
+        exps = list(self.experts)
+        exps.insert(insert_idx, child)
+        self.experts = nn.ModuleList(exps)
+
+        # Preserve softmax mass across parent + child: bias -= ln(2) on both
+        self.router = self._expand_linear_outputs_insert(
+            self.router,
+            insert_idx,
+            idx,
+            bias_pair_shift=-math.log(2.0),
+        )
+        if self.loop_router_proj is not None:
+            self.loop_router_proj = self._expand_linear_outputs_insert(
+                self.loop_router_proj,
+                insert_idx,
+                idx,
+                bias_pair_shift=0.0,
+            )
+
+        self._resize_per_expert_buffers_insert(insert_idx, idx, halve_load=True)
+        self.num_experts += 1
+        if is_plastic:
+            self.num_plastic_experts += 1
+        else:
+            self.num_logic_experts += 1
+
+        return {
+            "mutation": "expert_mitosis",
+            "parent_idx": idx,
+            "child_idx": insert_idx,
+            "partition": "plastic" if is_plastic else "logic",
+            "num_experts": self.num_experts,
+            "num_logic_experts": self.num_logic_experts,
+            "num_plastic_experts": self.num_plastic_experts,
+        }
+
+    @torch.no_grad()
+    def promote_plastic_expert(
+        self,
+        plastic_offset: int = 0,
+        *,
+        spawn_fresh_plastic: bool = True,
+        max_experts: int = 16,
+        noise_scale: float = 5e-3,
+    ) -> dict[str, Any]:
+        """Promote a converged Plastic Expert into the frozen Logic partition and optionally spawn a new Plastic Expert."""
+        if self.num_plastic_experts < 1:
+            raise ValueError("Cannot promote plastic expert: num_plastic_experts == 0")
+        off = int(plastic_offset)
+        if off < 0 or off >= self.num_plastic_experts:
+            raise ValueError(f"plastic_offset {off} out of bounds [0, {self.num_plastic_experts})")
+
+        self._invalidate_packed_caches()
+        src_idx = self.num_logic_experts + off
+        dst_idx = self.num_logic_experts
+        if src_idx != dst_idx:
+            self._swap_experts_state(src_idx, dst_idx)
+
+        self.num_logic_experts += 1
+        spawned_idx: int | None = None
+
+        if spawn_fresh_plastic and self.num_experts < int(max_experts):
+            donor_idx = dst_idx
+            fresh = copy.deepcopy(self.experts[donor_idx])
+            w0_f = getattr(fresh[0], "weight", None)
+            if w0_f is not None and w0_f.ndim == 2:
+                gen = torch.Generator(device="cpu").manual_seed(9001 + self.num_experts * 19)
+                pert = torch.randn(w0_f.shape, generator=gen, dtype=torch.float32).to(device=w0_f.device)
+                q = self.last_input_subspace[donor_idx].float().to(device=w0_f.device)
+                if float(q.norm().item()) > 1e-6:
+                    # Keep fresh plastic weights orthogonal to donor activation subspace
+                    pert = pert - (pert @ q) @ q.T
+                pert = pert * (float(noise_scale) / max(1e-6, float(pert.norm().item())) * math.sqrt(w0_f.numel()))
+                w0_f.data.add_(pert.to(dtype=w0_f.dtype))
+
+            spawned_idx = self.num_experts
+            exps = list(self.experts)
+            exps.append(fresh)
+            self.experts = nn.ModuleList(exps)
+
+            self.router = self._expand_linear_outputs_insert(
+                self.router,
+                spawned_idx,
+                donor_idx,
+                new_bias_offset=-0.25,
+            )
+            if self.loop_router_proj is not None:
+                self.loop_router_proj = self._expand_linear_outputs_insert(
+                    self.loop_router_proj,
+                    spawned_idx,
+                    donor_idx,
+                )
+            self._resize_per_expert_buffers_insert(spawned_idx, donor_idx, halve_load=False)
+            if self._expert_surprise_ema is not None and spawned_idx < self._expert_surprise_ema.numel():
+                self._expert_surprise_ema[spawned_idx] = 0.0
+            self.num_experts += 1
+        else:
+            self.num_plastic_experts -= 1
+            self.last_counts = None
+
+        return {
+            "mutation": "plastic_promotion",
+            "promoted_idx": dst_idx,
+            "spawned_plastic_idx": spawned_idx,
+            "num_experts": self.num_experts,
+            "num_logic_experts": self.num_logic_experts,
+            "num_plastic_experts": self.num_plastic_experts,
         }
 
     def sparse_forward(

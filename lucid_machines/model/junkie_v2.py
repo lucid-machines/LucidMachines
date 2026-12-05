@@ -69,6 +69,10 @@ class JunkieV2Output:
     jev_loss: Optional[torch.Tensor] = None
     converged_hidden: Optional[torch.Tensor] = None
     loop_hiddens: list[torch.Tensor] = field(default_factory=list)
+    prelude_hidden: Optional[torch.Tensor] = None
+    calm_margins: list[float] = field(default_factory=list)
+    calm_entropies: list[float] = field(default_factory=list)
+    exit_policy: str = "jev"
 
 
 class JunkieV2Transformer(nn.Module):
@@ -257,6 +261,12 @@ class JunkieV2Transformer(nn.Module):
             return damped
         return h_curr + gate * (damped - h_curr)
 
+    def _project_head(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
+        h_out = h
+        for blk in self.coda:
+            h_out, _, _ = blk(h_out, return_exit=False, cache=None, update_stats=update_stats)
+        return self.final_head(self.final_norm(h_out))
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -268,8 +278,11 @@ class JunkieV2Transformer(nn.Module):
         compute_jev_loss: bool = False,
         surprise_bonus: float = 0.0,
         collect_loop_hiddens: bool = False,
+        exit_policy: str = "jev",
+        calm_entropy_beta: Optional[float] = None,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
+        policy = str(exit_policy or "jev").lower()
         x = self.token_embed(input_ids)
         for blk in self.prelude:
             x, _, _ = blk(x, return_exit=False, cache=None, update_stats=update_stats)
@@ -278,11 +291,14 @@ class JunkieV2Transformer(nn.Module):
         h = h_prelude
         state_deltas: list[float] = []
         surprise_scores: list[float] = []
+        calm_margins: list[float] = []
+        calm_entropies: list[float] = []
         loop_hiddens: list[torch.Tensor] = []
         halted_early = False
         loops_used = 0
         prev_delta = 1.0
         jev_losses: list[torch.Tensor] = []
+        precomputed_logits: Optional[torch.Tensor] = None
 
         for t_idx in range(1, T_loops + 1):
             h_prev = h
@@ -304,25 +320,49 @@ class JunkieV2Transformer(nn.Module):
                 z_tgt = self.ema_target.encode(h)
                 jev_losses.append(self.jev_objective(z_pred, z_tgt))
 
-            should_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
+            jev_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
             d_val = float(rel_delta.mean().item())
             s_val = float(surprise.mean().item())
             state_deltas.append(d_val)
             surprise_scores.append(s_val)
             prev_delta = d_val
 
+            if update_stats:
+                for blk in self.loop_core:
+                    if isinstance(blk.ffn, MoE_FFN):
+                        blk.ffn.record_expert_surprise(s_val)
+
             if self.training and update_stats:
                 self.ema_target.update_from(self.final_norm if hasattr(self.final_norm, "weight") else None)
 
-            if adaptive_halt and t_idx >= int(self.config.min_loops) and bool(should_halt.all().item()):
-                halted_early = t_idx < T_loops
-                break
+            should_halt = jev_halt
+            cand_logits: Optional[torch.Tensor] = None
+            if adaptive_halt and t_idx >= int(self.config.min_loops):
+                need_calm = policy == "calm" or (policy in {"calm_jev", "hybrid"} and bool(jev_halt.all().item()))
+                if need_calm:
+                    with torch.no_grad():
+                        cand_logits = self._project_head(h, update_stats=False)
+                        should_halt, _, _, c_margin, c_ent = self.halting_gate.evaluate_hybrid(
+                            h_prev,
+                            h,
+                            self.ema_target,
+                            logits=cand_logits,
+                            exit_policy=policy,
+                            calm_entropy_beta=calm_entropy_beta,
+                            update_entropy_ema=not self.training,
+                        )
+                    if c_margin is not None:
+                        calm_margins.append(float(c_margin.mean().item()))
+                    if c_ent is not None:
+                        calm_entropies.append(float(c_ent.mean().item()))
 
-        h_out = h
-        for blk in self.coda:
-            h_out, _, _ = blk(h_out, return_exit=False, cache=None, update_stats=update_stats)
+                if bool(should_halt.all().item()):
+                    halted_early = t_idx < T_loops
+                    if cand_logits is not None and not self.training:
+                        precomputed_logits = cand_logits
+                    break
 
-        logits = self.final_head(self.final_norm(h_out))
+        logits = precomputed_logits if precomputed_logits is not None else self._project_head(h, update_stats=update_stats)
 
         if not return_dict:
             return logits, None
@@ -339,6 +379,10 @@ class JunkieV2Transformer(nn.Module):
             jev_loss=jev_loss_val,
             converged_hidden=h,
             loop_hiddens=loop_hiddens,
+            prelude_hidden=h_prelude if collect_loop_hiddens else None,
+            calm_margins=calm_margins,
+            calm_entropies=calm_entropies,
+            exit_policy=policy,
         )
 
     def plastic_parameters(self) -> list[nn.Parameter]:
@@ -374,6 +418,93 @@ class JunkieV2Transformer(nn.Module):
     def restore_plastic_weights(self, snapshot: list[torch.Tensor]) -> None:
         for p, snap in zip(self.plastic_parameters(), snapshot):
             p.data.copy_(snap.to(device=p.device, dtype=p.dtype))
+
+    def diagnose_overload(self, *, surprise_threshold: float = 0.2) -> list[dict[str, Any]]:
+        """Collect per-layer, per-expert overload diagnostics across loop_core MoE blocks."""
+        reports: list[dict[str, Any]] = []
+        for l_idx, blk in enumerate(self.loop_core):
+            if not isinstance(blk.ffn, MoE_FFN):
+                continue
+            for item in blk.ffn.diagnose_expert_overload(surprise_threshold=surprise_threshold):
+                reports.append({"loop_layer_idx": l_idx, **item})
+        return reports
+
+    @torch.no_grad()
+    def mutate_expert_mitosis(
+        self,
+        layer_idx: Optional[int] = None,
+        *,
+        expert_idx: Optional[int] = None,
+        surprise_threshold: float = 0.2,
+        max_experts: int = 16,
+        noise_scale: float = 1e-3,
+    ) -> dict[str, Any]:
+        """Trigger Expert Mitosis on the chosen (or highest-overload) loop_core MoE block."""
+        if layer_idx is None or expert_idx is None:
+            diags = self.diagnose_overload(surprise_threshold=surprise_threshold)
+            eligible = [
+                d
+                for d in diags
+                if isinstance(self.loop_core[d["loop_layer_idx"]].ffn, MoE_FFN)
+                and self.loop_core[d["loop_layer_idx"]].ffn.num_experts < int(max_experts)
+            ]
+            if not eligible:
+                return {"applied": False, "reason": "all_layers_at_max_experts"}
+            best = max(eligible, key=lambda d: (d["overload_score"], d["rank_ratio"]))
+            layer_idx = int(best["loop_layer_idx"]) if layer_idx is None else int(layer_idx)
+            if expert_idx is None:
+                expert_idx = int(best["expert_idx"])
+
+        blk = self.loop_core[int(layer_idx)]
+        if not isinstance(blk.ffn, MoE_FFN):
+            raise TypeError(f"loop_core[{layer_idx}].ffn is not MoE_FFN")
+        res = blk.ffn.split_expert(int(expert_idx), noise_scale=noise_scale, max_experts=max_experts)
+
+        counts = [blk_i.ffn.num_experts for blk_i in self.loop_core if isinstance(blk_i.ffn, MoE_FFN)]
+        p_counts = [blk_i.ffn.num_plastic_experts for blk_i in self.loop_core if isinstance(blk_i.ffn, MoE_FFN)]
+        if counts and len(set(counts)) == 1:
+            self.num_experts = counts[0]
+            self.config.num_experts = counts[0]
+        if p_counts and len(set(p_counts)) == 1:
+            self.num_plastic_experts = p_counts[0]
+            self.config.num_plastic_experts = p_counts[0]
+        return {"applied": True, "loop_layer_idx": int(layer_idx), **res}
+
+    @torch.no_grad()
+    def mutate_promote_plastic(
+        self,
+        layer_idx: Optional[int] = None,
+        *,
+        plastic_offset: int = 0,
+        spawn_fresh_plastic: bool = True,
+        max_experts: int = 16,
+    ) -> dict[str, Any]:
+        """Promote a Plastic Expert to frozen Logic (on one or all loop_core layers)."""
+        targets = (
+            [self.loop_core[int(layer_idx)]]
+            if layer_idx is not None
+            else list(self.loop_core)
+        )
+        events: list[dict[str, Any]] = []
+        for idx, blk in enumerate(targets):
+            if not isinstance(blk.ffn, MoE_FFN) or blk.ffn.num_plastic_experts < 1:
+                continue
+            ev = blk.ffn.promote_plastic_expert(
+                plastic_offset=plastic_offset,
+                spawn_fresh_plastic=spawn_fresh_plastic,
+                max_experts=max_experts,
+            )
+            events.append({"loop_layer_idx": (int(layer_idx) if layer_idx is not None else idx), **ev})
+
+        counts = [blk_i.ffn.num_experts for blk_i in self.loop_core if isinstance(blk_i.ffn, MoE_FFN)]
+        p_counts = [blk_i.ffn.num_plastic_experts for blk_i in self.loop_core if isinstance(blk_i.ffn, MoE_FFN)]
+        if counts and len(set(counts)) == 1:
+            self.num_experts = counts[0]
+            self.config.num_experts = counts[0]
+        if p_counts and len(set(p_counts)) == 1:
+            self.num_plastic_experts = p_counts[0]
+            self.config.num_plastic_experts = p_counts[0]
+        return {"applied": bool(events), "events": events}
 
     def compute_skill_compilation_loss(
         self,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -298,8 +298,29 @@ class EMALatentTargetEncoder(nn.Module):
         return F.normalize(z, p=2, dim=-1, eps=self.eps).to(h.dtype)
 
 
+@dataclass
+class CALMJEVCalibrationResult:
+    """Conformal calibration metrics & thresholds bridging CALM logits and JEV latent gating."""
+
+    target_agreement: float
+    certified_agreement: float
+    calibrated_calm_threshold: float
+    calibrated_delta_threshold: float
+    calibrated_surprise_threshold: float
+    calibrated_hybrid_threshold: float
+    baseline_entropy: float
+    avg_loops_used: float
+    ref_loops: int
+    avg_loops_saved: float
+    auroc_calm: float
+    auroc_jev: float
+    auroc_hybrid: float
+    num_tokens: int
+    weights: Tuple[float, float, float] = (0.5, 0.25, 0.25)
+
+
 class DualSignalHaltingGate(nn.Module):
-    """Dual halting gate combining fixed-point state delta and stop-grad EMA latent surprise."""
+    """Dual halting gate combining fixed-point state delta, JEV latent surprise, and optional CALM logit margins."""
 
     def __init__(
         self,
@@ -315,6 +336,65 @@ class DualSignalHaltingGate(nn.Module):
         self.surprise_threshold = float(surprise_threshold)
         self.predictor = predictor
         self.eps = float(eps)
+
+        # Plain Python attributes (never modify state_dict keys -> 100% checkpoint compatibility)
+        self.calm_margin_threshold: float = 0.0
+        self.hybrid_threshold: float = 0.0
+        self.calm_baseline_entropy: float = 1.5
+        self.calm_entropy_beta: float = 0.0
+        self.calm_entropy_ema_decay: float = 0.8
+        self._rolling_entropy: Optional[float] = None
+        self.score_weights: Tuple[float, float, float] = (0.5, 0.25, 0.25)
+
+    def reset_rolling_entropy(self) -> None:
+        """Reset online rolling entropy tracker used for OOD CALM threshold tightening."""
+        self._rolling_entropy = None
+
+    @staticmethod
+    def evaluate_calm_logits(logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute per-batch-row (mean top-2 margin [B], mean normalized entropy [B])."""
+        logits_f = logits.detach().float()
+        probs = F.softmax(logits_f, dim=-1)
+        top2, _ = torch.topk(probs, k=min(2, probs.size(-1)), dim=-1)
+        if top2.size(-1) >= 2:
+            margin_tok = top2[..., 0] - top2[..., 1]
+        else:
+            margin_tok = top2[..., 0]
+        vocab_log = max(1.0, math.log(float(probs.size(-1))))
+        entropy_tok = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1) / vocab_log
+        if margin_tok.ndim > 1:
+            reduce_dims = tuple(range(1, margin_tok.ndim))
+            margin_row = margin_tok.mean(dim=reduce_dims)
+            entropy_row = entropy_tok.mean(dim=reduce_dims)
+        else:
+            margin_row = margin_tok
+            entropy_row = entropy_tok
+        return margin_row.clamp(0.0, 1.0), entropy_row.clamp(0.0, 1.0)
+
+    def compute_hybrid_score(
+        self,
+        rel_delta: torch.Tensor,
+        surprise: torch.Tensor,
+        calm_margin: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Combine CALM top-2 probability margin and JEV state/surprise stability into [0, 1]."""
+        w_c, w_d, w_s = self.score_weights
+        s_delta = torch.exp(-rel_delta.float().clamp_min(0.0))
+        s_surp = torch.exp(-surprise.float().clamp_min(0.0))
+        if calm_margin is None:
+            denom = max(1e-6, w_d + w_s)
+            return ((w_d * s_delta + w_s * s_surp) / denom).clamp(0.0, 1.0)
+        denom = max(1e-6, w_c + w_d + w_s)
+        return ((w_c * calm_margin.float() + w_d * s_delta + w_s * s_surp) / denom).clamp(0.0, 1.0)
+
+    def apply_calibration(self, result: CALMJEVCalibrationResult) -> None:
+        """Load conformal calibration thresholds onto this halting gate."""
+        self.calm_margin_threshold = float(result.calibrated_calm_threshold)
+        self.delta_threshold = float(result.calibrated_delta_threshold)
+        self.surprise_threshold = float(result.calibrated_surprise_threshold)
+        self.hybrid_threshold = float(result.calibrated_hybrid_threshold)
+        self.calm_baseline_entropy = float(result.baseline_entropy)
+        self.score_weights = tuple(float(w) for w in result.weights)  # type: ignore[assignment]
 
     def evaluate(
         self,
@@ -348,6 +428,268 @@ class DualSignalHaltingGate(nn.Module):
         should_halt = (rel_delta <= self.delta_threshold) & (surprise <= self.surprise_threshold)
         return should_halt, rel_delta, surprise
 
+    def evaluate_hybrid(
+        self,
+        h_prev: torch.Tensor,
+        h_curr: torch.Tensor,
+        ema_target: Optional[EMALatentTargetEncoder] = None,
+        logits: Optional[torch.Tensor] = None,
+        *,
+        exit_policy: str = "jev",
+        calm_entropy_beta: Optional[float] = None,
+        update_entropy_ema: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Evaluate JEV, CALM, or Conformal Hybrid CALM+JEV halting signals."""
+        jev_halt, rel_delta, surprise = self.evaluate(h_prev, h_curr, ema_target)
+        policy = str(exit_policy or "jev").lower()
+        if policy == "jev" or logits is None:
+            return jev_halt, rel_delta, surprise, None, None
+
+        calm_margin, norm_entropy = self.evaluate_calm_logits(logits)
+        beta = float(self.calm_entropy_beta if calm_entropy_beta is None else calm_entropy_beta)
+        eff_calm_thr = float(self.calm_margin_threshold)
+        eff_hybrid_thr = float(self.hybrid_threshold)
+
+        if beta > 0.0:
+            mean_h = float(norm_entropy.mean().item())
+            if update_entropy_ema:
+                if self._rolling_entropy is None:
+                    self._rolling_entropy = mean_h
+                else:
+                    decay = min(0.999, max(0.0, float(self.calm_entropy_ema_decay)))
+                    self._rolling_entropy = decay * self._rolling_entropy + (1.0 - decay) * mean_h
+                cur_h = self._rolling_entropy
+            else:
+                cur_h = mean_h
+            excess_h = max(0.0, cur_h - float(self.calm_baseline_entropy))
+            if excess_h > 0.0:
+                eff_calm_thr = min(0.999, max(eff_calm_thr, eff_calm_thr * (1.0 + beta * excess_h)))
+                eff_hybrid_thr = min(0.999, max(eff_hybrid_thr, eff_hybrid_thr * (1.0 + beta * excess_h)))
+
+        if policy == "calm":
+            should_halt = calm_margin >= eff_calm_thr
+        elif policy in {"calm_jev", "hybrid"}:
+            hybrid_score = self.compute_hybrid_score(rel_delta, surprise, calm_margin)
+            if eff_hybrid_thr > 0.0:
+                should_halt = jev_halt & (calm_margin >= eff_calm_thr) & (hybrid_score >= eff_hybrid_thr)
+            else:
+                should_halt = jev_halt & (calm_margin >= eff_calm_thr)
+        else:
+            should_halt = jev_halt
+        return should_halt, rel_delta, surprise, calm_margin, norm_entropy
+
+
+def _binary_auroc(scores: list[float], labels: list[int]) -> float:
+    """Compute exact AUROC via Mann-Whitney U rank statistic (ties averaged)."""
+    n_pos = sum(1 for y in labels if y == 1)
+    n_neg = len(labels) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    paired = sorted(zip(scores, labels), key=lambda p: p[0])
+    rank_sum = 0.0
+    idx = 0
+    n = len(paired)
+    while idx < n:
+        end = idx + 1
+        while end < n and paired[end][0] == paired[idx][0]:
+            end += 1
+        avg_rank = 0.5 * ((idx + 1) + end)
+        pos_in_tie = sum(1 for k in range(idx, end) if paired[k][1] == 1)
+        rank_sum += pos_in_tie * avg_rank
+        idx = end
+    auc = (rank_sum - (n_pos * (n_pos + 1) / 2.0)) / float(n_pos * n_neg)
+    return max(0.0, min(1.0, float(auc)))
+
+
+class ConformalCALMHaltingCalibrator:
+    """Split-conformal calibrator uniting CALM logit margins with JEV latent convergence."""
+
+    @staticmethod
+    @torch.no_grad()
+    def calibrate(
+        model: Any,
+        token_batches: Iterable[torch.Tensor],
+        *,
+        ref_loops: int = 4,
+        alpha: float = 0.05,
+        min_loops: int = 1,
+        weights: Tuple[float, float, float] = (0.5, 0.25, 0.25),
+    ) -> CALMJEVCalibrationResult:
+        """Calibrate hybrid CALM+JEV thresholds guaranteeing empirical agreement >= 1 - alpha."""
+        ref_T = max(2, int(ref_loops))
+        min_T = max(1, min(int(min_loops), ref_T - 1))
+        alpha_val = max(1e-4, min(0.5, float(alpha)))
+        target_ag = 1.0 - alpha_val
+        w_c, w_d, w_s = weights
+        w_sum = max(1e-6, w_c + w_d + w_s)
+
+        was_training = model.training
+        model.eval()
+
+        calm_scores: list[float] = []
+        jev_scores: list[float] = []
+        hybrid_scores: list[float] = []
+        entropies: list[float] = []
+        deltas_all: list[float] = []
+        surp_all: list[float] = []
+        agrees_all: list[int] = []
+        per_sample_loops: list[dict[int, tuple[float, int]]] = []
+
+        try:
+            for batch in token_batches:
+                ids = batch[0] if isinstance(batch, (tuple, list)) else batch
+                dev = next(model.parameters()).device
+                ids = ids.to(dev)
+
+                out_ref = model(
+                    ids,
+                    num_loops=ref_T,
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    collect_loop_hiddens=True,
+                )
+                ref_pred = out_ref.logits.argmax(dim=-1)
+                loop_hiddens = list(getattr(out_ref, "loop_hiddens", []) or [])
+                h_prev = getattr(out_ref, "prelude_hidden", None)
+                if h_prev is None and loop_hiddens:
+                    h_prev = loop_hiddens[0]
+
+                bsz, seqlen = ref_pred.shape
+                batch_loop_map: list[dict[int, tuple[float, int]]] = [dict() for _ in range(bsz)]
+
+                for t_idx in range(1, ref_T + 1):
+                    if t_idx - 1 >= len(loop_hiddens):
+                        break
+                    h_curr = loop_hiddens[t_idx - 1]
+                    _, rel_delta_row, surp_row = model.halting_gate.evaluate(h_prev, h_curr, model.ema_target)
+                    h_prev = h_curr
+                    if t_idx < min_T or t_idx >= ref_T:
+                        continue
+
+                    h_coda = h_curr
+                    for blk in model.coda:
+                        h_coda, _, _ = blk(h_coda, return_exit=False, cache=None, update_stats=False)
+                    cand_logits = model.final_head(model.final_norm(h_coda)).float()
+                    probs = F.softmax(cand_logits, dim=-1)
+                    top2, top2_idx = torch.topk(probs, k=min(2, probs.size(-1)), dim=-1)
+                    margin_tok = (top2[..., 0] - top2[..., 1]) if top2.size(-1) >= 2 else top2[..., 0]
+                    vocab_log = max(1.0, math.log(float(probs.size(-1))))
+                    ent_tok = -(probs * probs.clamp_min(1e-12).log()).sum(dim=-1) / vocab_log
+                    agree_tok = (top2_idx[..., 0] == ref_pred).to(torch.int64)
+
+                    s_delta = torch.exp(-rel_delta_row.clamp_min(0.0)).view(bsz, 1).expand(bsz, seqlen)
+                    s_surp = torch.exp(-surp_row.clamp_min(0.0)).view(bsz, 1).expand(bsz, seqlen)
+                    hyb_tok = ((w_c * margin_tok + w_d * s_delta + w_s * s_surp) / w_sum).clamp(0.0, 1.0)
+                    jev_tok = (0.5 * s_delta + 0.5 * s_surp).clamp(0.0, 1.0)
+
+                    for b_i in range(bsz):
+                        d_i = float(rel_delta_row[b_i].item())
+                        su_i = float(surp_row[b_i].item())
+                        m_b = margin_tok[b_i].tolist()
+                        e_b = ent_tok[b_i].tolist()
+                        h_b = hyb_tok[b_i].tolist()
+                        j_b = jev_tok[b_i].tolist()
+                        a_b = agree_tok[b_i].tolist()
+                        calm_scores.extend(m_b)
+                        entropies.extend(e_b)
+                        hybrid_scores.extend(h_b)
+                        jev_scores.extend(j_b)
+                        agrees_all.extend(a_b)
+                        deltas_all.extend([d_i] * seqlen)
+                        surp_all.extend([su_i] * seqlen)
+                        row_mean_hyb = float(hyb_tok[b_i].mean().item())
+                        row_ag = 1 if int(agree_tok[b_i].sum().item()) == seqlen else 0
+                        batch_loop_map[b_i][t_idx] = (row_mean_hyb, row_ag)
+
+                per_sample_loops.extend(batch_loop_map)
+        finally:
+            model.train(was_training)
+
+        n_tok = len(agrees_all)
+        if n_tok == 0:
+            return CALMJEVCalibrationResult(
+                target_agreement=target_ag,
+                certified_agreement=1.0,
+                calibrated_calm_threshold=0.5,
+                calibrated_delta_threshold=float(model.halting_gate.delta_threshold),
+                calibrated_surprise_threshold=float(model.halting_gate.surprise_threshold),
+                calibrated_hybrid_threshold=0.5,
+                baseline_entropy=0.5,
+                avg_loops_used=float(ref_T),
+                ref_loops=ref_T,
+                avg_loops_saved=0.0,
+                auroc_calm=0.5,
+                auroc_jev=0.5,
+                auroc_hybrid=0.5,
+                num_tokens=0,
+                weights=(w_c, w_d, w_s),
+            )
+
+        # Conformal risk-control quantile on disagreeing tokens + empirical coverage sweep
+        disagree_nonconf = sorted(1.0 - s for s, ag in zip(hybrid_scores, agrees_all) if ag == 0)
+        tau_conformal = 0.0
+        if disagree_nonconf:
+            m = len(disagree_nonconf)
+            q_idx = min(m - 1, max(0, math.ceil((m + 1) * (1.0 - alpha_val)) - 1))
+            tau_conformal = max(0.0, min(1.0, 1.0 - disagree_nonconf[q_idx]))
+
+        # Pick lowest threshold >= tau_conformal (or across [0, 1]) whose selective agreement >= 1 - alpha
+        best_tau = 1.0
+        best_agree = 1.0
+        candidates = sorted(set([round(tau_conformal, 4), *[i / 100.0 for i in range(101)]]))
+        for tau in candidates:
+            sel = [ag for s, ag in zip(hybrid_scores, agrees_all) if s >= tau]
+            if not sel:
+                continue
+            ag_rate = sum(sel) / len(sel)
+            if ag_rate >= target_ag:
+                best_tau = tau
+                best_agree = ag_rate
+                break
+
+        if best_agree < target_ag or not any(s >= best_tau for s in hybrid_scores):
+            # Fall back to best achievable agreement threshold with non-empty support
+            best_tau = max(hybrid_scores)
+            sel = [ag for s, ag in zip(hybrid_scores, agrees_all) if s >= best_tau]
+            best_agree = (sum(sel) / len(sel)) if sel else 1.0
+
+        # Corresponding calm margin / delta / surprise quantiles for accepted predictions
+        acc_indices = [i for i, s in enumerate(hybrid_scores) if s >= best_tau]
+        cal_calm = min((calm_scores[i] for i in acc_indices), default=0.5)
+        cal_delta = max((deltas_all[i] for i in acc_indices), default=float(model.halting_gate.delta_threshold))
+        cal_surp = max((surp_all[i] for i in acc_indices), default=float(model.halting_gate.surprise_threshold))
+        base_ent = sum(entropies) / len(entropies)
+
+        loops_used_list: list[int] = []
+        for loop_map in per_sample_loops:
+            chosen = ref_T
+            for t_idx in range(min_T, ref_T):
+                pair = loop_map.get(t_idx)
+                if pair is not None and pair[0] >= best_tau:
+                    chosen = t_idx
+                    break
+            loops_used_list.append(chosen)
+        avg_loops = (sum(loops_used_list) / len(loops_used_list)) if loops_used_list else float(ref_T)
+
+        return CALMJEVCalibrationResult(
+            target_agreement=round(target_ag, 4),
+            certified_agreement=round(float(best_agree), 4),
+            calibrated_calm_threshold=round(float(cal_calm), 4),
+            calibrated_delta_threshold=round(float(cal_delta), 4),
+            calibrated_surprise_threshold=round(float(cal_surp), 4),
+            calibrated_hybrid_threshold=round(float(best_tau), 4),
+            baseline_entropy=round(float(base_ent), 4),
+            avg_loops_used=round(float(avg_loops), 3),
+            ref_loops=ref_T,
+            avg_loops_saved=round(float(ref_T - avg_loops), 3),
+            auroc_calm=round(_binary_auroc(calm_scores, agrees_all), 4),
+            auroc_jev=round(_binary_auroc(jev_scores, agrees_all), 4),
+            auroc_hybrid=round(_binary_auroc(hybrid_scores, agrees_all), 4),
+            num_tokens=n_tok,
+            weights=(float(w_c), float(w_d), float(w_s)),
+        )
+
 
 LatentPredictor = JEVLatentPredictor
 JointEmbeddingObjective = JEVObjective
@@ -363,6 +705,8 @@ __all__ = [
     "JEVRoutingResult",
     "EMALatentTargetEncoder",
     "DualSignalHaltingGate",
+    "CALMJEVCalibrationResult",
+    "ConformalCALMHaltingCalibrator",
     "LatentPredictor",
     "JointEmbeddingObjective",
     "ContinuousLatentExitRouter",

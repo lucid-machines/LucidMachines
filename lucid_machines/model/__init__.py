@@ -18,6 +18,8 @@ from .factory import build_model
 from .fp4 import FP4Linear
 from .fp8 import FP8Linear
 from .jev import (
+    CALMJEVCalibrationResult,
+    ConformalCALMHaltingCalibrator,
     ContinuousLatentExitRouter,
     DualSignalHaltingGate,
     EMALatentTargetEncoder,
@@ -60,6 +62,8 @@ __all__ = [
     "JunkieV2Transformer",
     "DualSignalHaltingGate",
     "EMALatentTargetEncoder",
+    "CALMJEVCalibrationResult",
+    "ConformalCALMHaltingCalibrator",
     "RotaryEmbedding",
     "apply_rotary",
     "rotate_half",
