@@ -787,7 +787,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fixed_loops", type=int, default=None)
     p.add_argument("--precision", type=str, default="bf16", choices=("auto", "bf16", "fp8", "mxfp8", "nvfp4"))
     p.add_argument("--use_chunked_ce", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--grad_checkpoint_mode", type=str, default="moe", choices=("none", "moe", "half", "full"))
+    p.add_argument("--grad_checkpoint_mode", type=str, default="auto", choices=("auto", "none", "moe", "half", "full"))
     p.add_argument("--use_triangular_core", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--compile", action="store_true")
     p.add_argument("--streaming", action="store_true")
@@ -808,6 +808,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log_file", type=Path, default=None)
     p.add_argument("--seed", type=int, default=42)
     return p
+
+
+def _resolve_grad_checkpoint_mode(requested: str, no_ckpt: bool, device: torch.device) -> str:
+    if no_ckpt:
+        return "none"
+    req = str(requested or "auto").lower()
+    if req != "auto":
+        return req
+    if device.type != "cuda":
+        return "none"
+    try:
+        vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / (1024.0**3)
+    except Exception:
+        return "full"
+    if vram_gb <= 10.5:
+        return "full"
+    if vram_gb <= 20.0:
+        return "moe"
+    if vram_gb <= 40.0:
+        return "half"
+    return "none"
 
 
 def _resolve_precision_and_context(requested: str, device: torch.device, logger: DualLogger):
@@ -900,7 +921,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             else:
                 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-        eff_ckpt_mode = "none" if args.no_grad_checkpoint else str(args.grad_checkpoint_mode)
+        eff_ckpt_mode = _resolve_grad_checkpoint_mode(args.grad_checkpoint_mode, args.no_grad_checkpoint, device)
         _caps, eff_prec, use_fp4, use_fp8, precision_ctx_fn, prec_desc = _resolve_precision_and_context(
             args.precision, device, logger
         )
