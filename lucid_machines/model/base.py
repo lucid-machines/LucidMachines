@@ -434,6 +434,73 @@ CANONICAL_MODEL_SPECS: Dict[str, ModelSpec] = {
         recommended_seq=512,
         params_label="7.40B params (1.95B expected active)",
     ),
+    "junkie-v2": ModelSpec(
+        model_id="junkie-v2",
+        name="Junkie-V2 Trooper (Sandwich Looped Split-Plasticity MoE)",
+        tier="Trooper Research Architecture - Elastic Fixed-Point + Plastic CentroidSteer",
+        num_layers=8,
+        hidden_dim=1024,
+        num_heads=8,
+        head_dim=128,
+        num_experts=8,
+        experts_routed=8,
+        experts_shared=1,
+        top_k_experts=2,
+        expert_hidden_multiplier=4,
+        rope_max_seq_len=8192,
+        router_prefix_layers=1,
+        reflex_exit_layer=2,
+        limbic_exit_layer=6,
+        recommended_batch=4,
+        recommended_seq=512,
+        params_label="450M total / ~150M active (looped 4x-12x)",
+        extra_config={
+            "architecture": "JunkieV2Transformer",
+            "num_prelude_layers": 2,
+            "num_loop_layers": 4,
+            "num_coda_layers": 2,
+            "num_plastic_experts": 2,
+            "factored_plastic_routing": True,
+            "loop_step_conditioning": True,
+            "default_loops": 4,
+            "min_loops": 1,
+            "max_loops": 12,
+        },
+    ),
+    "junkie-v2-toy": ModelSpec(
+        model_id="junkie-v2-toy",
+        name="Junkie-V2-Toy (Local RTX 5070 Validation Model)",
+        tier="Local Validation Target - Gates 1-2 Proof",
+        vocab_size=4096,
+        num_layers=4,
+        hidden_dim=256,
+        num_heads=4,
+        head_dim=64,
+        num_experts=4,
+        experts_routed=4,
+        experts_shared=1,
+        top_k_experts=2,
+        expert_hidden_multiplier=2,
+        rope_max_seq_len=2048,
+        router_prefix_layers=1,
+        reflex_exit_layer=2,
+        limbic_exit_layer=3,
+        recommended_batch=8,
+        recommended_seq=256,
+        params_label="~18M total / ~14M active",
+        extra_config={
+            "architecture": "JunkieV2Transformer",
+            "num_prelude_layers": 1,
+            "num_loop_layers": 2,
+            "num_coda_layers": 1,
+            "num_plastic_experts": 1,
+            "factored_plastic_routing": True,
+            "loop_step_conditioning": True,
+            "default_loops": 4,
+            "min_loops": 1,
+            "max_loops": 8,
+        },
+    ),
 }
 
 _LEGACY_PRESET_ALIASES: Dict[str, str] = {
@@ -542,7 +609,47 @@ def get_model_spec(preset_id: Optional[str] = None, **overrides: Any) -> ModelSp
 
 
 def build_model_from_spec(spec: ModelSpec) -> nn.Module:
-    """Builds a real executable TriuneTransformer strictly conforming to the ModelSpec."""
+    """Builds a real executable TriuneTransformer or JunkieV2Transformer strictly conforming to the ModelSpec."""
+    extra = spec.extra_config or {}
+    h_dim = spec.num_heads * spec.head_dim
+    total_p, _ = spec.compute_exact_params()
+    use_bf16_alloc = total_p >= 150_000_000 and str(getattr(spec, "precision", "bf16")).lower() != "fp32"
+
+    if str(extra.get("architecture", "")).strip() == "JunkieV2Transformer":
+        from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+
+        cfg = JunkieV2Config(
+            vocab_size=int(spec.vocab_size),
+            hidden_dim=int(h_dim),
+            num_heads=int(spec.num_heads),
+            head_dim=int(spec.head_dim),
+            num_prelude_layers=int(extra.get("num_prelude_layers", 2)),
+            num_loop_layers=int(extra.get("num_loop_layers", 4)),
+            num_coda_layers=int(extra.get("num_coda_layers", 2)),
+            num_experts=int(spec.num_experts),
+            num_plastic_experts=int(extra.get("num_plastic_experts", 2)),
+            top_k_experts=int(spec.top_k_experts),
+            shared_expert=bool(spec.shared_expert),
+            shared_expert_scale=float(spec.shared_expert_scale),
+            expert_hidden_multiplier=int(spec.expert_hidden_multiplier),
+            factored_plastic_routing=bool(extra.get("factored_plastic_routing", True)),
+            loop_step_conditioning=bool(extra.get("loop_step_conditioning", True)),
+            default_loops=int(extra.get("default_loops", 4)),
+            min_loops=int(extra.get("min_loops", 1)),
+            max_loops=int(extra.get("max_loops", 12)),
+            damping_alpha=float(extra.get("damping_alpha", 0.5)),
+            delta_threshold=float(extra.get("delta_threshold", 0.05)),
+            surprise_threshold=float(extra.get("surprise_threshold", 0.15)),
+            rope_max_seq_len=int(spec.rope_max_seq_len),
+            use_fp4=bool(spec.use_fp4),
+            use_fp8=bool(spec.use_fp8),
+        )
+        model = JunkieV2Transformer(cfg)
+        if use_bf16_alloc:
+            model = model.to(dtype=torch.bfloat16)
+        model.model_spec = spec
+        return model
+
     from lucid_machines.model.transformer import TriuneTransformer
 
     # Validate layer hierarchy invariants: 0 < router_prefix < reflex < limbic < num_layers (minimum 4 layers)
@@ -550,10 +657,7 @@ def build_model_from_spec(spec: ModelSpec) -> nn.Module:
     r_prefix = max(1, min(spec.router_prefix_layers, max(1, L - 3)))
     r_reflex = max(r_prefix + 1, min(spec.reflex_exit_layer, max(r_prefix + 1, L - 2)))
     r_limbic = max(r_reflex + 1, min(spec.limbic_exit_layer, max(r_reflex + 1, L - 1)))
-    h_dim = spec.num_heads * spec.head_dim
 
-    total_p, _ = spec.compute_exact_params()
-    use_bf16_alloc = total_p >= 150_000_000 and str(getattr(spec, "precision", "bf16")).lower() != "fp32"
     orig_dtype = torch.get_default_dtype()
     orig_linear_reset = nn.Linear.reset_parameters
     orig_embed_reset = nn.Embedding.reset_parameters

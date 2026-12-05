@@ -45,6 +45,9 @@ class TransformerBlock(nn.Module):
         use_fp4: bool = False,
         use_fp8: bool = False,
         use_sdpa: bool = False,
+        num_plastic_experts: int = 0,
+        factored_plastic_routing: bool = False,
+        loop_step_conditioning: bool = False,
     ):
         super().__init__()
         self.top_k_experts = max(1, int(top_k_experts))
@@ -72,6 +75,9 @@ class TransformerBlock(nn.Module):
                 use_fp8=use_fp8,
                 shared_expert=self.shared_expert,
                 shared_scale=self.shared_expert_scale,
+                num_plastic_experts=num_plastic_experts,
+                factored_plastic_routing=factored_plastic_routing,
+                loop_step_conditioning=loop_step_conditioning,
             )
             custom_hidden = dim * self.expert_hidden_multiplier
             if custom_hidden != self.ffn.hidden_dim:
@@ -119,6 +125,8 @@ class TransformerBlock(nn.Module):
         exit_decider: Callable[[torch.Tensor], bool] | None = None,
         exit_last_token_only: bool = False,
         active_mask: torch.Tensor | None = None,
+        loop_context: tuple[float, float] | torch.Tensor | None = None,
+        surprise_bonus: float = 0.0,
     ):
 
         use_token_compaction = (
@@ -148,7 +156,7 @@ class TransformerBlock(nn.Module):
             norm2_x = self.norm2(x)
             if isinstance(self.ffn, MoE_FFN):
                 ffn_out = torch.utils.checkpoint.checkpoint(
-                    lambda n: self.ffn(n, update_stats=update_stats),
+                    lambda n: self.ffn(n, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus),
                     norm2_x,
                     use_reentrant=False,
                     context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
@@ -166,13 +174,17 @@ class TransformerBlock(nn.Module):
             if x_active.numel() > 0:
                 x_norm = self.norm2(x_active.unsqueeze(0))
                 if isinstance(self.ffn, MoE_FFN):
-                    ffn_active = self.ffn(x_norm, update_stats=update_stats).squeeze(0)
+                    ffn_active = self.ffn(
+                        x_norm, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+                    ).squeeze(0)
                 else:
                     ffn_active = self.ffn(x_norm).squeeze(0)
                 x = x.clone()
                 x[active_mask] = x_active + ffn_active.to(x.dtype)
         elif isinstance(self.ffn, MoE_FFN):
-            x = x + self.ffn(self.norm2(x), update_stats=update_stats)
+            x = x + self.ffn(
+                self.norm2(x), update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+            )
         else:
             x = x + self.ffn(self.norm2(x))
         if self.exit_head and (return_exit or (exit_decider is not None and exit_decider(x))):

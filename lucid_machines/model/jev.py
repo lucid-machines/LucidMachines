@@ -259,6 +259,96 @@ class JEVExitRouter(nn.Module):
         )
 
 
+class EMALatentTargetEncoder(nn.Module):
+    """Stop-gradient EMA latent encoder preventing representation collapse in JEV predictors."""
+
+    def __init__(self, dim: int, momentum: float = 0.996, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.momentum = float(momentum)
+        self.eps = float(eps)
+        self.proj = nn.Linear(self.dim, self.dim, bias=False)
+        with torch.no_grad():
+            self.proj.weight.copy_(torch.eye(self.dim))
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update_from(self, source_linear: Optional[nn.Module] = None) -> None:
+        if source_linear is None or not hasattr(source_linear, "weight"):
+            return
+        src_w = getattr(source_linear, "weight", None)
+        if src_w is None:
+            return
+        m = self.momentum
+        if src_w.shape == self.proj.weight.shape:
+            target_w = src_w.detach().to(device=self.proj.weight.device, dtype=self.proj.weight.dtype)
+        elif src_w.ndim == 1 and src_w.numel() == self.dim:
+            target_w = torch.diag(
+                src_w.detach().to(device=self.proj.weight.device, dtype=self.proj.weight.dtype)
+            )
+        else:
+            return
+        self.proj.weight.mul_(m).add_(target_w, alpha=1.0 - m)
+
+    @torch.no_grad()
+    def encode(self, h: torch.Tensor) -> torch.Tensor:
+        z = F.linear(h.detach().float(), self.proj.weight.detach().float())
+        z = z - z.mean(dim=-1, keepdim=True)
+        return F.normalize(z, p=2, dim=-1, eps=self.eps).to(h.dtype)
+
+
+class DualSignalHaltingGate(nn.Module):
+    """Dual halting gate combining fixed-point state delta and stop-grad EMA latent surprise."""
+
+    def __init__(
+        self,
+        dim: int,
+        delta_threshold: float = 0.05,
+        surprise_threshold: float = 0.15,
+        predictor: Optional[JEVLatentPredictor] = None,
+        eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.delta_threshold = float(delta_threshold)
+        self.surprise_threshold = float(surprise_threshold)
+        self.predictor = predictor
+        self.eps = float(eps)
+
+    def evaluate(
+        self,
+        h_prev: torch.Tensor,
+        h_curr: torch.Tensor,
+        ema_target: Optional[EMALatentTargetEncoder] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (should_halt [B], rel_delta [B], surprise [B])."""
+        hp_f = h_prev.detach().float()
+        hc_f = h_curr.detach().float()
+        # Reduce over sequence and hidden dims per batch row
+        reduce_dims = tuple(range(1, hc_f.ndim))
+        diff_norm = torch.linalg.vector_norm(hc_f - hp_f, dim=reduce_dims)
+        curr_norm = torch.linalg.vector_norm(hc_f, dim=reduce_dims).clamp_min(self.eps)
+        rel_delta = diff_norm / curr_norm
+
+        if self.predictor is not None:
+            z_pred = self.predictor(h_prev).detach().float()
+        else:
+            z_pred = hp_f
+        if ema_target is not None:
+            z_tgt = ema_target.encode(h_curr).float()
+        else:
+            z_tgt = F.normalize(hc_f, p=2, dim=-1, eps=self.eps)
+        z_pred_u = F.normalize(z_pred, p=2, dim=-1, eps=self.eps)
+        cos_sim = (z_pred_u * z_tgt).sum(dim=-1)
+        if cos_sim.ndim > 1:
+            cos_sim = cos_sim.mean(dim=tuple(range(1, cos_sim.ndim)))
+        surprise = (1.0 - cos_sim).clamp(0.0, 2.0)
+
+        should_halt = (rel_delta <= self.delta_threshold) & (surprise <= self.surprise_threshold)
+        return should_halt, rel_delta, surprise
+
+
 LatentPredictor = JEVLatentPredictor
 JointEmbeddingObjective = JEVObjective
 ContinuousLatentExitRouter = JEVExitRouter
@@ -271,6 +361,8 @@ __all__ = [
     "JEVObjective",
     "JEVExitRouter",
     "JEVRoutingResult",
+    "EMALatentTargetEncoder",
+    "DualSignalHaltingGate",
     "LatentPredictor",
     "JointEmbeddingObjective",
     "ContinuousLatentExitRouter",

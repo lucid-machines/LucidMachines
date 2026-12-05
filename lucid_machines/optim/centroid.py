@@ -128,6 +128,9 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         num_steer_dirs: int = getattr(defaults, "CENTROID_SUBSPACE_DIRS", 4),
         use_rms_steer: bool = False,
         transport_drift_clip: float | None = None,
+        surprise_orth_blend: bool = False,
+        min_parallel_ratio: float = 0.25,
+        max_parallel_ratio: float = 1.0,
         *,
         params=None,
     ):
@@ -162,6 +165,12 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
+        self.surprise_orth_blend = bool(surprise_orth_blend)
+        self.min_parallel_ratio = max(0.0, min(1.0, float(min_parallel_ratio)))
+        self.max_parallel_ratio = max(self.min_parallel_ratio, min(1.0, float(max_parallel_ratio)))
+        self._surprise_level: float = 0.0
+        self._parallel_ratio: float = self.max_parallel_ratio
+        self._surprise_steer_boost: float = 1.0
         self._grassmann_drift_sum: float = 0.0
         self._grassmann_drift_max: float = 0.0
         self._grassmann_drift_count: int = 0
@@ -554,6 +563,19 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     pg["lr"] = self.initial_muon_lr * ratio
         finally:
             self._in_set_lr = False
+
+    def set_surprise_level(self, surprise: float) -> float:
+        """Modulate parallel vs. orthogonal subspace balance based on normalized surprise in [0, 1]."""
+        s = max(0.0, min(1.0, float(surprise)))
+        self._surprise_level = s
+        self._parallel_ratio = self.max_parallel_ratio - s * (self.max_parallel_ratio - self.min_parallel_ratio)
+        self._surprise_steer_boost = 1.0 + 0.5 * s
+        return self._parallel_ratio
+
+    def _effective_steer_scale(self) -> float:
+        if getattr(self, "surprise_orth_blend", False):
+            return float(self.steer_scale) * float(getattr(self, "_surprise_steer_boost", 1.0))
+        return float(self.steer_scale)
 
     def sync_lr_from_param_groups(self):
         """Automatically synchronizes learning rate changes from outer PyTorch lr_schedulers to internal tiers."""
@@ -1222,8 +1244,14 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     border_s = math.hypot(border_s, S_bmm[b_i, r, :r].float().norm().item())
                                 expected_slice = g_tot_norm / max(1.0, math.sqrt(float(r + 1)))
                                 align_gain = min(1.5, max(0.15, border_s / max(1e-12, expected_slice)))
-                                eff_steer = float(self.steer_scale) * util_mult * align_gain
+                                base_steer = self._effective_steer_scale()
+                                eff_steer = base_steer * util_mult * align_gain
                                 scale_mult = 1.0 + eff_steer
+
+                                if getattr(self, "surprise_orth_blend", False):
+                                    par_ratio = float(getattr(self, "_parallel_ratio", 1.0))
+                                    if par_ratio != 1.0:
+                                        delta_stack[b_i, :r, :r] = delta_stack[b_i, :r, :r] * par_ratio
 
                                 delta_stack[b_i, : r + 1, r] = delta_stack[b_i, : r + 1, r] * scale_mult
                                 if self.core_mask_mode == "full":
@@ -1259,7 +1287,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                             live_ortho_updates[b_i] = (
                                                 dW_perp.to(dtype=dtype),
                                                 dw_perp_norm,
-                                                float(self.steer_scale) * util_mult * rho_perp,
+                                                base_steer * util_mult * rho_perp,
                                             )
 
                 if m <= n:

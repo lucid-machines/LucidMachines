@@ -136,6 +136,9 @@ class MoE_FFN(nn.Module):
         shared_scale: float = SHARED_EXPERT_SCALE,
         use_sparse_eval: bool = True,
         subspace_dirs: int | None = None,
+        num_plastic_experts: int = 0,
+        factored_plastic_routing: bool = False,
+        loop_step_conditioning: bool = False,
     ):
         super().__init__()
         self.dim = dim
@@ -146,6 +149,14 @@ class MoE_FFN(nn.Module):
         self.shared_expert = shared_expert
         self.shared_scale = shared_scale
         self.use_sparse_eval = use_sparse_eval
+        self.num_plastic_experts = int(num_plastic_experts)
+        if self.num_plastic_experts < 0 or self.num_plastic_experts >= num_experts:
+            raise ValueError(
+                f"num_plastic_experts must be in [0, num_experts - 1]; got {self.num_plastic_experts} for {num_experts}"
+            )
+        self.num_logic_experts = int(num_experts) - self.num_plastic_experts
+        self.factored_plastic_routing = bool(factored_plastic_routing)
+        self.loop_step_conditioning = bool(loop_step_conditioning)
 
         Linear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
         hidden_dim = dim * EXPERT_HIDDEN_MULTIPLIER
@@ -175,6 +186,12 @@ class MoE_FFN(nn.Module):
             self.shared = None
 
         self.router = nn.Linear(dim, num_experts)
+        if self.loop_step_conditioning:
+            self.loop_router_proj: nn.Linear | None = nn.Linear(2, num_experts)
+            nn.init.zeros_(self.loop_router_proj.weight)
+            nn.init.zeros_(self.loop_router_proj.bias)
+        else:
+            self.loop_router_proj = None
         self.register_buffer("expert_bias", torch.zeros(num_experts))
         self.register_buffer("expert_load_ratio", torch.ones(num_experts))
         self.register_buffer("last_centroids", torch.zeros(num_experts, dim))
@@ -327,16 +344,111 @@ class MoE_FFN(nn.Module):
             value = torch.tensor(int(value), dtype=torch.long)
         super().__setattr__(name, value)
 
-    def sparse_forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _apply_loop_and_surprise(
+        self,
+        logits: torch.Tensor,
+        *,
+        loop_context: tuple[float, float] | torch.Tensor | None = None,
+        surprise_bonus: float = 0.0,
+    ) -> torch.Tensor:
+        out = logits
+        if self.loop_router_proj is not None and loop_context is not None:
+            if isinstance(loop_context, torch.Tensor):
+                ctx_t = loop_context.to(device=logits.device, dtype=logits.dtype)
+            else:
+                ctx_t = torch.tensor(
+                    [float(loop_context[0]), float(loop_context[1])],
+                    device=logits.device,
+                    dtype=logits.dtype,
+                )
+            if ctx_t.ndim == 1:
+                ctx_t = ctx_t.view(*([1] * (logits.ndim - 1)), 2)
+            out = out + self.loop_router_proj(ctx_t)
+        if surprise_bonus != 0.0 and self.num_plastic_experts > 0:
+            bonus_vec = torch.zeros(self.num_experts, device=logits.device, dtype=logits.dtype)
+            bonus_vec[self.num_logic_experts :] = float(surprise_bonus)
+            out = out + bonus_vec
+        return out
+
+    def _select_top_k(
+        self,
+        biased_logits: torch.Tensor,
+        gate_weights: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.factored_plastic_routing and self.num_plastic_experts > 0 and self.top_k >= 2:
+            k_plastic = 1
+            k_logic = min(self.num_logic_experts, self.top_k - k_plastic)
+            _, logic_idx = torch.topk(biased_logits[..., : self.num_logic_experts], k_logic, dim=-1)
+            _, plastic_idx = torch.topk(biased_logits[..., self.num_logic_experts :], k_plastic, dim=-1)
+            top_idx = torch.cat([logic_idx, plastic_idx + self.num_logic_experts], dim=-1)
+        else:
+            _, top_idx = torch.topk(biased_logits, self.top_k, dim=-1)
+        weights = torch.gather(gate_weights, dim=-1, index=top_idx)
+        if self.top_k > 1:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        return top_idx, weights
+
+    def logic_expert_parameters(self) -> list[nn.Parameter]:
+        params: list[nn.Parameter] = []
+        for idx in range(self.num_logic_experts):
+            params.extend(self.experts[idx].parameters())
+        if self.shared is not None:
+            params.extend(self.shared.parameters())
+        return params
+
+    def plastic_expert_parameters(self) -> list[nn.Parameter]:
+        params: list[nn.Parameter] = []
+        for idx in range(self.num_logic_experts, self.num_experts):
+            params.extend(self.experts[idx].parameters())
+        return params
+
+    def freeze_logic_experts(self, *, freeze_router: bool = True) -> None:
+        for p in self.logic_expert_parameters():
+            p.requires_grad_(False)
+        for p in self.plastic_expert_parameters():
+            p.requires_grad_(True)
+        if freeze_router:
+            for p in self.router.parameters():
+                p.requires_grad_(False)
+            if self.loop_router_proj is not None:
+                for p in self.loop_router_proj.parameters():
+                    p.requires_grad_(False)
+
+    def unfreeze_all_experts(self) -> None:
+        for p in self.parameters():
+            p.requires_grad_(True)
+
+    def plasticity_stats(self) -> dict[str, Any]:
+        counts = self.last_counts.tolist() if self.last_counts is not None else [0] * self.num_experts
+        logic_toks = sum(counts[: self.num_logic_experts])
+        plastic_toks = sum(counts[self.num_logic_experts :])
+        return {
+            "num_experts": self.num_experts,
+            "num_logic_experts": self.num_logic_experts,
+            "num_plastic_experts": self.num_plastic_experts,
+            "factored_plastic_routing": self.factored_plastic_routing,
+            "loop_step_conditioning": self.loop_step_conditioning,
+            "logic_tokens": logic_toks,
+            "plastic_tokens": plastic_toks,
+            "counts": counts,
+        }
+
+    def sparse_forward(
+        self,
+        x: torch.Tensor,
+        *,
+        loop_context: tuple[float, float] | torch.Tensor | None = None,
+        surprise_bonus: float = 0.0,
+    ) -> torch.Tensor:
         """True Top-k sparse scatter-gather forward pass grouped by selected expert."""
         B, T, D = x.shape
         flat_x = x.reshape(-1, D)
         N_tok = flat_x.size(0)
-        logits = self.router(flat_x)
-        _, top_idx = torch.topk(logits + self.expert_bias, self.top_k, dim=-1)
-        weights = torch.gather(F.softmax(logits, dim=-1), 1, top_idx)
-        if self.top_k > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
+        logits = self._apply_loop_and_surprise(
+            self.router(flat_x), loop_context=loop_context, surprise_bonus=surprise_bonus
+        )
+        gate_weights = F.softmax(logits, dim=-1)
+        top_idx, weights = self._select_top_k(logits + self.expert_bias, gate_weights)
 
         if (
             N_tok == 1
@@ -385,7 +497,14 @@ class MoE_FFN(nn.Module):
             out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
         return out.reshape(B, T, D)
 
-    def forward(self, x, update_stats=True):
+    def forward(
+        self,
+        x,
+        update_stats=True,
+        *,
+        loop_context: tuple[float, float] | torch.Tensor | None = None,
+        surprise_bonus: float = 0.0,
+    ):
         """If update_stats=False, skip bias/centroid updates (used during label generation)."""
         is_capturing = bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
         if (
@@ -394,12 +513,14 @@ class MoE_FFN(nn.Module):
             and getattr(self, "use_sparse_eval", True)
             and (x.shape[0] * x.shape[1] > 1)
         ):
-            return self.sparse_forward(x)
+            return self.sparse_forward(x, loop_context=loop_context, surprise_bonus=surprise_bonus)
         B, T, D = x.shape
         N_tok = B * T
         flat_x = x.reshape(N_tok, D)
 
-        bias_free_logits = self.router(x)
+        bias_free_logits = self._apply_loop_and_surprise(
+            self.router(x), loop_context=loop_context, surprise_bonus=surprise_bonus
+        )
         biased_logits = bias_free_logits + self.expert_bias
 
         if self.training:
@@ -410,13 +531,9 @@ class MoE_FFN(nn.Module):
 
         # DeepSeek-V3 style load-balancing: biased_logits selects top-k experts for balanced
         # assignment, while unbiased bias_free_logits provides pure token mixing weights.
-        _, top_idx = torch.topk(biased_logits, self.top_k, dim=-1)
+        top_idx, selected_vals = self._select_top_k(biased_logits, gate_weights)
         flat_idx = top_idx.reshape(N_tok, self.top_k)
-        flat_vals = torch.gather(gate_weights, dim=-1, index=top_idx).reshape(N_tok, self.top_k)
-
-        # Renormalize top-k weights so selected expert contributions sum to 1.0
-        if self.top_k > 1:
-            flat_vals = flat_vals / (flat_vals.sum(dim=-1, keepdim=True) + 1e-20)
+        flat_vals = selected_vals.reshape(N_tok, self.top_k)
 
         def _get_submod_weight_bias(submod):
             if hasattr(submod, "original_layer"):
