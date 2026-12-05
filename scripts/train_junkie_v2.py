@@ -33,9 +33,18 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lucid_machines.data import load_tokenizer
+from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
+from lucid_machines.recipes import (
+    bf16_autocast,
+    build_fp8_precision_context,
+    build_mxfp8_precision_context,
+    build_precision_context,
+)
+from lucid_machines.runtime.capabilities import PrecisionCapabilities
+from lucid_machines.runtime.streaming import enable_layer_streaming
 from lucid_machines.trainer.junkie_evolution import (
     ProgrammaticSample,
     ProgrammaticTaskGenerator,
@@ -118,7 +127,9 @@ def ensure_fineweb_memmap(
     sep_token_id: int,
     logger: DualLogger,
 ) -> Path:
-    """Create uint16 memmap atomically from JSONL/text sources if missing."""
+    """Create uint16 memmap atomically from JSONL/text sources if missing (supports .bin or shard dir)."""
+    if bin_path.is_dir() and any(f.is_file() for f in bin_path.glob("*.bin")):
+        return bin_path
     if bin_path.is_file() and bin_path.stat().st_size > 1024:
         return bin_path
 
@@ -176,7 +187,7 @@ def ensure_fineweb_memmap(
 
 
 class FineWebMemmapSampler:
-    """Fast deterministic train/holdout window sampler over a uint16 memmap file."""
+    """Fast deterministic train/holdout window sampler over a uint16 memmap file or shard directory."""
 
     def __init__(
         self,
@@ -188,21 +199,28 @@ class FineWebMemmapSampler:
     ) -> None:
         self.bin_path = Path(bin_path)
         self.seq_len = int(seq_len)
-        self.tokens = np.memmap(self.bin_path, dtype=np.uint16, mode="r")
-        self.total_tokens = int(self.tokens.shape[0])
-        if self.total_tokens < self.seq_len + 2:
+        if self.bin_path.is_dir():
+            self._shards = sorted(f for f in self.bin_path.glob("*.bin") if f.is_file() and f.stat().st_size > 0)
+            if not self._shards:
+                raise FileNotFoundError(f"No .bin shards found in directory {self.bin_path}")
+        else:
+            self._shards = [self.bin_path]
+        self.shard_mmaps = [np.memmap(sp, dtype=np.uint16, mode="r") for sp in self._shards]
+        self.tokens = self.shard_mmaps[-1]
+        self.total_tokens = sum(int(m.shape[0]) for m in self.shard_mmaps)
+        tail_tokens = int(self.tokens.shape[0])
+        if tail_tokens < self.seq_len + 2:
             raise ValueError(
-                f"Memmap {bin_path} has {self.total_tokens} tokens, need >= seq_len + 2 ({self.seq_len + 2})"
+                f"Memmap {bin_path} has {tail_tokens} tokens in active tail shard, need >= seq_len + 2 ({self.seq_len + 2})"
             )
 
-        desired_eval_toks = min(self.total_tokens // 8, max(self.seq_len + 1, eval_windows * self.seq_len + 1))
-        self.train_end = max(self.seq_len + 1, self.total_tokens - desired_eval_toks)
-        self.eval_start = min(self.train_end, self.total_tokens - (self.seq_len + 1))
-        self.train_max_pos = max(1, self.train_end - (self.seq_len + 1))
-        self.eval_max_pos = max(self.eval_start, self.total_tokens - (self.seq_len + 1))
+        desired_eval_toks = min(tail_tokens // 8, max(self.seq_len + 1, eval_windows * self.seq_len + 1))
+        self.tail_train_end = max(self.seq_len + 1, tail_tokens - desired_eval_toks)
+        self.train_end = (self.total_tokens - tail_tokens) + self.tail_train_end
+        self.eval_start = min(self.tail_train_end, tail_tokens - (self.seq_len + 1))
+        self.eval_max_pos = max(self.eval_start, tail_tokens - (self.seq_len + 1))
         self._rng = random.Random(int(seed))
 
-        # Fixed evenly-spaced holdout start positions
         span = max(1, self.eval_max_pos - self.eval_start + 1)
         stride = max(1, min(self.seq_len, span // max(1, min(64, span))))
         self.eval_positions = list(range(self.eval_start, self.eval_max_pos + 1, stride)) or [self.eval_start]
@@ -210,9 +228,14 @@ class FineWebMemmapSampler:
     def sample_train_batch(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         inps: list[torch.Tensor] = []
         lbls: list[torch.Tensor] = []
+        n_shards = len(self.shard_mmaps)
         for _ in range(batch_size):
-            pos = self._rng.randint(0, self.train_max_pos)
-            chunk = np.asarray(self.tokens[pos : pos + self.seq_len + 1], dtype=np.int64)
+            s_idx = self._rng.randrange(n_shards)
+            mm = self.shard_mmaps[s_idx]
+            limit = self.tail_train_end if s_idx == n_shards - 1 else int(mm.shape[0])
+            max_pos = max(1, limit - (self.seq_len + 1))
+            pos = self._rng.randint(0, max_pos)
+            chunk = np.asarray(mm[pos : pos + self.seq_len + 1], dtype=np.int64)
             inps.append(torch.from_numpy(chunk[:-1].copy()))
             lbls.append(torch.from_numpy(chunk[1:].copy()))
         x = torch.stack(inps, dim=0)
@@ -338,7 +361,9 @@ def build_junkie_v2_from_preset(
     vocab_size: int,
     device: torch.device,
     *,
-    grad_checkpoint: bool = True,
+    grad_checkpoint_mode: str = "moe",
+    use_fp4: bool = False,
+    use_fp8: bool = False,
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
     cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
     if cfg_file.is_file():
@@ -372,8 +397,8 @@ def build_junkie_v2_from_preset(
         delta_threshold=float(spec_dict.get("delta_threshold", 0.05)),
         surprise_threshold=float(spec_dict.get("surprise_threshold", 0.15)),
         rope_max_seq_len=int(spec_dict.get("rope_max_seq_len", 8192)),
-        use_fp4=bool(spec_dict.get("use_fp4", False)),
-        use_fp8=bool(spec_dict.get("use_fp8", False)),
+        use_fp4=bool(use_fp4 or spec_dict.get("use_fp4", False)),
+        use_fp8=bool(use_fp8 or spec_dict.get("use_fp8", False)),
     )
 
     use_bf16 = device.type == "cuda"
@@ -389,8 +414,7 @@ def build_junkie_v2_from_preset(
 
     if device.type != "cuda":
         model = model.to(device)
-    if grad_checkpoint:
-        model.enable_gradient_checkpointing(True, mode="full")
+    model.enable_gradient_checkpointing(str(grad_checkpoint_mode).lower() != "none", mode=grad_checkpoint_mode)
     return model, cfg.__dict__
 
 
@@ -426,6 +450,7 @@ def evaluate_holdouts(
     eval_batches: int = 8,
     eval_batch_size: int = 2,
     eval_loops: int = 2,
+    use_chunked_ce: bool = True,
 ) -> dict[str, float]:
     was_training = model.training
     model.eval()
@@ -435,15 +460,39 @@ def evaluate_holdouts(
         for b_idx in range(max(1, eval_batches)):
             x, y = fineweb_sampler.get_eval_batch(b_idx, eval_batch_size, device)
             with amp_ctx:
-                out = model(x, num_loops=eval_loops, adaptive_halt=False, return_dict=True, update_stats=False)
-                loss = F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
+                out = model(
+                    x,
+                    num_loops=eval_loops,
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    targets=y,
+                    use_chunked_ce=use_chunked_ce,
+                )
+                loss = (
+                    out.lm_loss
+                    if out.lm_loss is not None
+                    else F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
+                )
             fw_losses.append(float(loss.item()))
 
         prog_items = [{"prompt": s.prompt, "target": s.target} for s in prog_sampler.holdout_samples[:4]]
         px, py = prog_sampler.encode_pairs_batch(prog_items, device=device)
         with amp_ctx:
-            p_out = model(px, num_loops=min(4, max(eval_loops, 2)), adaptive_halt=False, return_dict=True, update_stats=False)
-            p_loss = F.cross_entropy(p_out.logits.float().reshape(-1, vocab_size), py.reshape(-1), ignore_index=-100)
+            p_out = model(
+                px,
+                num_loops=min(4, max(eval_loops, 2)),
+                adaptive_halt=False,
+                return_dict=True,
+                update_stats=False,
+                targets=py,
+                use_chunked_ce=use_chunked_ce,
+            )
+            p_loss = (
+                p_out.lm_loss
+                if p_out.lm_loss is not None
+                else F.cross_entropy(p_out.logits.float().reshape(-1, vocab_size), py.reshape(-1), ignore_index=-100)
+            )
         prog_loss_val = float(p_loss.item())
     finally:
         model.train(was_training)
@@ -632,6 +681,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sleep_batch_size", type=int, default=2)
     p.add_argument("--log_every", type=int, default=10)
     p.add_argument("--fixed_loops", type=int, default=None)
+    p.add_argument("--precision", type=str, default="bf16", choices=("auto", "bf16", "fp8", "mxfp8", "nvfp4"))
+    p.add_argument("--use_chunked_ce", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--grad_checkpoint_mode", type=str, default="moe", choices=("none", "moe", "half", "full"))
+    p.add_argument("--use_triangular_core", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--compile", action="store_true")
+    p.add_argument("--streaming", action="store_true")
+    p.add_argument("--streaming_chunk_size", type=int, default=1)
+    p.add_argument("--streaming_fp8_weights", action="store_true")
     p.add_argument("--use_8bit_base", action="store_true")
     p.add_argument("--no_grad_checkpoint", action="store_true")
     p.add_argument("--auto_resume", action="store_true")
@@ -639,6 +696,59 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log_file", type=Path, default=None)
     p.add_argument("--seed", type=int, default=42)
     return p
+
+
+def _resolve_precision_and_context(requested: str, device: torch.device, logger: DualLogger):
+    caps = PrecisionCapabilities.detect(device)
+    req = str(requested or "bf16").lower()
+    if req == "auto":
+        if device.type == "cuda":
+            if caps.fp4_gemm:
+                req = "nvfp4"
+            elif caps.fp8_gemm:
+                req = "fp8"
+            elif caps.bf16_supported:
+                req = "bf16"
+            else:
+                req = "fp32"
+        else:
+            req = "fp32"
+
+    use_fp4 = False
+    use_fp8 = False
+    if device.type != "cuda":
+        if req == "nvfp4":
+            use_fp4 = True
+        elif req in {"fp8", "mxfp8"}:
+            use_fp8 = True
+        return caps, req, use_fp4, use_fp8, (lambda: contextlib.nullcontext()), "CPU FP32"
+
+    if req == "nvfp4":
+        use_fp4 = True
+        try:
+            ctx_fn = build_precision_context(use_fp4=True, device=device)
+            desc = "NVFP4 BlockScaling + FP4Linear active"
+        except Exception as exc:
+            ctx_fn = lambda: bf16_autocast(device.type)
+            desc = f"FP4Linear quantized modules + BF16 autocast (TE NVFP4 context skipped: {exc})"
+    elif req == "mxfp8":
+        use_fp8 = True
+        ctx_fn = build_mxfp8_precision_context(device=device)
+        desc = getattr(ctx_fn, "description", "MXFP8 + FP8Linear active")
+    elif req == "fp8":
+        use_fp8 = True
+        ctx_fn = build_fp8_precision_context(device=device, use_te=caps.transformer_engine)
+        desc = getattr(ctx_fn, "description", "FP8 + FP8Linear active")
+    else:
+        ctx_fn = lambda: bf16_autocast(device.type)
+        desc = "BF16 + TF32 active"
+
+    logger.log(
+        f"[Hardware Capabilities] SM{caps.compute_capability[0]}.{caps.compute_capability[1]} | "
+        f"BF16={caps.bf16_supported} | FP8={caps.fp8_gemm} | MXFP8={caps.mxfp8_gemm} | "
+        f"TE_FP4={caps.fp4_gemm} | Triton={is_triton_available()} | ActivePrecision={desc}"
+    )
+    return caps, req, use_fp4, use_fp8, ctx_fn, desc
 
 
 def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
@@ -670,12 +780,18 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             device = torch.device(args.device)
 
         if device.type == "cuda":
+            set_turbo_mode(True)
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             if sys.platform == "win32":
                 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
             else:
                 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+        eff_ckpt_mode = "none" if args.no_grad_checkpoint else str(args.grad_checkpoint_mode)
+        _caps, eff_prec, use_fp4, use_fp8, precision_ctx_fn, prec_desc = _resolve_precision_and_context(
+            args.precision, device, logger
+        )
 
         tokenizer = load_tokenizer(args.tokenizer_path)
         vocab_size = int(tokenizer.get_vocab_size())
@@ -694,9 +810,30 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             args.preset,
             vocab_size=vocab_size,
             device=device,
-            grad_checkpoint=not args.no_grad_checkpoint,
+            grad_checkpoint_mode=eff_ckpt_mode,
+            use_fp4=use_fp4,
+            use_fp8=use_fp8,
         )
         tot_p, act_p = model.compute_exact_params()
+
+        streaming_engine = None
+        if args.streaming and device.type == "cuda":
+            streaming_engine = enable_layer_streaming(
+                model,
+                device=device,
+                chunk_size=max(1, int(args.streaming_chunk_size)),
+                fp8_weights=bool(args.streaming_fp8_weights or use_fp8),
+                layers_path="loop_core",
+            )
+
+        compiled_loop = False
+        if args.compile and hasattr(torch, "compile"):
+            try:
+                for idx, blk in enumerate(model.loop_core):
+                    model.loop_core[idx] = torch.compile(blk)
+                compiled_loop = True
+            except Exception as exc:
+                logger.log(f"[WARN] torch.compile on loop_core skipped ({exc})")
 
         optimizer = CentroidSteerOptimizer(
             model,
@@ -707,6 +844,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             steer_scale=args.steer_scale,
             surprise_orth_blend=True,
             use_muon=True,
+            use_triangular_core=bool(args.use_triangular_core),
+            transport_drift_clip=1.0,
             use_8bit_base=bool(args.use_8bit_base),
         )
         replay_buffer = VerifiedReplayBuffer(ckpt_dir / "replay_buffer.sqlite")
@@ -743,12 +882,16 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             f"train_tokens={fineweb_sampler.train_end:,} holdout_tokens={fineweb_sampler.total_tokens - fineweb_sampler.train_end:,} "
             f"B={args.batch_size}x{args.grad_accum_steps} S={args.seq_len} ({args.batch_size * args.grad_accum_steps * args.seq_len:,} tok/step)"
         )
+        logger.log(
+            f"[Acceleration Stack] Precision={eff_prec} ({prec_desc}) | ChunkedCE={bool(args.use_chunked_ce)} | "
+            f"GradCkpt={eff_ckpt_mode} | TriangularCore={bool(args.use_triangular_core)} | Muon=True | "
+            f"Streaming={streaming_engine is not None} | Compile={compiled_loop}"
+        )
 
         loop_rng = random.Random(args.seed + start_step)
         mix_rng = random.Random(args.seed + 99 + start_step)
         metrics_path = ckpt_dir / "metrics.jsonl"
         telemetry_path = ckpt_dir / "telemetry.json"
-        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
         run_t0 = time.perf_counter()
         ema_tok_s = 0.0
         step = start_step
@@ -795,7 +938,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 else:
                     x, y = fineweb_sampler.sample_train_batch(args.batch_size, device)
 
-                with amp_ctx:
+                with precision_ctx_fn():
                     out = model(
                         x,
                         num_loops=num_loops,
@@ -804,11 +947,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         update_stats=True,
                         compute_jev_loss=True,
                         surprise_bonus=0.10 if use_prog else 0.0,
+                        targets=y,
+                        use_chunked_ce=bool(args.use_chunked_ce),
                     )
-                    ce_loss = F.cross_entropy(
-                        out.logits.float().reshape(-1, vocab_size),
-                        y.reshape(-1),
-                        ignore_index=-100,
+                    ce_loss = (
+                        out.lm_loss
+                        if out.lm_loss is not None
+                        else F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
                     )
                     jev_loss = out.jev_loss if out.jev_loss is not None else torch.zeros((), device=device)
                     total_loss = (ce_loss + float(args.jev_weight) * jev_loss) / float(max(1, args.grad_accum_steps))

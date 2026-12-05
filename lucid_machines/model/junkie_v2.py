@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden, fast_cross_entropy
+
 from .block import TransformerBlock
 from .jev import DualSignalHaltingGate, EMALatentTargetEncoder, JEVLatentPredictor, JEVObjective
 from .moe import MoE_FFN
@@ -60,13 +62,14 @@ class JunkieV2Config:
 class JunkieV2Output:
     """Rich forward output container for JunkieV2Transformer."""
 
-    logits: torch.Tensor
-    loops_used: int
-    halted_early: bool
+    logits: Optional[torch.Tensor] = None
+    loops_used: int = 0
+    halted_early: bool = False
     state_deltas: list[float] = field(default_factory=list)
     surprise_scores: list[float] = field(default_factory=list)
     mean_surprise: float = 0.0
     jev_loss: Optional[torch.Tensor] = None
+    lm_loss: Optional[torch.Tensor] = None
     converged_hidden: Optional[torch.Tensor] = None
     loop_hiddens: list[torch.Tensor] = field(default_factory=list)
     prelude_hidden: Optional[torch.Tensor] = None
@@ -214,11 +217,13 @@ class JunkieV2Transformer(nn.Module):
     def set_recurrent_gate_value(self, value: float) -> None:
         self.recurrent_gate.fill_(float(value))
 
-    def enable_gradient_checkpointing(self, enabled: bool = True, mode: str = "full") -> None:
-        """Toggle activation checkpointing across Prelude, Loop Core, and Coda blocks."""
+    def enable_gradient_checkpointing(self, enabled: bool = True, mode: str = "moe") -> None:
+        """Toggle selective activation checkpointing across Prelude, Loop Core, and Coda blocks."""
+        eff_mode = "none" if (not enabled or str(mode).lower() == "none") else str(mode).lower()
+        use_ckpt = eff_mode != "none"
         for blk in (*self.prelude, *self.loop_core, *self.coda):
-            blk._use_gradient_checkpointing = bool(enabled)
-            blk._grad_ckpt_mode = str(mode)
+            blk._use_gradient_checkpointing = use_ckpt
+            blk._grad_ckpt_mode = eff_mode
 
     def _run_loop_pass(
         self,
@@ -261,11 +266,14 @@ class JunkieV2Transformer(nn.Module):
             return damped
         return h_curr + gate * (damped - h_curr)
 
-    def _project_head(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
+    def _run_coda_norm(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
         h_out = h
         for blk in self.coda:
             h_out, _, _ = blk(h_out, return_exit=False, cache=None, update_stats=update_stats)
-        return self.final_head(self.final_norm(h_out))
+        return self.final_norm(h_out)
+
+    def _project_head(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
+        return self.final_head(self._run_coda_norm(h, update_stats=update_stats))
 
     def forward(
         self,
@@ -280,6 +288,10 @@ class JunkieV2Transformer(nn.Module):
         collect_loop_hiddens: bool = False,
         exit_policy: str = "jev",
         calm_entropy_beta: Optional[float] = None,
+        targets: Optional[torch.Tensor] = None,
+        use_chunked_ce: bool = False,
+        ce_chunk_size: int = 1024,
+        ignore_index: int = -100,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
@@ -362,10 +374,30 @@ class JunkieV2Transformer(nn.Module):
                         precomputed_logits = cand_logits
                     break
 
-        logits = precomputed_logits if precomputed_logits is not None else self._project_head(h, update_stats=update_stats)
+        lm_loss_val: Optional[torch.Tensor] = None
+        if targets is not None and use_chunked_ce and precomputed_logits is None:
+            h_norm = self._run_coda_norm(h, update_stats=update_stats)
+            lm_loss_val = chunked_cross_entropy_from_hidden(
+                h_norm,
+                self.final_head,
+                targets,
+                chunk_size=int(ce_chunk_size),
+                ignore_index=int(ignore_index),
+                force_chunked=True,
+            )
+            logits = None
+        else:
+            logits = precomputed_logits if precomputed_logits is not None else self._project_head(h, update_stats=update_stats)
+            if targets is not None:
+                lm_loss_val = fast_cross_entropy(
+                    logits,
+                    targets,
+                    chunk_size=int(ce_chunk_size),
+                    ignore_index=int(ignore_index),
+                )
 
         if not return_dict:
-            return logits, None
+            return (logits if logits is not None else lm_loss_val), None  # type: ignore[return-value]
 
         mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
         jev_loss_val = torch.stack(jev_losses).mean() if jev_losses else None
@@ -377,6 +409,7 @@ class JunkieV2Transformer(nn.Module):
             surprise_scores=surprise_scores,
             mean_surprise=mean_surp,
             jev_loss=jev_loss_val,
+            lm_loss=lm_loss_val,
             converged_hidden=h,
             loop_hiddens=loop_hiddens,
             prelude_hidden=h_prelude if collect_loop_hiddens else None,

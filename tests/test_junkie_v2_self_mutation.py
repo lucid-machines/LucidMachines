@@ -344,6 +344,116 @@ class TestSelfMutationEngineAndEvolutionCli(unittest.TestCase):
             re_model = JunkieV2Transformer(re_cfg)
             re_model.load_state_dict(reloaded_ckpt["model_state_dict"], strict=True)
 
+    def test_chunked_ce_parity_and_nvfp4_fp8_selective_ckpt(self) -> None:
+        torch.manual_seed(55)
+        cfg = _tiny_v2_cfg(num_experts=4, num_plastic=1, vocab_size=128)
+        model = JunkieV2Transformer(cfg)
+        x = torch.randint(0, 128, (2, 8))
+        y = torch.randint(0, 128, (2, 8))
+
+        # 1. Exact parity between full-logits F.cross_entropy and chunked_cross_entropy_from_hidden (eval mode parity)
+        model.eval()
+        out_full = model(x, num_loops=2, return_dict=True, update_stats=False)
+        ref_loss = F.cross_entropy(out_full.logits.float().reshape(-1, 128), y.reshape(-1), ignore_index=-100)
+
+        out_chunk_eval = model(x, num_loops=2, return_dict=True, update_stats=False, targets=y, use_chunked_ce=True, ce_chunk_size=4)
+        self.assertIsNone(out_chunk_eval.logits)
+        self.assertIsNotNone(out_chunk_eval.lm_loss)
+        self.assertAlmostEqual(float(out_chunk_eval.lm_loss.item()), float(ref_loss.item()), places=5)
+
+        model.train()
+        model.zero_grad()
+        out_chunk = model(x, num_loops=2, return_dict=True, update_stats=False, targets=y, use_chunked_ce=True, ce_chunk_size=4)
+        self.assertIsNone(out_chunk.logits)
+        self.assertIsNotNone(out_chunk.lm_loss)
+        out_chunk.lm_loss.backward()
+        self.assertIsNotNone(model.final_head.weight.grad)
+        self.assertTrue(any(p.grad is not None for p in model.loop_core[0].parameters()))
+
+        # 2. Selective gradient checkpointing modes ("moe", "half", "none")
+        for mode_name, expect_enabled in (("moe", True), ("half", True), ("none", False)):
+            model.enable_gradient_checkpointing(True, mode=mode_name)
+            self.assertEqual(model.loop_core[0]._use_gradient_checkpointing, expect_enabled)
+            self.assertEqual(model.loop_core[0]._grad_ckpt_mode, mode_name)
+
+        # 3. NVFP4 (use_fp4=True) and FP8 (use_fp8=True) forward/backward on CPU
+        for kw in ({"use_fp4": True}, {"use_fp8": True}):
+            q_cfg = JunkieV2Config(
+                vocab_size=128,
+                hidden_dim=64,
+                num_heads=4,
+                head_dim=16,
+                num_prelude_layers=1,
+                num_loop_layers=2,
+                num_coda_layers=1,
+                num_experts=4,
+                num_plastic_experts=1,
+                top_k_experts=2,
+                expert_hidden_multiplier=2,
+                **kw,
+            )
+            q_model = JunkieV2Transformer(q_cfg)
+            q_model.train()
+            q_out = q_model(x, num_loops=2, return_dict=True, targets=y, use_chunked_ce=True, ce_chunk_size=4)
+            q_out.lm_loss.backward()
+            self.assertIsNotNone(q_model.final_head.weight.grad)
+
+        # 4. Trainer CLI smoke with --use_chunked_ce --grad_checkpoint_mode moe --precision bf16
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            jl = tmp / "fw.jsonl"
+            line = json.dumps({"text": "Iterative reasoning and modular verification unite symbolic precision with adaptive depth. " * 4})
+            jl.write_text("\n".join([line] * 10) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "train_junkie_v2.py"),
+                    "--preset",
+                    "junkie-v2-toy",
+                    "--checkpoint_dir",
+                    str(tmp / "ckpt"),
+                    "--fineweb_bin",
+                    str(tmp / "u16.bin"),
+                    "--fineweb_sources",
+                    str(jl),
+                    "--batch_size",
+                    "1",
+                    "--grad_accum_steps",
+                    "1",
+                    "--seq_len",
+                    "32",
+                    "--total_steps",
+                    "1",
+                    "--eval_every",
+                    "0",
+                    "--sleep_every",
+                    "0",
+                    "--save_every",
+                    "1",
+                    "--milestone_every",
+                    "0",
+                    "--log_every",
+                    "1",
+                    "--precision",
+                    "bf16",
+                    "--grad_checkpoint_mode",
+                    "moe",
+                    "--use_chunked_ce",
+                    "--use_triangular_core",
+                    "--device",
+                    "cpu",
+                ],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=True,
+            )
+            self.assertIn("[Acceleration Stack]", proc.stdout)
+            self.assertIn("ChunkedCE=True", proc.stdout)
+            self.assertIn("GradCkpt=moe", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
