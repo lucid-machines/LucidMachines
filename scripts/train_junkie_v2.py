@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import math
 import os
@@ -998,7 +999,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         latest_path = ckpt_dir / "latest.pt"
         if args.auto_resume and latest_path.is_file():
             logger.log(f"Resuming from {latest_path} ...")
-            ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+            ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
             adapted_sd = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
             model.load_state_dict(adapted_sd, strict=True)
             if "optimizer_state_dict" in ckpt:
@@ -1019,6 +1020,11 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 random.setstate(ckpt["py_rng"])
             if "np_rng" in ckpt:
                 np.random.set_state(ckpt["np_rng"])
+            del ckpt, adapted_sd
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
             logger.log(
                 f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}, mode={training_mode}"
             )
@@ -1027,10 +1033,15 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             if not init_path.is_file():
                 raise FileNotFoundError(f"--init_from checkpoint not found: {init_path}")
             logger.log(f"Warm-starting model weights from {init_path} ...")
-            init_ckpt = torch.load(init_path, map_location=device, weights_only=False)
+            init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
             adapted_sd = adapt_state_dict_for_model(init_ckpt["model_state_dict"], model)
             model.load_state_dict(adapted_sd, strict=True)
             tokens_seen = int(init_ckpt.get("tokens_seen", 0))
+            del init_ckpt, adapted_sd
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
             logger.log(
                 f"Warm-started cleanly from {init_path} (prior tokens_seen={tokens_seen:,}, fresh optimizer at step=0)"
             )
