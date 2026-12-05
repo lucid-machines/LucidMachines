@@ -5,7 +5,9 @@ from __future__ import annotations
 import dataclasses
 import gc
 import json
+import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,7 +22,7 @@ from lucid_machines.model.junkie_v2 import (
 )
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from scripts.expand_depth import upcycle_junkie_v2_checkpoint
-from scripts.prepare_local_dataset import DEFAULT_PRESET_TOKENS, prepare_dataset
+from scripts.prepare_local_dataset import DEFAULT_PRESET_TOKENS, _AsyncStreamPool, prepare_dataset
 from scripts.train_junkie_v2 import FineWebMemmapSampler
 
 
@@ -305,3 +307,35 @@ class TestChonkerPipelineCPU(unittest.TestCase):
         self.assertEqual(act, int(raw["active_params"]))
         self.assertGreater(tot, 1_500_000_000)
         self.assertLess(act, 450_000_000)
+
+    def test_async_stream_pool_nonblocking_when_sibling_stalls(self) -> None:
+        def _factory(repo: str, _cfg: str | None):
+            if repo == "slow_repo":
+                yield {"text": "slow initial doc"}
+                while True:
+                    time.sleep(0.4)
+                    yield {"text": "slow delayed doc"}
+            else:
+                for i in range(40):
+                    yield {"text": f"fast doc {i} from {repo}"}
+
+        pool = _AsyncStreamPool(
+            "slow_repo:default:0.5,fast_repo:default:0.5",
+            _factory,
+            batch_docs=4,
+            queue_depth=4,
+        )
+        try:
+            rng = random.Random(7)
+            pulled: list[str] = []
+            t0 = time.perf_counter()
+            for _ in range(5):
+                batch = pool.pull_batch(rng, wait_timeout=1.0)
+                if batch:
+                    pulled.extend(batch)
+            elapsed = time.perf_counter() - t0
+            self.assertGreaterEqual(len(pulled), 8)
+            self.assertTrue(any("fast doc" in txt for txt in pulled))
+            self.assertLess(elapsed, 0.75)
+        finally:
+            pool.close()
