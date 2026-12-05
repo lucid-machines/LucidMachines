@@ -59,6 +59,7 @@ unsloth_compiled_cache/
 # IDE
 .vscode/
 .idea/
+.vs/
 studio/windows/**/bin/
 studio/windows/**/obj/
 studio/windows/publish/

@@ -17,6 +17,27 @@ from .skills import SkillLibrary
 from .tools import ToolRegistry, build_integrated_toolbelt
 
 
+def _strip_think_blocks(text: str) -> tuple[str, list[str]]:
+    """Extract <think>...</think> blocks and return (cleaned_text, think_chunks)."""
+    thinks: list[str] = []
+
+    def _collect(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if inner:
+            thinks.append(inner)
+        return ""
+
+    cleaned = re.sub(r"<think>([\s\S]*?)</think>", _collect, str(text or ""), flags=re.I)
+    # Also strip unclosed trailing <think> block if truncated mid-thought
+    unclosed = re.search(r"<think>([\s\S]*)$", cleaned, flags=re.I)
+    if unclosed:
+        inner = unclosed.group(1).strip()
+        if inner:
+            thinks.append(inner)
+        cleaned = cleaned[: unclosed.start()]
+    return cleaned.strip(), thinks
+
+
 def _repair_json_candidate(raw: str) -> dict[str, Any] | None:
     """Attempt bounded structural repair on malformed or truncated single-object LLM JSON."""
     text = str(raw or "").strip()
@@ -30,32 +51,31 @@ def _repair_json_candidate(raw: str) -> dict[str, Any] | None:
         return None
     cand = text[start:]
 
-    # Fix double-escaped JSON emitted by small models (e.g. {\"thought\": ..., \"action\": ...})
-    if re.search(r'\\"(?:thought|reasoning|action|tool|arguments|args|answer)\\"\s*:', cand):
+    # Fix double-escaped JSON ONLY when the object itself starts double-escaped (e.g. {\"thought\": ...})
+    if re.match(r'^\{\s*\\"', cand) and re.search(
+        r'\\"(?:thought|reasoning|action|tool|arguments|args|answer|parameters|params)\\"\s*:', cand
+    ):
         cand = cand.replace('\\"', '"')
 
-    # Escape raw newlines inside JSON string literals and strip trailing commas
-    def _try_parse(s: str) -> dict[str, Any] | None:
+    def _try_parse(s: str, *, added_closings: bool = False) -> dict[str, Any] | None:
         cleaned = re.sub(r",\s*([}\]])", r"\1", s)
-        # Recover at most 1 missing outer closing brace (never manufacture empty arguments: {})
-        for closing in ("", "}"):
-            attempt = cleaned + closing
-            try:
-                obj = json.loads(attempt)
-                if isinstance(obj, dict):
-                    if "arguments" in obj and obj["arguments"] == {} and closing:
-                        continue
-                    return obj
-            except json.JSONDecodeError:
-                pass
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                if added_closings and "arguments" in obj and obj["arguments"] == {}:
+                    return None
+                return obj
+        except json.JSONDecodeError:
+            pass
         return None
 
-    parsed = _try_parse(cand)
+    parsed = _try_parse(cand, added_closings=False)
     if parsed is not None:
         return parsed
 
-    # Escape literal newlines/CRs inside strings
+    # Escape literal newlines/CRs/tabs inside strings and track open brackets
     rebuilt: list[str] = []
+    stack: list[str] = []
     in_str = False
     escaped = False
     for ch in cand:
@@ -71,22 +91,57 @@ def _repair_json_candidate(raw: str) -> dict[str, Any] | None:
             rebuilt.append(ch)
             in_str = not in_str
             continue
-        if in_str and ch in ("\n", "\r"):
-            rebuilt.append("\\n" if ch == "\n" else "")
+        if in_str:
+            if ch == "\n":
+                rebuilt.append("\\n")
+            elif ch == "\r":
+                continue
+            elif ch == "\t":
+                rebuilt.append("\\t")
+            else:
+                rebuilt.append(ch)
             continue
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
         rebuilt.append(ch)
+
     if in_str:
         rebuilt.append('"')
-    return _try_parse("".join(rebuilt))
+    base_str = "".join(rebuilt)
+    parsed = _try_parse(base_str, added_closings=False)
+    if parsed is not None:
+        return parsed
+
+    if 0 < len(stack) <= 3:
+        closings = "".join(reversed(stack))
+        # Also try up to 3 closings incrementally in case trailing text added noise
+        for trim_k in range(len(closings), 0, -1):
+            parsed = _try_parse(base_str + closings[:trim_k], added_closings=True)
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _is_action_or_answer_obj(obj: dict[str, Any]) -> bool:
+    return any(
+        k in obj for k in ("action", "tool", "tool_calls", "tool_call", "name", "answer")
+    )
 
 
 def _extract_json_objects(text: str) -> list[dict[str, Any]]:
-    """Extract JSON action objects from raw model output (plain JSON, multi-block, or fenced ```json)."""
+    """Extract JSON action objects from raw model output (<tool_call>, fenced ```json, or plain JSON)."""
     objs: list[dict[str, Any]] = []
-    if not text:
+    clean_text, _ = _strip_think_blocks(text)
+    if not clean_text:
         return objs
-    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.I)
-    candidates = [*fenced, text.strip()]
+
+    tool_call_tags = re.findall(r"<tool_call>\s*([\s\S]*?)\s*</tool_call>", clean_text, re.I)
+    fenced = re.findall(r"```(?:json)?\s*([\s\S]*?)\s*```", clean_text, re.I)
+    candidates = [*tool_call_tags, *fenced, clean_text]
     decoder = json.JSONDecoder()
     seen_spans: set[str] = set()
     for cand in candidates:
@@ -109,11 +164,39 @@ def _extract_json_objects(text: str) -> list[dict[str, Any]]:
                 idx = end_idx
             except json.JSONDecodeError:
                 idx = brace + 1
-    if not objs and "{" in text:
-        repaired = _repair_json_candidate(text)
-        if repaired is not None:
-            objs.append(repaired)
+
+    # Nested-dict trap fix: if raw_decode skipped a broken outer tool-call object (e.g., raw newline
+    # inside "content") and only extracted inner dicts without action/tool/answer keys, repair outer.
+    has_action_obj = any(_is_action_or_answer_obj(o) for o in objs)
+    if (not objs or not has_action_obj) and "{" in clean_text:
+        for cand in [*tool_call_tags, *fenced, clean_text]:
+            if re.search(r'\\?"(?:action|tool|tool_calls|tool_call|name|answer)\\?"\s*:', cand):
+                repaired = _repair_json_candidate(cand)
+                if repaired is not None and _is_action_or_answer_obj(repaired):
+                    return [repaired]
     return objs
+
+
+_META_CALL_KEYS: frozenset[str] = frozenset(
+    {
+        "thought",
+        "reasoning",
+        "action",
+        "tool",
+        "name",
+        "function",
+        "arguments",
+        "args",
+        "input",
+        "parameters",
+        "params",
+        "answer",
+        "response",
+        "output",
+        "id",
+        "type",
+    }
+)
 
 
 def _coerce_call_dict(item: dict[str, Any]) -> dict[str, Any] | None:
@@ -127,22 +210,33 @@ def _coerce_call_dict(item: dict[str, Any]) -> dict[str, Any] | None:
     name = str(raw_name or "").strip()
     if not name:
         return None
-    raw_args = (
-        item.get("arguments")
-        if "arguments" in item
-        else item.get("args")
-        if "args" in item
-        else item.get("input")
-        if "input" in item
-        else (fn.get("arguments") if fn else None)
-    )
+    raw_args: Any = None
+    has_explicit_args_key = False
+    for key in ("arguments", "args", "input", "parameters", "params"):
+        if key in item:
+            raw_args = item.get(key)
+            has_explicit_args_key = True
+            break
+    if not has_explicit_args_key and fn is not None:
+        raw_args = fn.get("arguments")
+        has_explicit_args_key = "arguments" in fn
+
     if isinstance(raw_args, str):
-        try:
-            args = json.loads(raw_args) if raw_args.strip() else {}
-        except json.JSONDecodeError:
-            args = {}
+        stripped_args = raw_args.strip()
+        if not stripped_args:
+            args: dict[str, Any] = {}
+        else:
+            try:
+                parsed_args = json.loads(stripped_args)
+                args = parsed_args if isinstance(parsed_args, dict) else {}
+            except json.JSONDecodeError:
+                repaired = _repair_json_candidate(stripped_args)
+                args = repaired if isinstance(repaired, dict) else {}
     elif isinstance(raw_args, dict):
         args = dict(raw_args)
+    elif raw_args is None and not has_explicit_args_key:
+        # Harvest top-level keys from flattened tool calls like {"action": "read_file", "path": "a.py"}
+        args = {k: v for k, v in item.items() if k not in _META_CALL_KEYS}
     else:
         args = {}
     return {"name": name, "arguments": args}
@@ -151,7 +245,8 @@ def _coerce_call_dict(item: dict[str, Any]) -> dict[str, Any] | None:
 def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], str | None]:
     """Parse (thought, tool_calls, final_answer) across native tool_calls and JSON ReAct replies."""
     raw_calls = resp.get("tool_calls") or []
-    content = str(resp.get("content") or "").strip()
+    raw_content = str(resp.get("content") or "").strip()
+    clean_content, think_chunks = _strip_think_blocks(raw_content)
 
     if raw_calls:
         norm_calls = []
@@ -161,11 +256,12 @@ def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], 
                 if coerced is not None:
                     norm_calls.append(coerced)
         if norm_calls:
-            return content, norm_calls, None
+            thought_txt = "\n".join(t for t in [*think_chunks, clean_content] if t)
+            return thought_txt, norm_calls, None
 
-    extracted = _extract_json_objects(content)
+    extracted = _extract_json_objects(clean_content)
     parsed_calls: list[dict[str, Any]] = []
-    thoughts: list[str] = []
+    thoughts: list[str] = list(think_chunks)
     for obj in extracted:
         thought = str(obj.get("thought") or obj.get("reasoning") or "").strip()
         if thought:
@@ -189,7 +285,7 @@ def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], 
 
         action = str(obj.get("action") or obj.get("tool") or obj.get("name") or "").strip()
         if action.lower() in {"final", "answer", "done", "finish"}:
-            ans = str(obj.get("answer") or obj.get("response") or obj.get("output") or content).strip()
+            ans = str(obj.get("answer") or obj.get("response") or obj.get("output") or clean_content).strip()
             return "\n".join(thoughts), [], ans
         if action:
             coerced = _coerce_call_dict(obj)
@@ -203,14 +299,14 @@ def _parse_model_turn(resp: Dict[str, Any]) -> tuple[str, list[dict[str, Any]], 
         return "\n".join(thoughts), parsed_calls, None
 
     # Recover cleanly when a model starts a JSON tool call that gets truncated or malformed
-    if not extracted and "{" in content and re.search(r'"(?:action|tool|tool_calls)"\s*:', content):
+    if "{" in clean_content and re.search(r'"(?:action|tool|tool_calls)"\s*:', clean_content):
         return (
             "Model emitted malformed or truncated tool-call JSON; requesting valid retry.",
-            [{"name": "__parse_error__", "arguments": {"raw_preview": content[:240]}}],
+            [{"name": "__parse_error__", "arguments": {"raw_preview": clean_content[:240]}}],
             None,
         )
 
-    return "", [], content
+    return "\n".join(thoughts), [], clean_content
 
 
 def _default_sandbox() -> Any:

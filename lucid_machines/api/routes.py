@@ -3787,8 +3787,8 @@ if HAS_FASTAPI:
             model_alias = {
                 "openai": "gpt-4o-mini",
                 "anthropic": "claude-3-5-sonnet-latest",
-                "google": "gemini-3.8-flash",
-                "gemini": "gemini-3.8-flash",
+                "google": "gemini-2.5-flash",
+                "gemini": "gemini-2.5-flash",
             }.get(low_m, raw_m)
 
             chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, model_alias)
@@ -5493,7 +5493,8 @@ if HAS_FASTAPI:
             cached_free_bytes = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
             resident_layers = old_engine.resident_layers if old_engine is not None else all_layers[:currently_resident]
             current_bytes = sum(p.numel() * p.element_size() for layer in resident_layers for p in layer.parameters())
-            reserve_bytes = 2.5 * (1024**3)
+            total_layer_bytes = sum(p.numel() * p.element_size() for layer in all_layers for p in layer.parameters())
+            reserve_bytes = min(2.5 * (1024**3), max(256 * (1024**2), total_layer_bytes * 2))
             usable_bytes = max(0, int(free_bytes + cached_free_bytes + current_bytes - reserve_bytes))
             cumulative_bytes = 0
             max_fit = 0
@@ -9369,6 +9370,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Execute an autonomous AgentHarness reasoning & tool-use loop for a goal."""
         from lucid_machines.agents import AgentHarness
         from lucid_machines.api.server import _get_env
+        from lucid_machines.api.workspace_routes import workspace_manager
 
         allow_agent_writes = _get_env("ALLOW_AGENT_WRITES").strip().lower() in {"1", "true", "yes"}
         if req.allow_writes and not allow_agent_writes:
@@ -9382,7 +9384,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             )
         chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, req.model)
         harness = AgentHarness(
-            workspace=".",
+            workspace=workspace_manager.root,
             model=chosen_model,
             allow_shell=False,
             allow_writes=bool(req.allow_writes and allow_agent_writes),
@@ -9444,6 +9446,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Dispatch a parallel or sequential specialist team via MultiAgentOrchestrator."""
         from lucid_machines.agents import AgentHarness, MultiAgentOrchestrator
         from lucid_machines.api.server import _get_env
+        from lucid_machines.api.workspace_routes import workspace_manager
 
         allow_agent_writes = _get_env("ALLOW_AGENT_WRITES").strip().lower() in {"1", "true", "yes"}
         if req.allow_writes and not allow_agent_writes:
@@ -9457,7 +9460,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             )
         chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, req.model)
         harness = AgentHarness(
-            workspace=".",
+            workspace=workspace_manager.root,
             model=chosen_model,
             allow_shell=False,
             allow_writes=bool(req.allow_writes and allow_agent_writes),

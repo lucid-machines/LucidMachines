@@ -10419,7 +10419,8 @@ body {
   opacity: 0.9;
 }
 
-.ps-ide-question-bar {
+.ps-ide-question-bar,
+.ps-ide-plan-approval {
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -10427,6 +10428,21 @@ body {
   border-radius: 6px;
   background: var(--bg-surface);
   border: 1px solid var(--border-glow, var(--border-color));
+}
+
+.ps-ide-followup-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+}
+
+.ps-ide-user-turn-card {
+  border-left-color: var(--primary);
+  background: var(--bg-surface);
 }
 
 .ps-ide-approval-bar {

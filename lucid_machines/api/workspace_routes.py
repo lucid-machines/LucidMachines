@@ -537,6 +537,12 @@ if HAS_FASTAPI:
         reasoning_depth: Optional[str] = "auto"
         compact_char_budget: Optional[int] = Field(default=None, ge=400, le=200000)
         allowed_tools: Optional[List[str]] = None
+        session_id: Optional[str] = None
+        conversation_history: Optional[List[Dict[str, str]]] = None
+        interactive_checkpoints: bool = False
+
+    class AgentFollowupRequest(BaseModel):
+        message: str
 
     class AgentApprovalRequest(BaseModel):
         approved: bool
@@ -942,7 +948,15 @@ if HAS_FASTAPI:
     @workspace_router.post("/v1/agents/loop/stream")
     async def stream_agent_loop(req: AgentLoopStreamRequest) -> StreamingResponse:
         run_id = f"loop-{uuid.uuid4().hex[:10]}"
-        cancel_ev = workspace_manager.loop_manager.register_run(run_id, req.mode, req.goal)
+        session_id = req.session_id or f"sess-{uuid.uuid4().hex[:10]}"
+        cancel_ev = workspace_manager.loop_manager.register_run(
+            run_id, req.mode, req.goal, session_id=session_id
+        )
+        prior_history = (
+            req.conversation_history
+            if req.conversation_history is not None
+            else workspace_manager.loop_manager.get_session_history(session_id)
+        )
         chosen_model, local_completion = await asyncio.to_thread(_resolve_loop_backend, req.model)
         harness = AgentHarness(
             workspace=workspace_manager.root,
@@ -973,7 +987,7 @@ if HAS_FASTAPI:
                 loop_kwargs: dict[str, Any] = {}
                 if req.compact_char_budget is not None:
                     loop_kwargs["compact_char_budget"] = req.compact_char_budget
-                run_agent_loop(
+                result = run_agent_loop(
                     harness=harness,
                     goal=req.goal,
                     mode=req.mode,
@@ -986,8 +1000,16 @@ if HAS_FASTAPI:
                     approval_manager=workspace_manager.loop_manager.approvals,
                     supervisor=workspace_manager.loop_manager.supervisor,
                     allowed_tools=req.allowed_tools,
+                    conversation_history=prior_history,
+                    session_id=session_id,
+                    interactive_checkpoints=req.interactive_checkpoints,
+                    followup_drain=lambda: workspace_manager.loop_manager.drain_followups(run_id),
                     **loop_kwargs,
                 )
+                if isinstance(result, dict) and not result.get("cancelled") and result.get("answer"):
+                    workspace_manager.loop_manager.append_session_turn(
+                        session_id, req.goal, str(result.get("answer") or "")
+                    )
             finally:
                 workspace_manager.loop_manager.mark_finished(run_id)
                 loop.call_soon_threadsafe(queue.put_nowait, None)
@@ -1006,6 +1028,26 @@ if HAS_FASTAPI:
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @workspace_router.post("/v1/agents/loop/followup/{run_id}")
+    async def inject_agent_loop_followup(run_id: str, req: AgentFollowupRequest) -> Any:
+        ok = workspace_manager.loop_manager.inject_followup(run_id, req.message)
+        if not ok:
+            return _error_response(404, f"Active agent loop run_id not found or already finished: {run_id}")
+        return {"ok": True, "run_id": run_id, "queued": True}
+
+    @workspace_router.get("/v1/agents/loop/session/{session_id}")
+    async def get_agent_loop_session(session_id: str) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "messages": workspace_manager.loop_manager.get_session_history(session_id),
+        }
+
+    @workspace_router.delete("/v1/agents/loop/session/{session_id}")
+    async def clear_agent_loop_session(session_id: str) -> Dict[str, Any]:
+        cleared = workspace_manager.loop_manager.clear_session(session_id)
+        return {"ok": True, "session_id": session_id, "cleared": cleared}
 
     @workspace_router.post("/v1/agents/approve/{action_id}")
     async def approve_agent_action(action_id: str, req: AgentApprovalRequest) -> Any:

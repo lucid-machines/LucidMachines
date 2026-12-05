@@ -274,23 +274,24 @@ class TestStudioApiAndKcxCliOverhaul(unittest.TestCase):
             self.assertTrue(sk_d["deleted"])
 
             # 3. kcx agent --mode pev --output-format json offline deterministic termination
-            ag_res = _run_cli(
-                [
-                    "agent",
-                    "--workspace",
-                    str(ws),
-                    "--store-dir",
-                    str(store),
-                    "--mode",
-                    "pev",
-                    "--allowed-tools",
-                    "list_dir,read_file",
-                    "--output-format",
-                    "json",
-                    "-g",
-                    "Inspect files in workspace",
-                ]
-            )
+            with patch("lucid_machines.agents.providers.ProviderManager.pick_default_model", return_value=None):
+                ag_res = _run_cli(
+                    [
+                        "agent",
+                        "--workspace",
+                        str(ws),
+                        "--store-dir",
+                        str(store),
+                        "--mode",
+                        "pev",
+                        "--allowed-tools",
+                        "list_dir,read_file",
+                        "--output-format",
+                        "json",
+                        "-g",
+                        "Inspect files in workspace",
+                    ]
+                )
             self.assertEqual(ag_res["status"], "ok")
             self.assertTrue(ag_res["answer"])
 

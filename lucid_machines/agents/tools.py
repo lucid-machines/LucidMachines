@@ -96,8 +96,11 @@ class Tool:
 _ARG_ALIASES: dict[str, tuple[str, ...]] = {
     "path": ("file_path", "filepath", "filename", "file", "dir", "directory", "target"),
     "directory": ("dir", "path", "folder"),
-    "target_text": ("old_text", "old_string", "search", "find", "before"),
-    "replacement_text": ("new_text", "new_string", "replace", "after"),
+    "content": ("text", "code", "data", "body", "file_content", "contents"),
+    "start_line": ("start", "from_line", "line_start", "offset"),
+    "end_line": ("end", "to_line", "line_end"),
+    "target_text": ("old_text", "old_string", "old_content", "search", "search_text", "find", "before", "original"),
+    "replacement_text": ("new_text", "new_string", "new_content", "replace", "replace_text", "replacement", "after"),
     "pattern": ("query", "regex", "search", "term"),
     "command": ("cmd", "shell_command", "script"),
     "name_or_slug": ("slug", "skill", "name", "skill_name"),
@@ -489,23 +492,22 @@ def build_integrated_toolbelt(
     def tool_search_code(pattern: str, directory: str = ".", max_matches: int = 30) -> list[str]:
         ws = ws_state["root"]
         target = _resolve_workspace_path(ws, directory)
-        rx = re.compile(pattern)
+        try:
+            rx = re.compile(pattern)
+        except re.error:
+            rx = re.compile(re.escape(str(pattern)))
         skip_dirs = {".git", "__pycache__", "studio_env", "node_modules", ".pytest_cache", ".ruff_cache"}
+        searchable_exts = {
+            ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+            ".css", ".scss", ".html", ".htm", ".md", ".json", ".toml",
+            ".yaml", ".yml", ".txt", ".c", ".h", ".cpp", ".hpp", ".cu", ".cuh",
+            ".rs", ".go", ".sh", ".ps1", ".bat", ".sql", ".xml", ".cs", ".iss",
+        }
         hits: list[str] = []
         for root_dir, dirnames, filenames in os.walk(target):
             dirnames[:] = [d for d in dirnames if d not in skip_dirs]
             for fname in filenames:
-                if Path(fname).suffix.lower() not in {
-                    ".py",
-                    ".js",
-                    ".css",
-                    ".md",
-                    ".json",
-                    ".toml",
-                    ".yaml",
-                    ".yml",
-                    ".txt",
-                }:
+                if Path(fname).suffix.lower() not in searchable_exts:
                     continue
                 fpath = Path(root_dir) / fname
                 try:
@@ -543,7 +545,8 @@ def build_integrated_toolbelt(
             if _is_protected_workspace_path(ws, target):
                 raise PermissionError(f"Refusing to write to protected workspace path: {path}")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            with target.open("w", encoding="utf-8", newline="") as fh:
+                fh.write(content)
             rel = str(target.relative_to(ws)).replace("\\", "/")
             chash = _refresh_indexed_file(rel)
             return {"status": "ok", "path": rel, "bytes": len(content), "content_hash": chash}
@@ -567,11 +570,39 @@ def build_integrated_toolbelt(
                 raise PermissionError(f"Refusing to edit protected workspace path: {path}")
             if not target.is_file():
                 raise FileNotFoundError(f"File not found: {path}")
-            raw = target.read_text(encoding="utf-8")
-            if target_text not in raw:
-                raise ValueError("Target snippet does not match exact file text; read_file first.")
-            count = raw.count(target_text)
-            target.write_text(raw.replace(target_text, replacement_text), encoding="utf-8")
+            if not target_text:
+                raise ValueError("target_text cannot be empty.")
+            raw = target.read_bytes().decode("utf-8", errors="replace")
+            norm_raw = raw.replace("\r\n", "\n")
+            norm_target = target_text.replace("\r\n", "\n")
+            norm_repl = replacement_text.replace("\r\n", "\n")
+
+            if norm_target in norm_raw:
+                count = norm_raw.count(norm_target)
+                updated = norm_raw.replace(norm_target, norm_repl)
+            else:
+                # Line-trimmed unique block match fallback for minor indentation drift
+                raw_lines = norm_raw.splitlines(keepends=True)
+                tgt_lines = [ln.strip() for ln in norm_target.splitlines()]
+                n_t = len(tgt_lines)
+                matches_idx: list[int] = []
+                if n_t > 0 and n_t <= len(raw_lines):
+                    for i in range(len(raw_lines) - n_t + 1):
+                        if [raw_lines[i + j].strip() for j in range(n_t)] == tgt_lines:
+                            matches_idx.append(i)
+                if len(matches_idx) != 1:
+                    raise ValueError("Target snippet does not match exact file text; read_file first.")
+                start_i = matches_idx[0]
+                repl_block = norm_repl
+                if raw_lines[start_i + n_t - 1].endswith("\n") and not repl_block.endswith("\n"):
+                    repl_block += "\n"
+                updated = "".join(raw_lines[:start_i]) + repl_block + "".join(raw_lines[start_i + n_t :])
+                count = 1
+
+            if "\r\n" in raw:
+                updated = updated.replace("\n", "\r\n")
+            with target.open("w", encoding="utf-8", newline="") as fh:
+                fh.write(updated)
             rel = str(target.relative_to(ws)).replace("\\", "/")
             chash = _refresh_indexed_file(rel)
             return {"status": "ok", "path": rel, "replacements": count, "content_hash": chash}
