@@ -8,12 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
 from scripts.ingest_memory import main as ingest_main
+from scripts.train_junkie_v2 import main as train_v2_main
 
 
 class _SimpleEnc:
@@ -322,3 +324,86 @@ class TestEngramMemoryCPU(unittest.TestCase):
             self.assertTrue((mem_dir / "memory_meta.json").is_file())
             self.assertTrue((mem_dir / "cartridge.pt").is_file())
             self.assertFalse(any(p.suffix in {".jsonl", ".txt"} for p in tmp_dir.rglob("*")))
+
+    def test_train_junkie_v2_mid_run_fluency_shift_to_predictive_ingestion(self) -> None:
+        torch.manual_seed(66)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "tiny_v2.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "model_name": "tiny-v2-fluency-test",
+                        "hidden_dim": 64,
+                        "num_heads": 2,
+                        "head_dim": 32,
+                        "num_prelude_layers": 1,
+                        "num_loop_layers": 2,
+                        "num_coda_layers": 1,
+                        "num_experts": 4,
+                        "num_plastic_experts": 1,
+                        "top_k_experts": 2,
+                        "expert_hidden_multiplier": 2,
+                        "default_loops": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bin_path = tmp_dir / "train_u16.bin"
+            np.random.default_rng(66).integers(10, 30000, size=1024, dtype=np.uint16).tofile(bin_path)
+            ckpt_dir = tmp_dir / "ckpt"
+
+            train_v2_main(
+                [
+                    "--preset",
+                    str(cfg_path),
+                    "--checkpoint_dir",
+                    str(ckpt_dir),
+                    "--fineweb_bin",
+                    str(bin_path),
+                    "--total_steps",
+                    "4",
+                    "--batch_size",
+                    "2",
+                    "--grad_accum_steps",
+                    "1",
+                    "--seq_len",
+                    "32",
+                    "--fixed_loops",
+                    "2",
+                    "--programmatic_ratio",
+                    "0.0",
+                    "--eval_every",
+                    "2",
+                    "--eval_batches",
+                    "1",
+                    "--save_every",
+                    "2",
+                    "--milestone_every",
+                    "0",
+                    "--sleep_every",
+                    "0",
+                    "--log_every",
+                    "1",
+                    "--precision",
+                    "bf16",
+                    "--grad_checkpoint_mode",
+                    "none",
+                    "--auto_predictive_ingest",
+                    "--predictive_ingest_start_step",
+                    "2",
+                    "--predictive_surprise_threshold",
+                    "10.0",
+                    "--device",
+                    "cpu",
+                ]
+            )
+
+            telem = json.loads((ckpt_dir / "telemetry.json").read_text(encoding="utf-8"))
+            self.assertEqual(telem["training_mode"], "predictive_ingestion")
+            self.assertEqual(telem["fluency_triggered_step"], 2)
+            self.assertGreater(telem["ingested_tokens_no_grad"], 0)
+            self.assertGreater(telem["engram_count"], 0)
+            self.assertGreater(telem["predictive_skipped_micros"], 0)
+            self.assertTrue((ckpt_dir / "memory_pack" / "memory_meta.json").is_file())
+            self.assertTrue((ckpt_dir / "memory_pack" / "cartridge.pt").is_file())

@@ -519,6 +519,60 @@ class HashEngramMemory:
             "cartridge_bytes": cartridge.size_bytes() if cartridge is not None else 0,
         }
 
+    def ingest_from_forward_output(
+        self,
+        input_ids: torch.Tensor,
+        out: Any,
+        *,
+        source: str = "live_stream",
+        force_episodic: bool = False,
+    ) -> dict[str, int]:
+        """Write Tier 1 hash engrams and Tier 3 episodic entries directly from an existing forward pass."""
+        conv_h = getattr(out, "converged_hidden", None)
+        if conv_h is None:
+            return {"engrams_written": 0, "episodic_written": 0}
+        prelude_h = getattr(out, "prelude_hidden", None)
+        if prelude_h is None:
+            prelude_h = conv_h
+        surp = float(getattr(out, "mean_surprise", 0.0))
+
+        comp_all = self.compress(conv_h)  # [B, T, R] float16
+        ids_cpu = input_ids.detach().cpu().tolist()
+        pre_f = prelude_h.detach().float()
+        conv_f = conv_h.detach().float()
+        want_ep = bool(force_episodic or surp >= self.write_surprise_threshold)
+
+        engrams_written = 0
+        episodic_written = 0
+        for b_idx, row in enumerate(ids_cpu):
+            t_len = len(row)
+            for n in self.ngram_sizes:
+                if t_len < n:
+                    continue
+                for t_idx in range(n - 1, t_len):
+                    key = self._hash_ngram(row[t_idx - n + 1 : t_idx + 1], n)
+                    next_tok = row[t_idx + 1] if (t_idx + 1) < t_len else -1
+                    self._write_engram(key, comp_all[b_idx, t_idx], surp, next_tok=next_tok)
+                    engrams_written += 1
+
+            if want_ep and t_len > 0:
+                key_vec = (0.5 * pre_f[b_idx] + 0.5 * conv_f[b_idx]).mean(dim=0, keepdim=True)
+                val_vec = conv_f[b_idx].mean(dim=0, keepdim=True)
+                k_comp = self.compress(key_vec)[0]
+                v_comp = self.compress(val_vec)[0]
+                self.record_episodic(
+                    key_comp=k_comp,
+                    val_comp=v_comp,
+                    token_ids=row,
+                    surprise=surp,
+                    verified=False,
+                    lesson_kind="fact",
+                    source=source,
+                )
+                episodic_written += 1
+
+        return {"engrams_written": engrams_written, "episodic_written": episodic_written}
+
     @torch.no_grad()
     def ingest_text(
         self,

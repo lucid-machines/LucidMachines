@@ -35,6 +35,7 @@ if str(REPO_ROOT) not in sys.path:
 from lucid_machines.data import load_tokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
     JunkieV2Transformer,
@@ -796,6 +797,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no_grad_checkpoint", action="store_true")
     p.add_argument("--auto_resume", action="store_true")
     p.add_argument("--init_from", type=Path, default=None, help="Warm-start model weights from a pre-trained or upcycled .pt checkpoint")
+    p.add_argument("--auto_predictive_ingest", action="store_true", help="Shift from pretraining to 1-pass predictive token ingestion once fluent")
+    p.add_argument("--fluency_ppl_threshold", type=float, default=25.0, help="Holdout eval PPL threshold triggering predictive ingestion")
+    p.add_argument("--predictive_ingest_start_step", type=int, default=None, help="Optional explicit step to trigger predictive ingestion")
+    p.add_argument("--predictive_surprise_threshold", type=float, default=0.12, help="Surprise threshold above which predictive ingestion runs selective backprop")
+    p.add_argument("--predictive_memory_alpha", type=float, default=0.12, help="Residual fusion scale during predictive ingestion")
+    p.add_argument("--predictive_memory_dir", type=Path, default=None, help="Directory for persistent HashEngramMemory + cartridge during predictive ingestion")
+    p.add_argument("--predictive_plastic_only", action="store_true", help="During selective high-surprise backprop, update only plastic experts")
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--log_file", type=Path, default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -960,6 +968,11 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         sleep_cycles = 0
         last_eval: dict[str, float] = {}
         last_sample = ""
+        training_mode = "pretrain"
+        fluency_triggered_step: Optional[int] = None
+        ingested_tokens_no_grad = 0
+        predictive_skipped_micros = 0
+        predictive_bwd_micros = 0
 
         latest_path = ckpt_dir / "latest.pt"
         if args.auto_resume and latest_path.is_file():
@@ -976,12 +989,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             tokens_seen = int(ckpt.get("tokens_seen", 0))
             best_eval_loss = float(ckpt.get("best_eval_loss", float("inf")))
             sleep_cycles = int(ckpt.get("sleep_cycles", 0))
+            training_mode = str(ckpt.get("training_mode", "pretrain"))
+            fluency_triggered_step = ckpt.get("fluency_triggered_step")
+            ingested_tokens_no_grad = int(ckpt.get("ingested_tokens_no_grad", 0))
+            predictive_skipped_micros = int(ckpt.get("predictive_skipped_micros", 0))
+            predictive_bwd_micros = int(ckpt.get("predictive_bwd_micros", 0))
             if "py_rng" in ckpt:
                 random.setstate(ckpt["py_rng"])
             if "np_rng" in ckpt:
                 np.random.set_state(ckpt["np_rng"])
             logger.log(
-                f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}"
+                f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}, mode={training_mode}"
             )
         elif args.init_from is not None:
             init_path = Path(args.init_from)
@@ -996,6 +1014,31 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 f"Warm-started cleanly from {init_path} (prior tokens_seen={tokens_seen:,}, fresh optimizer at step=0)"
             )
 
+        mem_dir = Path(args.predictive_memory_dir) if args.predictive_memory_dir is not None else (ckpt_dir / "memory_pack")
+        engram_memory: Optional[HashEngramMemory] = None
+        memory_cartridge: Optional[DeltaNetMemoryCartridge] = None
+        if args.auto_predictive_ingest or training_mode == "predictive_ingestion":
+            if (mem_dir / "memory_meta.json").is_file():
+                engram_memory = HashEngramMemory.load(mem_dir)
+            else:
+                engram_memory = HashEngramMemory(
+                    hidden_dim=model.hidden_dim,
+                    rank=min(64, model.hidden_dim),
+                    write_surprise_threshold=float(args.predictive_surprise_threshold),
+                    recall_surprise_threshold=min(0.08, float(args.predictive_surprise_threshold)),
+                )
+            cart_file = mem_dir / "cartridge.pt"
+            if cart_file.is_file():
+                memory_cartridge = DeltaNetMemoryCartridge.load(cart_file)
+            else:
+                memory_cartridge = DeltaNetMemoryCartridge(
+                    preset=args.preset,
+                    hidden_dim=model.hidden_dim,
+                    num_heads=model.num_heads,
+                    head_dim=model.head_dim,
+                    use_delta_rule=True,
+                )
+
         logger.log(
             f"Junkie v2 Run | preset={args.preset} device={device} "
             f"params={tot_p/1e6:.2f}M (active={act_p/1e6:.2f}M) "
@@ -1006,7 +1049,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         logger.log(
             f"[Acceleration Stack] Precision={eff_prec} ({prec_desc}) | ChunkedCE={bool(args.use_chunked_ce)} | "
             f"GradCkpt={eff_ckpt_mode} | TriangularCore={bool(args.use_triangular_core)} | Muon=True | "
-            f"Streaming={streaming_engine is not None} | Compile={compiled_loop}"
+            f"Streaming={streaming_engine is not None} | Compile={compiled_loop} | "
+            f"AutoPredictiveIngest={bool(args.auto_predictive_ingest)} (ppl<={args.fluency_ppl_threshold:.1f}, surp_thr={args.predictive_surprise_threshold:.2f})"
         )
 
         loop_rng = random.Random(args.seed + start_step)
@@ -1023,6 +1067,11 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "tokens_seen": tokens_seen,
                 "best_eval_loss": best_eval_loss,
                 "sleep_cycles": sleep_cycles,
+                "training_mode": training_mode,
+                "fluency_triggered_step": fluency_triggered_step,
+                "ingested_tokens_no_grad": ingested_tokens_no_grad,
+                "predictive_skipped_micros": predictive_skipped_micros,
+                "predictive_bwd_micros": predictive_bwd_micros,
                 "preset": args.preset,
                 "model_config": model_cfg,
                 "model_state_dict": model.state_dict(),
@@ -1032,9 +1081,25 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "saved_at": _now_iso(),
             }
             _atomic_torch_save(payload, path)
+            if engram_memory is not None and training_mode == "predictive_ingestion":
+                engram_memory.save(mem_dir)
+                if memory_cartridge is not None:
+                    memory_cartridge.save(mem_dir / "cartridge.pt")
 
         model.train()
         for step in range(start_step + 1, args.total_steps + 1):
+            if (
+                args.auto_predictive_ingest
+                and training_mode != "predictive_ingestion"
+                and args.predictive_ingest_start_step is not None
+                and step >= int(args.predictive_ingest_start_step)
+            ):
+                training_mode = "predictive_ingestion"
+                fluency_triggered_step = step
+                logger.log(
+                    f"[Fluency Gate @ step {step}] Shifted mode -> predictive_ingestion (start_step={args.predictive_ingest_start_step})"
+                )
+
             step_t0 = time.perf_counter()
             current_lr = _cosine_lr(step, args.total_steps, args.lr, args.warmup_steps)
             optimizer.set_lr(current_lr)
@@ -1049,6 +1114,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             accum_surp = 0.0
             accum_delta = 0.0
             valid_micros = 0
+            telemetry_micros = 0
+            skipped_this_step = 0
             step_tokens = 0
             aborted_nonfinite = False
 
@@ -1059,56 +1126,115 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 else:
                     x, y = fineweb_sampler.sample_train_batch(args.batch_size, device)
 
-                with precision_ctx_fn():
-                    out = model(
-                        x,
-                        num_loops=num_loops,
-                        adaptive_halt=False,
-                        return_dict=True,
-                        update_stats=True,
-                        compute_jev_loss=True,
-                        surprise_bonus=0.10 if use_prog else 0.0,
-                        targets=y,
-                        use_chunked_ce=bool(args.use_chunked_ce),
-                    )
-                    ce_loss = (
-                        out.lm_loss
-                        if out.lm_loss is not None
-                        else F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
-                    )
-                    jev_loss = out.jev_loss if out.jev_loss is not None else torch.zeros((), device=device)
-                    total_loss = (ce_loss + float(args.jev_weight) * jev_loss) / float(max(1, args.grad_accum_steps))
+                if training_mode == "predictive_ingestion" and not use_prog and engram_memory is not None:
+                    was_tr = model.training
+                    model.eval()
+                    with torch.no_grad(), precision_ctx_fn():
+                        probe_out = model(
+                            x,
+                            num_loops=num_loops,
+                            adaptive_halt=False,
+                            return_dict=True,
+                            update_stats=False,
+                            compute_jev_loss=True,
+                            collect_loop_hiddens=True,
+                            targets=y,
+                            use_chunked_ce=bool(args.use_chunked_ce),
+                            memory=engram_memory,
+                            memory_cartridge=memory_cartridge,
+                            update_cartridge=(memory_cartridge is not None),
+                            memory_alpha=float(args.predictive_memory_alpha),
+                        )
+                    model.train(was_tr)
+                    engram_memory.ingest_from_forward_output(x, probe_out, source="live_shard", force_episodic=False)
+                    if memory_cartridge is not None:
+                        memory_cartridge.tokens_ingested += int(x.numel())
+                    probe_surp = float(probe_out.mean_surprise)
+                    if probe_surp < float(args.predictive_surprise_threshold):
+                        p_ce = float(probe_out.lm_loss.detach().item()) if probe_out.lm_loss is not None else 0.0
+                        p_jev = float(probe_out.jev_loss.detach().item()) if probe_out.jev_loss is not None else 0.0
+                        if not (math.isfinite(p_ce) and math.isfinite(p_jev)):
+                            aborted_nonfinite = True
+                            break
+                        accum_ce += p_ce
+                        accum_jev += p_jev
+                        accum_surp += probe_surp
+                        accum_delta += float(probe_out.state_deltas[-1]) if probe_out.state_deltas else 0.0
+                        telemetry_micros += 1
+                        skipped_this_step += 1
+                        predictive_skipped_micros += 1
+                        ingested_tokens_no_grad += int(x.numel())
+                        step_tokens += int(x.numel())
+                        continue
 
-                if not torch.isfinite(total_loss):
-                    aborted_nonfinite = True
-                    break
+                use_mem_bwd = training_mode == "predictive_ingestion" and engram_memory is not None
+                if use_mem_bwd and args.predictive_plastic_only:
+                    model.enter_plasticity_mode()
+                try:
+                    with precision_ctx_fn():
+                        out = model(
+                            x,
+                            num_loops=num_loops,
+                            adaptive_halt=False,
+                            return_dict=True,
+                            update_stats=True,
+                            compute_jev_loss=True,
+                            surprise_bonus=0.10 if use_prog else 0.0,
+                            targets=y,
+                            use_chunked_ce=bool(args.use_chunked_ce),
+                            memory=engram_memory if use_mem_bwd else None,
+                            memory_cartridge=memory_cartridge if use_mem_bwd else None,
+                            update_cartridge=False,
+                            memory_alpha=float(args.predictive_memory_alpha),
+                        )
+                        ce_loss = (
+                            out.lm_loss
+                            if out.lm_loss is not None
+                            else F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
+                        )
+                        jev_loss = out.jev_loss if out.jev_loss is not None else torch.zeros((), device=device)
+                        total_loss = (ce_loss + float(args.jev_weight) * jev_loss) / float(max(1, args.grad_accum_steps))
 
-                total_loss.backward()
+                    if not torch.isfinite(total_loss):
+                        aborted_nonfinite = True
+                        break
+
+                    total_loss.backward()
+                finally:
+                    if use_mem_bwd and args.predictive_plastic_only:
+                        model.exit_plasticity_mode()
+
+                if use_mem_bwd:
+                    predictive_bwd_micros += 1
                 accum_ce += float(ce_loss.detach().item())
                 accum_jev += float(jev_loss.detach().item())
                 accum_surp += float(out.mean_surprise)
                 accum_delta += float(out.state_deltas[-1]) if out.state_deltas else 0.0
                 valid_micros += 1
+                telemetry_micros += 1
                 step_tokens += int(x.numel())
 
-            if aborted_nonfinite or valid_micros == 0:
+            if aborted_nonfinite or (valid_micros == 0 and skipped_this_step == 0):
                 optimizer.zero_grad()
                 logger.log(f"[WARN] Non-finite loss encountered at step {step}; skipped update.")
                 continue
 
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
-            if not math.isfinite(grad_norm):
-                optimizer.zero_grad()
-                logger.log(f"[WARN] Non-finite grad_norm={grad_norm} at step {step}; skipped update.")
-                continue
+            if valid_micros > 0:
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+                if not math.isfinite(grad_norm):
+                    optimizer.zero_grad()
+                    logger.log(f"[WARN] Non-finite grad_norm={grad_norm} at step {step}; skipped update.")
+                    continue
+                mean_surp = accum_surp / max(1, telemetry_micros)
+                optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
+                optimizer.step()
+            else:
+                grad_norm = 0.0
+                mean_surp = accum_surp / max(1, telemetry_micros)
 
-            mean_ce = accum_ce / valid_micros
-            mean_jev = accum_jev / valid_micros
-            mean_surp = accum_surp / valid_micros
-            mean_delta = accum_delta / valid_micros
-
-            optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
-            optimizer.step()
+            mean_ce = accum_ce / max(1, telemetry_micros)
+            mean_jev = accum_jev / max(1, telemetry_micros)
+            mean_delta = accum_delta / max(1, telemetry_micros)
             tokens_seen += step_tokens
 
             dt_step = max(1e-4, time.perf_counter() - step_t0)
@@ -1147,8 +1273,20 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 if last_eval["eval_loss"] < best_eval_loss:
                     best_eval_loss = last_eval["eval_loss"]
                     _save_ckpt(ckpt_dir / "best.pt", step)
+                if (
+                    args.auto_predictive_ingest
+                    and training_mode != "predictive_ingestion"
+                    and last_eval["eval_ppl"] <= float(args.fluency_ppl_threshold)
+                ):
+                    training_mode = "predictive_ingestion"
+                    fluency_triggered_step = step
+                    logger.log(
+                        f"[Fluency Gate @ step {step}] eval_ppl={last_eval['eval_ppl']:.2f} <= {args.fluency_ppl_threshold:.2f} -> shifted mode to predictive_ingestion!"
+                    )
 
             if args.sleep_every > 0 and step % args.sleep_every == 0:
+                if engram_memory is not None and training_mode == "predictive_ingestion":
+                    engram_memory.export_for_sleep_consolidation(replay_buffer, tokenizer=tokenizer, min_recalls=1)
                 run_sleep_cycle(
                     step=step,
                     model=model,
@@ -1175,6 +1313,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
             rem_tokens = max(0, (args.total_steps - step) * args.batch_size * args.grad_accum_steps * args.seq_len)
             eta_hours = (rem_tokens / max(1.0, ema_tok_s)) / 3600.0
+            mem_stats = engram_memory.stats() if engram_memory is not None else {}
             rec = {
                 "timestamp": _now_iso(),
                 "step": step,
@@ -1182,6 +1321,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "progress_pct": round(100.0 * step / max(1, args.total_steps), 2),
                 "tokens_seen": tokens_seen,
                 "loops": num_loops,
+                "training_mode": training_mode,
+                "fluency_triggered_step": fluency_triggered_step,
+                "ingested_tokens_no_grad": ingested_tokens_no_grad,
+                "engram_count": int(mem_stats.get("num_engrams", 0)),
+                "episodic_count": int(mem_stats.get("num_episodic", 0)),
+                "predictive_skipped_micros": predictive_skipped_micros,
+                "predictive_bwd_micros": predictive_bwd_micros,
                 "lm_loss": round(mean_ce, 4),
                 "jev_loss": round(mean_jev, 4),
                 "mean_surprise": round(mean_surp, 5),

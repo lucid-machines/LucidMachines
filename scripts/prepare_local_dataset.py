@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
-import importlib.util
 import json
 import os
 import queue
@@ -23,8 +21,7 @@ def _ensure_hf_env() -> str | None:
     """Ensure HF Hub timeouts and HF_TOKEN (env or .env) are loaded before opening streams."""
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
-    if importlib.util.find_spec("hf_transfer") is not None:
-        os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
     if token:
         return token
@@ -178,31 +175,15 @@ class _AsyncStreamPool:
         self._stop_event = threading.Event()
         self._any_ready = threading.Event()
         self._slots: list[_StreamSlot] = []
+        if not self.stream_specs:
+            raise RuntimeError(f"Empty stream mix for preset {preset!r}")
 
-        def _open_one(spec: tuple[str, str | None, float]):
-            repo, cfg, wt = spec
-            it = factory(repo, cfg)
-            first_doc = next(it)
-            return repo, cfg, float(wt), first_doc, it
-
-        opened: list[tuple[str, str | None, float, dict, Iterator[dict]]] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(self.stream_specs))) as ex:
-            futs = [(spec, ex.submit(_open_one, spec)) for spec in self.stream_specs]
-            for (repo, cfg, _wt), fut in futs:
-                try:
-                    opened.append(fut.result())
-                except Exception as exc:
-                    print(f"⚠️ Skipping unavailable stream {repo} ({cfg}): {exc}", flush=True)
-
-        if not opened:
-            raise RuntimeError(f"All streams for preset {preset!r} failed to initialize")
-
-        for repo, cfg, wt, first_doc, rest_it in opened:
+        for repo, cfg, wt in self.stream_specs:
             slot = _StreamSlot(repo, cfg, wt, queue_depth=queue_depth)
             self._slots.append(slot)
             t = threading.Thread(
                 target=self._producer_loop,
-                args=(slot, first_doc, rest_it),
+                args=(slot,),
                 daemon=True,
                 name=f"hf-prefetch-{repo.split('/')[-1]}",
             )
@@ -219,15 +200,27 @@ class _AsyncStreamPool:
                 continue
         return False
 
-    def _producer_loop(self, slot: _StreamSlot, first_doc: dict, rest_it: Iterator[dict]) -> None:
-        def _chained():
-            yield first_doc
-            yield from rest_it
-
-        it: Iterator[dict] = _chained()
+    def _producer_loop(self, slot: _StreamSlot) -> None:
+        it: Iterator[dict] | None = None
         consecutive_errors = 0
         try:
             while not self._stop_event.is_set():
+                if it is None:
+                    try:
+                        it = self._factory(slot.repo, slot.cfg)
+                        consecutive_errors = 0
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        print(
+                            f"⚠️ Stream {slot.repo} ({slot.cfg}) connect error ({consecutive_errors}/{self._max_errors}): {exc}",
+                            flush=True,
+                        )
+                        if consecutive_errors >= self._max_errors:
+                            print(f"⚠️ Dropping unavailable stream {slot.repo} ({slot.cfg})", flush=True)
+                            break
+                        self._stop_event.wait(min(5.0, 0.5 * consecutive_errors))
+                        continue
+
                 docs_batch: list[str] = []
                 exhausted = False
                 failed_exc: Exception | None = None
@@ -252,18 +245,7 @@ class _AsyncStreamPool:
                         return
 
                 if exhausted:
-                    try:
-                        it = self._factory(slot.repo, slot.cfg)
-                        consecutive_errors = 0
-                    except Exception as exc:
-                        consecutive_errors += 1
-                        print(
-                            f"⚠️ Stream {slot.repo} ({slot.cfg}) reopen error ({consecutive_errors}/{self._max_errors}): {exc}",
-                            flush=True,
-                        )
-                        if consecutive_errors >= self._max_errors:
-                            break
-                        self._stop_event.wait(min(5.0, 0.5 * consecutive_errors))
+                    it = None
                 elif failed_exc is not None:
                     consecutive_errors += 1
                     print(
@@ -273,11 +255,8 @@ class _AsyncStreamPool:
                     if consecutive_errors >= self._max_errors:
                         print(f"⚠️ Dropping failed stream {slot.repo} ({slot.cfg})", flush=True)
                         break
+                    it = None
                     self._stop_event.wait(min(5.0, 0.5 * consecutive_errors))
-                    try:
-                        it = self._factory(slot.repo, slot.cfg)
-                    except Exception:
-                        pass
         finally:
             slot.alive = False
             self._any_ready.set()
