@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 import torch
 import torch.nn as nn
@@ -603,3 +602,37 @@ class JunkieV2Transformer(nn.Module):
             inactive_per_layer = inactive_experts * per_exp
         active = total - (inactive_per_layer * len(self.loop_core))
         return int(total), int(active)
+
+
+def adapt_state_dict_for_model(
+    src_state: Mapping[str, torch.Tensor],
+    model: nn.Module,
+) -> dict[str, torch.Tensor]:
+    """Adapt Junkie v2 state_dict keys and dtypes across Linear / FP8Linear / FP4Linear variants."""
+    target_sd = model.state_dict()
+    adapted: dict[str, torch.Tensor] = {}
+
+    for raw_k, tensor in src_state.items():
+        k = raw_k.removeprefix("_orig_mod.")
+        dst_key: Optional[str] = None
+        if k in target_sd:
+            dst_key = k
+        elif k.endswith((".weight", ".bias")):
+            stem, leaf = k.rsplit(".", 1)
+            cand_to_fp4 = f"{stem}.linear.{leaf}"
+            if cand_to_fp4 in target_sd:
+                dst_key = cand_to_fp4
+            elif stem.endswith(".linear"):
+                cand_from_fp4 = f"{stem[:-len('.linear')]}.{leaf}"
+                if cand_from_fp4 in target_sd:
+                    dst_key = cand_from_fp4
+
+        if dst_key is None:
+            continue
+        target_t = target_sd[dst_key]
+        out_t = tensor.detach()
+        if out_t.dtype != target_t.dtype:
+            out_t = out_t.to(dtype=target_t.dtype)
+        adapted[dst_key] = out_t
+
+    return adapted

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -30,6 +31,13 @@ CURRICULUM_MIX_PRESETS: dict[str, list[tuple[str, str | None, float]]] = {
         ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.25),
         ("HuggingFaceTB/finemath", "finemath-4plus", 0.25),
     ],
+    "junkie_agentic": [
+        ("HuggingFaceTB/smoltalk", "all", 0.35),
+        ("HuggingFaceTB/smollm-corpus", "python-edu", 0.25),
+        ("HuggingFaceTB/finemath", "finemath-4plus", 0.20),
+        ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
+        ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.05),
+    ],
 }
 
 
@@ -43,12 +51,17 @@ def parse_dataset_mix(mix_spec: str) -> list[tuple[str, str | None, float]]:
         part = raw_part.strip()
         if not part:
             continue
-        fields = [f.strip() for f in part.split(":")]
+        drive = ""
+        rest = part
+        if re.match(r"^[A-Za-z]:[/\\]", part):
+            drive = part[:2]
+            rest = part[2:]
+        fields = [f.strip() for f in rest.split(":")]
         if len(fields) == 2:
-            repo, weight_s = fields
+            repo, weight_s = f"{drive}{fields[0]}", fields[1]
             cfg = None
         elif len(fields) == 3:
-            repo, cfg, weight_s = fields
+            repo, cfg, weight_s = f"{drive}{fields[0]}", fields[1], fields[2]
             cfg = cfg or None
         else:
             raise ValueError(
@@ -81,9 +94,22 @@ def _extract_sample_text(sample: object) -> str:
                 if not isinstance(turn, dict):
                     continue
                 role = str(turn.get("role") or turn.get("from") or "user").strip().lower()
+                thought = str(turn.get("reasoning") or turn.get("thought") or "").strip()
+                tool_calls = turn.get("tool_calls")
                 body = str(turn.get("content") or turn.get("value") or "").strip()
+                parts: list[str] = []
+                if thought:
+                    parts.append(f"<thought>\n{thought}\n</thought>")
+                if isinstance(tool_calls, list) and tool_calls:
+                    for tc in tool_calls:
+                        parts.append(f"<tool_call>\n{tc}\n</tool_call>")
+                elif isinstance(tool_calls, str) and tool_calls.strip():
+                    parts.append(f"<tool_call>\n{tool_calls.strip()}\n</tool_call>")
                 if body:
-                    lines.append(f"<{role}>\n{body}\n</{role}>")
+                    parts.append(body)
+                if parts:
+                    joined = "\n".join(parts)
+                    lines.append(f"<{role}>\n{joined}\n</{role}>")
             if lines:
                 return "\n".join(lines)
     if sample.get("instruction"):
@@ -100,6 +126,26 @@ def _extract_sample_text(sample: object) -> str:
         p = str(sample.get("prompt", "")).strip()
         c = str(sample.get("completion") or sample.get("response") or "").strip()
         return f"{p}\n{c}".strip() if c else p
+    if any(k in sample for k in ("thought", "tool_call", "tool_result", "final_answer", "action", "observation")):
+        traj_parts: list[str] = []
+        if sample.get("task") or sample.get("goal"):
+            goal = str(sample.get("task") or sample.get("goal")).strip()
+            if goal:
+                traj_parts.append(f"<user>\n{goal}\n</user>")
+        thought = str(sample.get("thought") or "").strip()
+        if thought:
+            traj_parts.append(f"<thought>\n{thought}\n</thought>")
+        tc = sample.get("tool_call") or sample.get("action")
+        if tc is not None and str(tc).strip():
+            traj_parts.append(f"<tool_call>\n{str(tc).strip()}\n</tool_call>")
+        tr = sample.get("tool_result") or sample.get("observation")
+        if tr is not None and str(tr).strip():
+            traj_parts.append(f"<tool_result>\n{str(tr).strip()}\n</tool_result>")
+        fa = sample.get("final_answer") or sample.get("answer") or sample.get("final")
+        if fa is not None and str(fa).strip():
+            traj_parts.append(f"<final>\n{str(fa).strip()}\n</final>")
+        if traj_parts:
+            return "\n".join(traj_parts)
     return ""
 
 

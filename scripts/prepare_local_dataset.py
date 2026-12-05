@@ -8,6 +8,7 @@ import os
 import random
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -21,8 +22,15 @@ DEFAULT_PRESET_TOKENS: dict[str, int] = {
     "junkie_stage1": 20_000_000_000,
     "junkie_stage2": 2_000_000_000,
     "junkie_tool_sft": 500_000_000,
+    "junkie_agentic": 1_000_000_000,
 }
 DEFAULT_SHARD_TOKENS: int = 100_000_000
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 def _resolve_sep_token_id(tokenizer) -> int:
@@ -43,6 +51,29 @@ def _encode_texts(tokenizer, texts: list[str]) -> list[list[int]]:
 
 
 def _default_stream_factory(repo: str, cfg: str | None) -> Iterator[dict]:
+    local_path = Path(repo)
+    if local_path.is_file():
+        def _local_iter() -> Iterator[dict]:
+            ext = local_path.suffix.lower()
+            with open(local_path, "r", encoding="utf-8", errors="replace") as fp:
+                for raw in fp:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    if ext in (".jsonl", ".json"):
+                        try:
+                            obj = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(obj, dict):
+                            yield obj
+                        elif isinstance(obj, str) and obj.strip():
+                            yield {"text": obj}
+                    else:
+                        yield {"text": line}
+
+        return _local_iter()
+
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
     ds = load_dataset(
         repo,
@@ -183,6 +214,8 @@ def prepare_dataset(
     sharded: bool = False,
     shard_tokens: int = DEFAULT_SHARD_TOKENS,
     max_new_shards: int | None = None,
+    max_shards_on_disk: int | None = None,
+    max_disk_gb: float | None = None,
     stream_factory: Callable[[str, str | None], Iterator[dict]] | None = None,
     tokenizer=None,
 ) -> dict:
@@ -253,21 +286,44 @@ def prepare_dataset(
     shard_dir = out_dir / safe_name
     shard_dir.mkdir(parents=True, exist_ok=True)
     meta_path = shard_dir / "meta.json"
+    manifest_path = shard_dir / "manifest.json"
     eff_shard = max(1, int(shard_tokens))
     num_shards = max(1, (int(target_tokens) + eff_shard - 1) // eff_shard)
     shard_targets = [
         min(eff_shard, int(target_tokens) - idx * eff_shard) for idx in range(num_shards)
     ]
 
+    effective_max_shards: int | None = None
+    if max_shards_on_disk is not None:
+        effective_max_shards = max(1, int(max_shards_on_disk))
+    if max_disk_gb is not None and float(max_disk_gb) > 0.0:
+        disk_cap = max(1, int((float(max_disk_gb) * (1024**3)) // max(1, eff_shard * 2)))
+        effective_max_shards = disk_cap if effective_max_shards is None else min(effective_max_shards, disk_cap)
+
+    pruned_shards: list[str] = []
+    pruned_tokens = 0
     if force:
         for old_shard in shard_dir.glob("shard_*.bin*"):
             old_shard.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
+    elif manifest_path.is_file():
+        try:
+            prev_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pruned_shards = [str(s) for s in prev_manifest.get("pruned_shards", [])]
+            pruned_tokens = int(prev_manifest.get("pruned_tokens", 0))
+        except Exception:
+            pruned_shards = []
+            pruned_tokens = 0
 
+    pruned_set = set(pruned_shards)
     missing: list[tuple[int, Path, int]] = []
-    ready_tokens = 0
+    ready_tokens = pruned_tokens
     completed_shards = 0
     for idx, s_target in enumerate(shard_targets):
         s_path = shard_dir / f"shard_{idx:04d}.bin"
+        if s_path.name in pruned_set:
+            completed_shards += 1
+            continue
         if not force and cache_dir is not None and not s_path.is_file():
             c_shard = Path(cache_dir) / safe_name / s_path.name
             if c_shard.is_file() and (c_shard.stat().st_size // 2) >= s_target:
@@ -279,6 +335,7 @@ def prepare_dataset(
             missing.append((idx, s_path, s_target))
 
     if not missing:
+        active_names = sorted(p.name for p in shard_dir.glob("shard_*.bin") if p.is_file() and p.stat().st_size > 0)
         print(f"✅ All {num_shards} shards already ready in {shard_dir} ({ready_tokens:,} tokens)", flush=True)
         return {
             "preset": preset,
@@ -287,6 +344,9 @@ def prepare_dataset(
             "tokens": ready_tokens,
             "completed_shards": completed_shards,
             "total_shards": num_shards,
+            "active_shards": active_names,
+            "pruned_shards": pruned_shards,
+            "manifest_path": str(manifest_path),
             "cached": True,
         }
 
@@ -320,9 +380,32 @@ def prepare_dataset(
         ready_tokens += written_s
         completed_shards += 1
         new_written += 1
+
+        if effective_max_shards is not None:
+            existing = sorted(p for p in shard_dir.glob("shard_*.bin") if p.is_file())
+            while len(existing) > effective_max_shards:
+                victim = existing[1] if (len(existing) > 2 and existing[0].name == "shard_0000.bin") else existing[0]
+                if victim == s_path:
+                    alt = next((p for p in existing if p != s_path), None)
+                    if alt is None:
+                        break
+                    victim = alt
+                try:
+                    v_toks = victim.stat().st_size // 2
+                    victim.unlink()
+                except PermissionError as exc:
+                    print(f"⚠️ Skipping prune of locked shard {victim.name}: {exc}", flush=True)
+                    break
+                pruned_shards.append(victim.name)
+                pruned_tokens += v_toks
+                existing = [p for p in existing if p != victim]
+
+        active_paths = sorted(p for p in shard_dir.glob("shard_*.bin") if p.is_file() and p.stat().st_size > 0)
+        active_tokens = sum(p.stat().st_size // 2 for p in active_paths)
         meta = {
             "preset": preset,
             "tokens_written": ready_tokens,
+            "active_tokens": active_tokens,
             "target_tokens": int(target_tokens),
             "shard_tokens": eff_shard,
             "completed_shards": completed_shards,
@@ -332,17 +415,39 @@ def prepare_dataset(
             "sep_token_id": sep_token_id,
             "streams": [[r, c, float(wt)] for r, c, wt in stream_specs],
         }
-        meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _atomic_write_json(meta_path, meta)
+        manifest = {
+            "preset": preset,
+            "active_shards": [p.name for p in active_paths],
+            "pruned_shards": pruned_shards,
+            "pruned_tokens": pruned_tokens,
+            "completed_shards": completed_shards,
+            "total_shards": num_shards,
+            "tokens_written": ready_tokens,
+            "active_tokens": active_tokens,
+            "target_tokens": int(target_tokens),
+            "shard_tokens": eff_shard,
+            "max_shards_on_disk": max_shards_on_disk,
+            "max_disk_gb": max_disk_gb,
+            "dtype": "uint16",
+            "vocab_size": vocab_size,
+            "sep_token_id": sep_token_id,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        _atomic_write_json(manifest_path, manifest)
+
         if cache_dir is not None:
             cache_sub = Path(cache_dir) / safe_name
             cache_sub.mkdir(parents=True, exist_ok=True)
             shutil.copy2(s_path, cache_sub / s_path.name)
             shutil.copy2(meta_path, cache_sub / "meta.json")
+            shutil.copy2(manifest_path, cache_sub / "manifest.json")
         print(
-            f"✅ Completed {s_path} ({completed_shards}/{num_shards} shards | {ready_tokens / 1e6:.1f}M / {target_tokens / 1e6:.1f}M tokens)",
+            f"✅ Completed {s_path} ({completed_shards}/{num_shards} shards | active={len(active_paths)} pruned={len(pruned_shards)} | {ready_tokens / 1e6:.1f}M / {target_tokens / 1e6:.1f}M tokens)",
             flush=True,
         )
 
+    active_names = sorted(p.name for p in shard_dir.glob("shard_*.bin") if p.is_file() and p.stat().st_size > 0)
     return {
         "preset": preset,
         "shard_dir": str(shard_dir),
@@ -350,6 +455,9 @@ def prepare_dataset(
         "tokens": ready_tokens,
         "completed_shards": completed_shards,
         "total_shards": num_shards,
+        "active_shards": active_names,
+        "pruned_shards": pruned_shards,
+        "manifest_path": str(manifest_path),
         "cached": False,
     }
 
@@ -367,6 +475,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch_docs", type=int, default=512)
     parser.add_argument("--shard_tokens", type=int, default=DEFAULT_SHARD_TOKENS)
     parser.add_argument("--bootstrap_shards", type=int, default=None, help="Stop after writing at most K new shards")
+    parser.add_argument("--max_shards_on_disk", type=int, default=None, help="Rotating window cap on resident .bin shards")
+    parser.add_argument("--max_disk_gb", type=float, default=None, help="Rotating disk cap (GB) for resident .bin shards")
     parser.add_argument("--sharded", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--force", action="store_true")
     return parser
@@ -397,6 +507,8 @@ def main(argv: list[str] | None = None) -> list[dict]:
             sharded=bool(args.sharded),
             shard_tokens=int(args.shard_tokens),
             max_new_shards=args.bootstrap_shards,
+            max_shards_on_disk=args.max_shards_on_disk,
+            max_disk_gb=args.max_disk_gb,
         )
         results.append(res)
     return results

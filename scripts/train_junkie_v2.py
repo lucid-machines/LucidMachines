@@ -35,7 +35,11 @@ if str(REPO_ROOT) not in sys.path:
 from lucid_machines.data import load_tokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
-from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+from lucid_machines.model.junkie_v2 import (
+    JunkieV2Config,
+    JunkieV2Transformer,
+    adapt_state_dict_for_model,
+)
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from lucid_machines.recipes import (
     bf16_autocast,
@@ -187,7 +191,7 @@ def ensure_fineweb_memmap(
 
 
 class FineWebMemmapSampler:
-    """Fast deterministic train/holdout window sampler over a uint16 memmap file or shard directory."""
+    """Fast deterministic train/holdout window sampler over a uint16 memmap file or rotating shard directory."""
 
     def __init__(
         self,
@@ -196,44 +200,141 @@ class FineWebMemmapSampler:
         *,
         eval_windows: int = 256,
         seed: int = 42,
+        refresh_interval_sec: float = 30.0,
     ) -> None:
         self.bin_path = Path(bin_path)
         self.seq_len = int(seq_len)
-        if self.bin_path.is_dir():
-            self._shards = sorted(f for f in self.bin_path.glob("*.bin") if f.is_file() and f.stat().st_size > 0)
-            if not self._shards:
-                raise FileNotFoundError(f"No .bin shards found in directory {self.bin_path}")
-        else:
-            self._shards = [self.bin_path]
-        self.shard_mmaps = [np.memmap(sp, dtype=np.uint16, mode="r") for sp in self._shards]
-        self.tokens = self.shard_mmaps[-1]
-        self.total_tokens = sum(int(m.shape[0]) for m in self.shard_mmaps)
-        tail_tokens = int(self.tokens.shape[0])
-        if tail_tokens < self.seq_len + 2:
-            raise ValueError(
-                f"Memmap {bin_path} has {tail_tokens} tokens in active tail shard, need >= seq_len + 2 ({self.seq_len + 2})"
-            )
-
-        desired_eval_toks = min(tail_tokens // 8, max(self.seq_len + 1, eval_windows * self.seq_len + 1))
-        self.tail_train_end = max(self.seq_len + 1, tail_tokens - desired_eval_toks)
-        self.train_end = (self.total_tokens - tail_tokens) + self.tail_train_end
-        self.eval_start = min(self.tail_train_end, tail_tokens - (self.seq_len + 1))
-        self.eval_max_pos = max(self.eval_start, tail_tokens - (self.seq_len + 1))
+        self.eval_windows = int(eval_windows)
+        self.refresh_interval_sec = float(refresh_interval_sec)
+        self._is_dir = self.bin_path.is_dir()
         self._rng = random.Random(int(seed))
+        self._mmap_cache: dict[Path, tuple[int, np.memmap]] = {}
+        self._shards: list[Path] = []
+        self.shard_mmaps: list[np.memmap] = []
+        self._eval_shard_path: Path | None = None
+        self._last_refresh = 0.0
 
+        self.refresh_shards(force=True)
+
+    def _min_shard_bytes(self) -> int:
+        return (self.seq_len + 2) * 2
+
+    def _open_shard(self, path: Path) -> np.memmap:
+        size = int(path.stat().st_size)
+        cached = self._mmap_cache.get(path)
+        if cached is not None and cached[0] == size:
+            return cached[1]
+        if cached is not None:
+            self._close_memmap(cached[1])
+        mm = np.memmap(path, dtype=np.uint16, mode="r")
+        self._mmap_cache[path] = (size, mm)
+        return mm
+
+    @staticmethod
+    def _close_memmap(mm: np.memmap | None) -> None:
+        if mm is None:
+            return
+        inner = getattr(mm, "_mmap", None)
+        if inner is not None:
+            try:
+                inner.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Close all open memmap file descriptors (important on Windows before file rotation/cleanup)."""
+        seen: set[int] = set()
+        for _sz, mm in list(self._mmap_cache.values()):
+            if id(mm) not in seen:
+                seen.add(id(mm))
+                self._close_memmap(mm)
+        for mm in list(self.shard_mmaps):
+            if id(mm) not in seen:
+                seen.add(id(mm))
+                self._close_memmap(mm)
+        self._mmap_cache.clear()
+        self.shard_mmaps.clear()
+        self._shards.clear()
+        self.tokens = None  # type: ignore[assignment]
+
+    def _configure_eval_holdout(self, eval_path: Path, eval_mm: np.memmap) -> None:
+        eval_tokens = int(eval_mm.shape[0])
+        if eval_tokens < self.seq_len + 2:
+            raise ValueError(
+                f"Memmap {eval_path} has {eval_tokens} tokens in holdout shard, need >= seq_len + 2 ({self.seq_len + 2})"
+            )
+        desired_eval_toks = min(eval_tokens // 8, max(self.seq_len + 1, self.eval_windows * self.seq_len + 1))
+        self._eval_shard_path = eval_path
+        self._eval_train_end = max(self.seq_len + 1, eval_tokens - desired_eval_toks)
+        self.tokens = eval_mm
+        self.eval_start = min(self._eval_train_end, eval_tokens - (self.seq_len + 1))
+        self.eval_max_pos = max(self.eval_start, eval_tokens - (self.seq_len + 1))
         span = max(1, self.eval_max_pos - self.eval_start + 1)
         stride = max(1, min(self.seq_len, span // max(1, min(64, span))))
         self.eval_positions = list(range(self.eval_start, self.eval_max_pos + 1, stride)) or [self.eval_start]
 
+    def refresh_shards(self, force: bool = False) -> bool:
+        """Discover added/rotated .bin shards live when pointed at a shard directory."""
+        now = time.monotonic()
+        if not force and (not self._is_dir or (now - self._last_refresh) < self.refresh_interval_sec):
+            return False
+        self._last_refresh = now
+
+        if self._is_dir:
+            min_bytes = self._min_shard_bytes()
+            discovered = sorted(
+                f for f in self.bin_path.glob("*.bin") if f.is_file() and int(f.stat().st_size) >= min_bytes
+            )
+            if not discovered:
+                if not self._shards:
+                    raise FileNotFoundError(
+                        f"No valid .bin shards (>= {min_bytes} bytes) found in directory {self.bin_path}"
+                    )
+                return False
+        else:
+            if not self.bin_path.is_file():
+                raise FileNotFoundError(f"Memmap file not found: {self.bin_path}")
+            discovered = [self.bin_path]
+
+        sig_new = [(p, int(p.stat().st_size)) for p in discovered]
+        sig_old = [(p, self._mmap_cache[p][0]) if p in self._mmap_cache else (p, -1) for p in self._shards]
+        if not force and sig_new == sig_old:
+            return False
+
+        new_mmaps = [self._open_shard(p) for p in discovered]
+        discovered_set = set(discovered)
+        for stale in list(self._mmap_cache.keys()):
+            if stale not in discovered_set:
+                _sz, old_mm = self._mmap_cache.pop(stale)
+                self._close_memmap(old_mm)
+
+        self._shards = discovered
+        self.shard_mmaps = new_mmaps
+        self.total_tokens = sum(int(m.shape[0]) for m in self.shard_mmaps)
+
+        # Anchor holdout eval on the first shard when present (single-file mode: the file itself)
+        anchor_path = self._eval_shard_path if (self._eval_shard_path in discovered_set) else self._shards[0]
+        anchor_mm = self.shard_mmaps[self._shards.index(anchor_path)]
+        if force or anchor_path != self._eval_shard_path:
+            self._configure_eval_holdout(anchor_path, anchor_mm)
+
+        anchor_total = int(anchor_mm.shape[0])
+        self.tail_train_end = self._eval_train_end
+        self.train_end = (self.total_tokens - anchor_total) + self._eval_train_end
+        return True
+
     def sample_train_batch(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._is_dir:
+            self.refresh_shards(force=False)
         inps: list[torch.Tensor] = []
         lbls: list[torch.Tensor] = []
         n_shards = len(self.shard_mmaps)
         for _ in range(batch_size):
             s_idx = self._rng.randrange(n_shards)
+            sp = self._shards[s_idx]
             mm = self.shard_mmaps[s_idx]
-            limit = self.tail_train_end if s_idx == n_shards - 1 else int(mm.shape[0])
-            max_pos = max(1, limit - (self.seq_len + 1))
+            limit = self._eval_train_end if sp == self._eval_shard_path else int(mm.shape[0])
+            max_pos = max(0, limit - (self.seq_len + 1))
             pos = self._rng.randint(0, max_pos)
             chunk = np.asarray(mm[pos : pos + self.seq_len + 1], dtype=np.int64)
             inps.append(torch.from_numpy(chunk[:-1].copy()))
@@ -255,10 +356,11 @@ class FineWebMemmapSampler:
 
     def sample_anchor_texts(self, tokenizer: Any, count: int = 4) -> list[tuple[str, str]]:
         pairs: list[tuple[str, str]] = []
+        tok_limit = int(self.tokens.shape[0])
         for idx in range(count):
             pos = self.eval_positions[(idx * 7) % len(self.eval_positions)]
             span = min(192, max(32, self.seq_len))
-            end = min(self.total_tokens, pos + span)
+            end = min(tok_limit, pos + span)
             toks = [int(t) for t in self.tokens[pos:end]]
             half = max(16, len(toks) // 2)
             p_txt = tokenizer.decode(toks[:half])
@@ -365,7 +467,8 @@ def build_junkie_v2_from_preset(
     use_fp4: bool = False,
     use_fp8: bool = False,
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
-    cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
+    direct_path = Path(preset)
+    cfg_file = direct_path if direct_path.is_file() else (REPO_ROOT / "models" / "configs" / f"{preset}.json")
     if cfg_file.is_file():
         raw = json.loads(cfg_file.read_text(encoding="utf-8"))
         spec_dict = dict(raw)
@@ -692,6 +795,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--use_8bit_base", action="store_true")
     p.add_argument("--no_grad_checkpoint", action="store_true")
     p.add_argument("--auto_resume", action="store_true")
+    p.add_argument("--init_from", type=Path, default=None, help="Warm-start model weights from a pre-trained or upcycled .pt checkpoint")
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--log_file", type=Path, default=None)
     p.add_argument("--seed", type=int, default=42)
@@ -861,9 +965,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         if args.auto_resume and latest_path.is_file():
             logger.log(f"Resuming from {latest_path} ...")
             ckpt = torch.load(latest_path, map_location=device, weights_only=False)
-            model.load_state_dict(ckpt["model_state_dict"])
+            adapted_sd = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
+            model.load_state_dict(adapted_sd, strict=True)
             if "optimizer_state_dict" in ckpt:
-                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                try:
+                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                except Exception as exc:
+                    logger.log(f"[WARN] Fresh optimizer state (parameter layout/precision changed on resume: {exc})")
             start_step = int(ckpt.get("step", 0))
             tokens_seen = int(ckpt.get("tokens_seen", 0))
             best_eval_loss = float(ckpt.get("best_eval_loss", float("inf")))
@@ -875,10 +983,23 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             logger.log(
                 f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}"
             )
+        elif args.init_from is not None:
+            init_path = Path(args.init_from)
+            if not init_path.is_file():
+                raise FileNotFoundError(f"--init_from checkpoint not found: {init_path}")
+            logger.log(f"Warm-starting model weights from {init_path} ...")
+            init_ckpt = torch.load(init_path, map_location=device, weights_only=False)
+            adapted_sd = adapt_state_dict_for_model(init_ckpt["model_state_dict"], model)
+            model.load_state_dict(adapted_sd, strict=True)
+            tokens_seen = int(init_ckpt.get("tokens_seen", 0))
+            logger.log(
+                f"Warm-started cleanly from {init_path} (prior tokens_seen={tokens_seen:,}, fresh optimizer at step=0)"
+            )
 
         logger.log(
             f"Junkie v2 Run | preset={args.preset} device={device} "
             f"params={tot_p/1e6:.2f}M (active={act_p/1e6:.2f}M) "
+            f"active_shards={len(fineweb_sampler._shards)} "
             f"train_tokens={fineweb_sampler.train_end:,} holdout_tokens={fineweb_sampler.total_tokens - fineweb_sampler.train_end:,} "
             f"B={args.batch_size}x{args.grad_accum_steps} S={args.seq_len} ({args.batch_size * args.grad_accum_steps * args.seq_len:,} tok/step)"
         )
@@ -1072,6 +1193,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "vram_peak_mb": round(vram_mb, 1),
                 "eta_hours": round(eta_hours, 2),
                 "sleep_cycles": sleep_cycles,
+                "active_shards": len(fineweb_sampler._shards),
                 "best_eval_loss": round(best_eval_loss, 4) if math.isfinite(best_eval_loss) else None,
                 **last_eval,
                 "last_sample": last_sample[:200],
@@ -1103,6 +1225,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     finally:
         signal.signal(signal.SIGINT, prev_sigint)
         signal.signal(signal.SIGTERM, prev_sigterm)
+        if "fineweb_sampler" in locals():
+            fineweb_sampler.close()
         logger.close()
 
 
