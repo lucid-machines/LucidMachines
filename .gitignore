@@ -43,6 +43,7 @@ checkpoints_full/
 my_data.txt
 tokenized_data.pt
 data/*large*.jsonl
+data/*.bin
 
 # LaTeX intermediates
 *.aux

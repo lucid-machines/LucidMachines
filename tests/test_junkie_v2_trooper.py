@@ -150,7 +150,7 @@ class TestJunkieV2ArchitectureAndConfigs(unittest.TestCase):
         model.exit_plasticity_mode()
 
     def test_ema_target_1d_and_2d_and_factory_build(self) -> None:
-        from lucid_machines.model import JunkieV2Transformer, build_model_from_spec, get_model_spec
+        from lucid_machines.model import JunkieV2Config, JunkieV2Transformer, build_model_from_spec, get_model_spec
         from lucid_machines.model.jev import EMALatentTargetEncoder
         from lucid_machines.model.norms import RMSNorm
 
@@ -182,6 +182,33 @@ class TestJunkieV2ArchitectureAndConfigs(unittest.TestCase):
         out = built(ids, num_loops=2, return_dict=True)
         self.assertEqual(out.logits.shape, (1, 6, built.vocab_size))
         self.assertEqual(out.loops_used, 2)
+
+        # 3. Verify junkie-v2-500m config/spec and geodesic JEV loss scale
+        repo_root = Path(__file__).resolve().parents[1]
+        cfg500 = json.loads((repo_root / "models" / "configs" / "junkie-v2-500m.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg500["architecture"], "JunkieV2Transformer")
+        self.assertEqual(cfg500["num_loop_layers"], 5)
+        spec500 = get_model_spec("junkie-v2-500m")
+        self.assertEqual(spec500.extra_config["num_loop_layers"], 5)
+
+        cfg128 = JunkieV2Config(
+            vocab_size=256,
+            hidden_dim=128,
+            num_heads=4,
+            head_dim=32,
+            num_prelude_layers=1,
+            num_loop_layers=2,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            expert_hidden_multiplier=2,
+        )
+        m128 = JunkieV2Transformer(cfg128)
+        self.assertEqual(m128.jev_objective.stp_mode, "geodesic")
+        out128 = m128(torch.randint(0, 256, (2, 8)), num_loops=2, return_dict=True, compute_jev_loss=True)
+        self.assertIsNotNone(out128.jev_loss)
+        self.assertLess(float(out128.jev_loss.item()), 5.0)
 
 
 class TestEvolutionPipelineAndValidationScript(unittest.TestCase):
@@ -280,6 +307,66 @@ class TestEvolutionPipelineAndValidationScript(unittest.TestCase):
         self.assertIn("a", out["tracks"])
         self.assertIn("b", out["tracks"])
         self.assertTrue(out["tracks"]["b"]["unverified_rejected"])
+
+    def test_train_junkie_v2_cpu_smoke_and_auto_resume(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            jsonl_path = tmp / "mini_fineweb.jsonl"
+            sample_line = json.dumps({"text": "Linear algebra and modular arithmetic form clean discrete systems for iterative reasoning. " * 4})
+            jsonl_path.write_text("\n".join([sample_line] * 12) + "\n", encoding="utf-8")
+
+            bin_path = tmp / "mini_u16.bin"
+            ckpt_dir = tmp / "ckpt"
+
+            base_cmd = [
+                sys.executable,
+                str(repo_root / "scripts" / "train_junkie_v2.py"),
+                "--preset",
+                "junkie-v2-toy",
+                "--checkpoint_dir",
+                str(ckpt_dir),
+                "--fineweb_bin",
+                str(bin_path),
+                "--fineweb_sources",
+                str(jsonl_path),
+                "--batch_size",
+                "1",
+                "--grad_accum_steps",
+                "1",
+                "--seq_len",
+                "32",
+                "--sleep_every",
+                "2",
+                "--sleep_steps",
+                "1",
+                "--sleep_batch_size",
+                "1",
+                "--eval_every",
+                "2",
+                "--eval_batches",
+                "1",
+                "--save_every",
+                "1",
+                "--milestone_every",
+                "0",
+                "--log_every",
+                "1",
+                "--device",
+                "cpu",
+            ]
+
+            subprocess.run([*base_cmd, "--total_steps", "2"], cwd=str(repo_root), capture_output=True, text=True, timeout=120, check=True)
+            self.assertTrue(bin_path.is_file())
+            self.assertTrue((ckpt_dir / "latest.pt").is_file())
+            self.assertTrue((ckpt_dir / "metrics.jsonl").is_file())
+            tel1 = json.loads((ckpt_dir / "telemetry.json").read_text(encoding="utf-8"))
+            self.assertEqual(tel1["step"], 2)
+            self.assertEqual(tel1["sleep_cycles"], 1)
+
+            subprocess.run([*base_cmd, "--total_steps", "3", "--auto_resume"], cwd=str(repo_root), capture_output=True, text=True, timeout=120, check=True)
+            tel2 = json.loads((ckpt_dir / "telemetry.json").read_text(encoding="utf-8"))
+            self.assertEqual(tel2["step"], 3)
 
 
 if __name__ == "__main__":

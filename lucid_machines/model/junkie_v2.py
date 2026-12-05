@@ -173,7 +173,7 @@ class JunkieV2Transformer(nn.Module):
 
         # Dual halting & JEV latent surprise predictor
         self.jev_predictor = JEVLatentPredictor(self.hidden_dim, normalize_output=True, use_residual=True)
-        self.jev_objective = JEVObjective(lambda_stp=0.5, lambda_cov=0.04, stp_mode="euclidean")
+        self.jev_objective = JEVObjective(lambda_stp=0.5, lambda_cov=0.04, stp_mode="geodesic")
         self.ema_target = EMALatentTargetEncoder(self.hidden_dim)
         self.halting_gate = DualSignalHaltingGate(
             self.hidden_dim,

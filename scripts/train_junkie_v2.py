@@ -1,0 +1,965 @@
+"""Production Pretraining + Split-Plasticity Sleep Consolidation Trainer for Junkie v2 ('Trooper').
+
+Supports:
+- Automatic one-time JSONL -> uint16 memmap pre-tokenization with disjoint holdout split
+- FineWeb-Edu + Programmatic Reasoning mixed batches (PyTrace, Graph Shortest Path, Modular Chain, AST Fix)
+- Elastic Fixed-Point Loop Curriculum (T=2 -> {2,3,4} -> {2,4,6}) + Geodesic JEV Surprise Halting
+- Surprise-Modulated CentroidSteer + Muon optimization with cosine warmup schedule & NaN guards
+- Periodic VerifiedReplayBuffer + SleepConsolidationEngine skill distillation with anchor rollback protection
+- Atomic latest/best/milestone checkpointing, --auto_resume, SIGINT/SIGTERM emergency save, and live JSON telemetry
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import random
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lucid_machines.data import load_tokenizer
+from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+from lucid_machines.optim.centroid import CentroidSteerOptimizer
+from lucid_machines.trainer.junkie_evolution import (
+    ProgrammaticSample,
+    ProgrammaticTaskGenerator,
+    SleepConsolidationEngine,
+    VerifiedReplayBuffer,
+)
+
+DEFAULT_FINEWEB_SOURCES = ",".join(
+    [
+        "data/fineweb_edu_rescue_large.jsonl",
+        "data/fineweb_edu_large.jsonl",
+        "data/fineweb_edu_real.jsonl",
+    ]
+)
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
+class DualLogger:
+    """Writes timestamped log lines both to stdout and an append-only log file."""
+
+    def __init__(self, log_path: Optional[Path]) -> None:
+        self.log_path = log_path
+        self._fp = None
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._fp = open(log_path, "a", encoding="utf-8")
+
+    def log(self, msg: str) -> None:
+        line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
+        print(line, flush=True)
+        if self._fp is not None:
+            self._fp.write(line + "\n")
+            self._fp.flush()
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+
+
+def _extract_jsonl_text(line: str) -> str:
+    raw = line.strip()
+    if not raw:
+        return ""
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(obj, dict):
+            for k in ("text", "content", "story"):
+                val = obj.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val
+            return ""
+    return raw
+
+
+def ensure_fineweb_memmap(
+    bin_path: Path,
+    source_paths: list[Path],
+    tokenizer: Any,
+    sep_token_id: int,
+    logger: DualLogger,
+) -> Path:
+    """Create uint16 memmap atomically from JSONL/text sources if missing."""
+    if bin_path.is_file() and bin_path.stat().st_size > 1024:
+        return bin_path
+
+    existing_sources = [p for p in source_paths if p.is_file() and p.stat().st_size > 0]
+    if not existing_sources:
+        raise FileNotFoundError(
+            f"Memmap {bin_path} does not exist and no FineWeb source files were found among {[str(p) for p in source_paths]}"
+        )
+
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = bin_path.with_suffix(bin_path.suffix + ".tmp")
+    logger.log(f"Pre-tokenizing {len(existing_sources)} source file(s) -> {bin_path} ...")
+
+    t0 = time.perf_counter()
+    buf: list[int] = []
+    total_tokens = 0
+    total_docs = 0
+
+    with open(tmp_path, "wb") as out_fp:
+        for src in existing_sources:
+            logger.log(f"  Tokenizing {src} ({src.stat().st_size / (1024 * 1024):.1f} MB)...")
+            with open(src, "r", encoding="utf-8", errors="replace") as in_fp:
+                for line in in_fp:
+                    txt = _extract_jsonl_text(line)
+                    if not txt:
+                        continue
+                    ids = tokenizer.encode(txt).ids
+                    if not ids:
+                        continue
+                    buf.extend(int(tid) & 0xFFFF for tid in ids)
+                    buf.append(int(sep_token_id) & 0xFFFF)
+                    total_docs += 1
+                    if len(buf) >= 262144:
+                        arr = np.asarray(buf, dtype=np.uint16)
+                        out_fp.write(arr.tobytes())
+                        total_tokens += len(buf)
+                        buf.clear()
+        if buf:
+            arr = np.asarray(buf, dtype=np.uint16)
+            out_fp.write(arr.tobytes())
+            total_tokens += len(buf)
+            buf.clear()
+
+    if total_tokens < 64:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise RuntimeError(f"Pre-tokenization produced too few tokens ({total_tokens}) from {existing_sources}")
+
+    os.replace(tmp_path, bin_path)
+    dt = time.perf_counter() - t0
+    logger.log(
+        f"Memmap ready: {bin_path} ({total_tokens:,} tokens across {total_docs:,} docs in {dt:.1f}s)"
+    )
+    return bin_path
+
+
+class FineWebMemmapSampler:
+    """Fast deterministic train/holdout window sampler over a uint16 memmap file."""
+
+    def __init__(
+        self,
+        bin_path: Path,
+        seq_len: int,
+        *,
+        eval_windows: int = 256,
+        seed: int = 42,
+    ) -> None:
+        self.bin_path = Path(bin_path)
+        self.seq_len = int(seq_len)
+        self.tokens = np.memmap(self.bin_path, dtype=np.uint16, mode="r")
+        self.total_tokens = int(self.tokens.shape[0])
+        if self.total_tokens < self.seq_len + 2:
+            raise ValueError(
+                f"Memmap {bin_path} has {self.total_tokens} tokens, need >= seq_len + 2 ({self.seq_len + 2})"
+            )
+
+        desired_eval_toks = min(self.total_tokens // 8, max(self.seq_len + 1, eval_windows * self.seq_len + 1))
+        self.train_end = max(self.seq_len + 1, self.total_tokens - desired_eval_toks)
+        self.eval_start = min(self.train_end, self.total_tokens - (self.seq_len + 1))
+        self.train_max_pos = max(1, self.train_end - (self.seq_len + 1))
+        self.eval_max_pos = max(self.eval_start, self.total_tokens - (self.seq_len + 1))
+        self._rng = random.Random(int(seed))
+
+        # Fixed evenly-spaced holdout start positions
+        span = max(1, self.eval_max_pos - self.eval_start + 1)
+        stride = max(1, min(self.seq_len, span // max(1, min(64, span))))
+        self.eval_positions = list(range(self.eval_start, self.eval_max_pos + 1, stride)) or [self.eval_start]
+
+    def sample_train_batch(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        inps: list[torch.Tensor] = []
+        lbls: list[torch.Tensor] = []
+        for _ in range(batch_size):
+            pos = self._rng.randint(0, self.train_max_pos)
+            chunk = np.asarray(self.tokens[pos : pos + self.seq_len + 1], dtype=np.int64)
+            inps.append(torch.from_numpy(chunk[:-1].copy()))
+            lbls.append(torch.from_numpy(chunk[1:].copy()))
+        x = torch.stack(inps, dim=0)
+        y = torch.stack(lbls, dim=0)
+        return x.to(device, non_blocking=(device.type == "cuda")), y.to(device, non_blocking=(device.type == "cuda"))
+
+    def get_eval_batch(self, batch_idx: int, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        inps: list[torch.Tensor] = []
+        lbls: list[torch.Tensor] = []
+        n_pos = len(self.eval_positions)
+        for i in range(batch_size):
+            pos = self.eval_positions[(batch_idx * batch_size + i) % n_pos]
+            chunk = np.asarray(self.tokens[pos : pos + self.seq_len + 1], dtype=np.int64)
+            inps.append(torch.from_numpy(chunk[:-1].copy()))
+            lbls.append(torch.from_numpy(chunk[1:].copy()))
+        return torch.stack(inps, dim=0).to(device), torch.stack(lbls, dim=0).to(device)
+
+    def sample_anchor_texts(self, tokenizer: Any, count: int = 4) -> list[tuple[str, str]]:
+        pairs: list[tuple[str, str]] = []
+        for idx in range(count):
+            pos = self.eval_positions[(idx * 7) % len(self.eval_positions)]
+            span = min(192, max(32, self.seq_len))
+            end = min(self.total_tokens, pos + span)
+            toks = [int(t) for t in self.tokens[pos:end]]
+            half = max(16, len(toks) // 2)
+            p_txt = tokenizer.decode(toks[:half])
+            t_txt = tokenizer.decode(toks[half:])
+            if p_txt.strip() and t_txt.strip():
+                pairs.append((p_txt, t_txt))
+        return pairs
+
+
+class ProgrammaticBatchSampler:
+    """Packs clean-room verifiable reasoning tasks into dense (B, S) batches."""
+
+    FAMILIES = ("modular_chain", "python_trace", "graph_shortest_path", "ast_bug_fix")
+
+    def __init__(self, tokenizer: Any, sep_token_id: int, seq_len: int, *, seed: int = 777) -> None:
+        self.tokenizer = tokenizer
+        self.sep_token_id = int(sep_token_id)
+        self.seq_len = int(seq_len)
+        self.gen = ProgrammaticTaskGenerator(seed=seed)
+        self._rng = random.Random(int(seed) + 1)
+        self._holdout_gen = ProgrammaticTaskGenerator(seed=9999)
+        self.holdout_samples: list[ProgrammaticSample] = [
+            self._holdout_gen.generate_batch(self.FAMILIES[i % len(self.FAMILIES)], 1, difficulty=2)[0]
+            for i in range(16)
+        ]
+
+    def sample_train_batch(
+        self,
+        batch_size: int,
+        difficulty: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[ProgrammaticSample]]:
+        inps: list[torch.Tensor] = []
+        lbls: list[torch.Tensor] = []
+        used_samples: list[ProgrammaticSample] = []
+
+        for _ in range(batch_size):
+            stream_toks: list[int] = []
+            mask_toks: list[int] = []
+            while len(stream_toks) < self.seq_len + 1:
+                fam = self._rng.choice(self.FAMILIES)
+                samp = self.gen.generate_batch(fam, 1, difficulty=difficulty)[0]
+                used_samples.append(samp)
+                p_ids = self.tokenizer.encode(samp.prompt.strip() + "\n").ids
+                t_ids = self.tokenizer.encode(samp.target.strip()).ids
+                min_tgt = min(len(t_ids) + 1, max(4, self.seq_len // 3))
+                max_p = max(4, self.seq_len - min_tgt)
+                if len(stream_toks) == 0 and len(p_ids) > max_p:
+                    p_ids = p_ids[-max_p:]
+                stream_toks.extend(p_ids)
+                mask_toks.extend([-100] * len(p_ids))
+                stream_toks.extend(t_ids)
+                mask_toks.extend(t_ids)
+                stream_toks.append(self.sep_token_id)
+                mask_toks.append(self.sep_token_id)
+
+            inp_row = stream_toks[: self.seq_len]
+            lbl_row = mask_toks[1 : self.seq_len + 1]
+            inps.append(torch.tensor(inp_row, dtype=torch.long))
+            lbls.append(torch.tensor(lbl_row, dtype=torch.long))
+
+        return (
+            torch.stack(inps, dim=0).to(device, non_blocking=(device.type == "cuda")),
+            torch.stack(lbls, dim=0).to(device, non_blocking=(device.type == "cuda")),
+            used_samples,
+        )
+
+    def encode_pairs_batch(
+        self,
+        items: list[dict[str, Any]],
+        device: Optional[torch.device] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inps: list[list[int]] = []
+        lbls: list[list[int]] = []
+        for item in items:
+            prompt = str(item.get("prompt", "")).strip() + "\n"
+            target = str(item.get("target", "")).strip()
+            p_ids = self.tokenizer.encode(prompt).ids
+            t_ids = self.tokenizer.encode(target).ids
+            max_p = max(8, self.seq_len - min(len(t_ids) + 1, max(8, self.seq_len // 2)))
+            if len(p_ids) > max_p:
+                p_ids = p_ids[-max_p:]
+            full = (p_ids + t_ids + [self.sep_token_id])[: self.seq_len + 1]
+            full_lbl = (([-100] * len(p_ids)) + t_ids + [self.sep_token_id])[: self.seq_len + 1]
+            while len(full) < self.seq_len + 1:
+                full.append(0)
+                full_lbl.append(-100)
+            inps.append(full[:-1])
+            lbls.append(full_lbl[1:])
+        x = torch.tensor(inps, dtype=torch.long)
+        y = torch.tensor(lbls, dtype=torch.long)
+        if device is not None:
+            x = x.to(device)
+            y = y.to(device)
+        return x, y
+
+
+def build_junkie_v2_from_preset(
+    preset: str,
+    vocab_size: int,
+    device: torch.device,
+    *,
+    grad_checkpoint: bool = True,
+) -> tuple[JunkieV2Transformer, dict[str, Any]]:
+    cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
+    if cfg_file.is_file():
+        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+        spec_dict = dict(raw)
+    else:
+        spec = get_model_spec(preset)
+        raw = spec.extra_config or {}
+        spec_dict = {**spec.to_dict(), **raw}
+
+    cfg = JunkieV2Config(
+        vocab_size=int(vocab_size),
+        hidden_dim=int(spec_dict.get("hidden_dim", 1024)),
+        num_heads=int(spec_dict.get("num_heads", 8)),
+        head_dim=int(spec_dict.get("head_dim", 128)),
+        num_prelude_layers=int(spec_dict.get("num_prelude_layers", 2)),
+        num_loop_layers=int(spec_dict.get("num_loop_layers", 5)),
+        num_coda_layers=int(spec_dict.get("num_coda_layers", 2)),
+        num_experts=int(spec_dict.get("num_experts", 8)),
+        num_plastic_experts=int(spec_dict.get("num_plastic_experts", 2)),
+        top_k_experts=int(spec_dict.get("top_k_experts", 2)),
+        shared_expert=bool(spec_dict.get("shared_expert", True)),
+        shared_expert_scale=float(spec_dict.get("shared_expert_scale", 0.5)),
+        expert_hidden_multiplier=int(spec_dict.get("expert_hidden_multiplier", 4)),
+        factored_plastic_routing=bool(spec_dict.get("factored_plastic_routing", True)),
+        loop_step_conditioning=bool(spec_dict.get("loop_step_conditioning", True)),
+        default_loops=int(spec_dict.get("default_loops", 4)),
+        min_loops=int(spec_dict.get("min_loops", 1)),
+        max_loops=int(spec_dict.get("max_loops", 12)),
+        damping_alpha=float(spec_dict.get("damping_alpha", 0.5)),
+        delta_threshold=float(spec_dict.get("delta_threshold", 0.05)),
+        surprise_threshold=float(spec_dict.get("surprise_threshold", 0.15)),
+        rope_max_seq_len=int(spec_dict.get("rope_max_seq_len", 8192)),
+        use_fp4=bool(spec_dict.get("use_fp4", False)),
+        use_fp8=bool(spec_dict.get("use_fp8", False)),
+    )
+
+    use_bf16 = device.type == "cuda"
+    prev_dtype = torch.get_default_dtype()
+    if use_bf16:
+        torch.set_default_dtype(torch.bfloat16)
+    try:
+        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        with ctx:
+            model = JunkieV2Transformer(cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    if device.type != "cuda":
+        model = model.to(device)
+    if grad_checkpoint:
+        model.enable_gradient_checkpointing(True, mode="full")
+    return model, cfg.__dict__
+
+
+def _cosine_lr(step: int, total_steps: int, peak_lr: float, warmup_steps: int) -> float:
+    w = max(1, int(warmup_steps))
+    if step <= w:
+        return peak_lr * (float(step) / float(w))
+    t = max(1, int(total_steps) - w)
+    progress = min(1.0, max(0.0, float(step - w) / float(t)))
+    return peak_lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
+def _choose_loop_count(step: int, total_steps: int, rng: random.Random, fixed_loops: Optional[int]) -> int:
+    if fixed_loops is not None:
+        return max(1, int(fixed_loops))
+    p1 = min(1500, max(1, int(0.15 * total_steps)))
+    p2 = min(5000, max(p1 + 1, int(0.50 * total_steps)))
+    if step <= p1:
+        return 2
+    if step <= p2:
+        return rng.choice((2, 3, 4))
+    return rng.choice((2, 4, 6))
+
+
+@torch.no_grad()
+def evaluate_holdouts(
+    model: JunkieV2Transformer,
+    fineweb_sampler: FineWebMemmapSampler,
+    prog_sampler: ProgrammaticBatchSampler,
+    device: torch.device,
+    *,
+    vocab_size: int,
+    eval_batches: int = 8,
+    eval_batch_size: int = 2,
+    eval_loops: int = 2,
+) -> dict[str, float]:
+    was_training = model.training
+    model.eval()
+    fw_losses: list[float] = []
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
+    try:
+        for b_idx in range(max(1, eval_batches)):
+            x, y = fineweb_sampler.get_eval_batch(b_idx, eval_batch_size, device)
+            with amp_ctx:
+                out = model(x, num_loops=eval_loops, adaptive_halt=False, return_dict=True, update_stats=False)
+                loss = F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1), ignore_index=-100)
+            fw_losses.append(float(loss.item()))
+
+        prog_items = [{"prompt": s.prompt, "target": s.target} for s in prog_sampler.holdout_samples[:4]]
+        px, py = prog_sampler.encode_pairs_batch(prog_items, device=device)
+        with amp_ctx:
+            p_out = model(px, num_loops=min(4, max(eval_loops, 2)), adaptive_halt=False, return_dict=True, update_stats=False)
+            p_loss = F.cross_entropy(p_out.logits.float().reshape(-1, vocab_size), py.reshape(-1), ignore_index=-100)
+        prog_loss_val = float(p_loss.item())
+    finally:
+        model.train(was_training)
+
+    mean_fw = sum(fw_losses) / max(1, len(fw_losses))
+    ppl = math.exp(min(20.0, mean_fw))
+    return {
+        "eval_loss": round(mean_fw, 4),
+        "eval_ppl": round(ppl, 2),
+        "prog_eval_loss": round(prog_loss_val, 4),
+    }
+
+
+@torch.no_grad()
+def greedy_generate(
+    model: JunkieV2Transformer,
+    tokenizer: Any,
+    prompt: str,
+    device: torch.device,
+    *,
+    max_new_tokens: int = 40,
+    num_loops: int = 2,
+) -> str:
+    was_training = model.training
+    model.eval()
+    ids = tokenizer.encode(prompt).ids[: max(8, model.config.rope_max_seq_len - max_new_tokens)]
+    if not ids:
+        ids = [1]
+    seq = torch.tensor([ids], dtype=torch.long, device=device)
+    amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
+    gen_ids: list[int] = []
+    try:
+        for _ in range(max_new_tokens):
+            with amp_ctx:
+                out = model(seq, num_loops=num_loops, adaptive_halt=False, return_dict=True, update_stats=False)
+            next_tok = int(out.logits[0, -1].argmax(dim=-1).item())
+            gen_ids.append(next_tok)
+            seq = torch.cat([seq, torch.tensor([[next_tok]], dtype=torch.long, device=device)], dim=1)
+            if next_tok == 3:
+                break
+    finally:
+        model.train(was_training)
+    return tokenizer.decode(gen_ids).strip()
+
+
+def run_sleep_cycle(
+    *,
+    step: int,
+    model: JunkieV2Transformer,
+    optimizer: CentroidSteerOptimizer,
+    replay_buffer: VerifiedReplayBuffer,
+    fineweb_sampler: FineWebMemmapSampler,
+    prog_sampler: ProgrammaticBatchSampler,
+    tokenizer: Any,
+    device: torch.device,
+    vocab_size: int,
+    current_lr: float,
+    total_steps: int,
+    sleep_steps: int,
+    sleep_batch_size: int,
+    logger: DualLogger,
+) -> dict[str, Any]:
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    # Record verified programmatic samples + unverified self-play attempt guard check
+    difficulty = 1 if step < int(0.3 * total_steps) else (2 if step < int(0.7 * total_steps) else 3)
+    prog_gen = ProgrammaticTaskGenerator(seed=5000 + step)
+    for fam in ProgrammaticBatchSampler.FAMILIES:
+        samp = prog_gen.generate_batch(fam, 1, difficulty=difficulty)[0]
+        pred = greedy_generate(model, tokenizer, samp.prompt + "\n", device, max_new_tokens=16, num_loops=2)
+        model_ok = prog_gen.verify_sample(samp, pred)
+        if model_ok:
+            replay_buffer.record(
+                samp.prompt,
+                pred,
+                loop_count_t=4,
+                surprise_score=0.65,
+                verifier_passed=True,
+                family=samp.family,
+            )
+        else:
+            # Verify anti-psychosis guard drops the failed attempt, then archive verifier-backed gold solution
+            replay_buffer.record(
+                samp.prompt,
+                pred or "<empty>",
+                loop_count_t=4,
+                surprise_score=0.80,
+                verifier_passed=False,
+                family=samp.family,
+            )
+            replay_buffer.record(
+                samp.prompt,
+                samp.target,
+                loop_count_t=4 if step < int(0.5 * total_steps) else 6,
+                surprise_score=0.72,
+                verifier_passed=True,
+                family=samp.family,
+            )
+
+    for p_txt, t_txt in fineweb_sampler.sample_anchor_texts(tokenizer, count=2):
+        replay_buffer.record(
+            p_txt,
+            t_txt,
+            loop_count_t=2,
+            surprise_score=0.25,
+            verifier_passed=True,
+            family="fineweb_anchor",
+            is_anchor=True,
+        )
+
+    @torch.no_grad()
+    def _anchor_eval() -> float:
+        res = evaluate_holdouts(
+            model,
+            fineweb_sampler,
+            prog_sampler,
+            device,
+            vocab_size=vocab_size,
+            eval_batches=4,
+            eval_batch_size=min(2, sleep_batch_size),
+            eval_loops=2,
+        )
+        return float(res["eval_loss"])
+
+    compile_from = 4 if step < int(0.5 * total_steps) else 6
+    optimizer.set_lr(max(1e-6, 0.5 * current_lr))
+    engine = SleepConsolidationEngine(
+        model,
+        optimizer,
+        replay_buffer,
+        max_forgetting_tol=0.05,
+        metric_mode="loss",
+    )
+    try:
+        res = engine.consolidate(
+            lambda items: prog_sampler.encode_pairs_batch(items, device=device),
+            steps=sleep_steps,
+            batch_size=sleep_batch_size,
+            compile_from_loops=compile_from,
+            compile_to_loops=2,
+            compile_weight=0.35,
+            anchor_eval_fn=_anchor_eval,
+            device=device,
+        )
+    finally:
+        optimizer.set_lr(current_lr)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    rstats = replay_buffer.stats()
+    logger.log(
+        f"[Sleep Consolidation @ step {step}] steps={res['steps_run']} "
+        f"loss={res['initial_loss']}->{res['final_loss']} compile={res['mean_compile_loss']} "
+        f"anchor_delta={res['forgetting_delta']:+.4f} rolled_back={res['rolled_back']} "
+        f"replay_entries={rstats['total_entries']} unverified_drops={rstats['unverified_drops']}"
+    )
+    return {**res, "replay_stats": rstats}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Train Junkie v2 ('Trooper') with Split-Plasticity CentroidSteer + Sleep Consolidation")
+    p.add_argument("--preset", type=str, default="junkie-v2-500m")
+    p.add_argument("--checkpoint_dir", type=Path, default=Path("checkpoints/junkie_v2_500m"))
+    p.add_argument("--fineweb_bin", type=Path, default=Path("data/junkie_v2_fineweb_u16.bin"))
+    p.add_argument("--fineweb_sources", type=str, default=DEFAULT_FINEWEB_SOURCES)
+    p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    p.add_argument("--total_steps", type=int, default=10000)
+    p.add_argument("--batch_size", type=int, default=4)
+    p.add_argument("--grad_accum_steps", type=int, default=4)
+    p.add_argument("--seq_len", type=int, default=512)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--expert_lr", type=float, default=3e-4)
+    p.add_argument("--muon_lr", type=float, default=0.015)
+    p.add_argument("--rank", type=int, default=64)
+    p.add_argument("--steer_scale", type=float, default=0.35)
+    p.add_argument("--warmup_steps", type=int, default=300)
+    p.add_argument("--jev_weight", type=float, default=0.05)
+    p.add_argument("--programmatic_ratio", type=float, default=0.25)
+    p.add_argument("--eval_every", type=int, default=250)
+    p.add_argument("--eval_batches", type=int, default=8)
+    p.add_argument("--save_every", type=int, default=250)
+    p.add_argument("--milestone_every", type=int, default=2000)
+    p.add_argument("--sleep_every", type=int, default=500)
+    p.add_argument("--sleep_steps", type=int, default=6)
+    p.add_argument("--sleep_batch_size", type=int, default=2)
+    p.add_argument("--log_every", type=int, default=10)
+    p.add_argument("--fixed_loops", type=int, default=None)
+    p.add_argument("--use_8bit_base", action="store_true")
+    p.add_argument("--no_grad_checkpoint", action="store_true")
+    p.add_argument("--auto_resume", action="store_true")
+    p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--log_file", type=Path, default=None)
+    p.add_argument("--seed", type=int, default=42)
+    return p
+
+
+def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
+    args = build_parser().parse_args(argv)
+    ckpt_dir = Path(args.checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    log_path = args.log_file if args.log_file is not None else (ckpt_dir / "train.log")
+    logger = DualLogger(log_path)
+
+    stop_requested = {"flag": False}
+
+    def _on_signal(signum, _frame):
+        stop_requested["flag"] = True
+        logger.log(f"Signal {signum} received — will finish step, save atomic checkpoint, and exit cleanly.")
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    try:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+
+        if args.device == "auto":
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            device = torch.device(args.device)
+
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            if sys.platform == "win32":
+                os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+            else:
+                os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+        tokenizer = load_tokenizer(args.tokenizer_path)
+        vocab_size = int(tokenizer.get_vocab_size())
+        sep_token_id = tokenizer.token_to_id("[SEP]")
+        if sep_token_id is None:
+            sep_token_id = getattr(tokenizer, "eos_token_id", None)
+        if sep_token_id is None:
+            sep_token_id = 3
+
+        sources = [Path(s.strip()) for s in args.fineweb_sources.split(",") if s.strip()]
+        fineweb_bin = ensure_fineweb_memmap(args.fineweb_bin, sources, tokenizer, sep_token_id, logger)
+        fineweb_sampler = FineWebMemmapSampler(fineweb_bin, args.seq_len, seed=args.seed)
+        prog_sampler = ProgrammaticBatchSampler(tokenizer, sep_token_id, args.seq_len, seed=args.seed + 11)
+
+        model, model_cfg = build_junkie_v2_from_preset(
+            args.preset,
+            vocab_size=vocab_size,
+            device=device,
+            grad_checkpoint=not args.no_grad_checkpoint,
+        )
+        tot_p, act_p = model.compute_exact_params()
+
+        optimizer = CentroidSteerOptimizer(
+            model,
+            lr=args.lr,
+            expert_lr=args.expert_lr,
+            muon_lr=args.muon_lr,
+            rank=args.rank,
+            steer_scale=args.steer_scale,
+            surprise_orth_blend=True,
+            use_muon=True,
+            use_8bit_base=bool(args.use_8bit_base),
+        )
+        replay_buffer = VerifiedReplayBuffer(ckpt_dir / "replay_buffer.sqlite")
+
+        start_step = 0
+        tokens_seen = 0
+        best_eval_loss = float("inf")
+        sleep_cycles = 0
+        last_eval: dict[str, float] = {}
+        last_sample = ""
+
+        latest_path = ckpt_dir / "latest.pt"
+        if args.auto_resume and latest_path.is_file():
+            logger.log(f"Resuming from {latest_path} ...")
+            ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+            model.load_state_dict(ckpt["model_state_dict"])
+            if "optimizer_state_dict" in ckpt:
+                optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+            start_step = int(ckpt.get("step", 0))
+            tokens_seen = int(ckpt.get("tokens_seen", 0))
+            best_eval_loss = float(ckpt.get("best_eval_loss", float("inf")))
+            sleep_cycles = int(ckpt.get("sleep_cycles", 0))
+            if "py_rng" in ckpt:
+                random.setstate(ckpt["py_rng"])
+            if "np_rng" in ckpt:
+                np.random.set_state(ckpt["np_rng"])
+            logger.log(
+                f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}"
+            )
+
+        logger.log(
+            f"Junkie v2 Run | preset={args.preset} device={device} "
+            f"params={tot_p/1e6:.2f}M (active={act_p/1e6:.2f}M) "
+            f"train_tokens={fineweb_sampler.train_end:,} holdout_tokens={fineweb_sampler.total_tokens - fineweb_sampler.train_end:,} "
+            f"B={args.batch_size}x{args.grad_accum_steps} S={args.seq_len} ({args.batch_size * args.grad_accum_steps * args.seq_len:,} tok/step)"
+        )
+
+        loop_rng = random.Random(args.seed + start_step)
+        mix_rng = random.Random(args.seed + 99 + start_step)
+        metrics_path = ckpt_dir / "metrics.jsonl"
+        telemetry_path = ckpt_dir / "telemetry.json"
+        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
+        run_t0 = time.perf_counter()
+        ema_tok_s = 0.0
+        step = start_step
+
+        def _save_ckpt(path: Path, cur_step: int) -> None:
+            payload = {
+                "step": cur_step,
+                "tokens_seen": tokens_seen,
+                "best_eval_loss": best_eval_loss,
+                "sleep_cycles": sleep_cycles,
+                "preset": args.preset,
+                "model_config": model_cfg,
+                "model_state_dict": model.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "py_rng": random.getstate(),
+                "np_rng": np.random.get_state(),
+                "saved_at": _now_iso(),
+            }
+            _atomic_torch_save(payload, path)
+
+        model.train()
+        for step in range(start_step + 1, args.total_steps + 1):
+            step_t0 = time.perf_counter()
+            current_lr = _cosine_lr(step, args.total_steps, args.lr, args.warmup_steps)
+            optimizer.set_lr(current_lr)
+            optimizer.zero_grad()
+
+            progress_frac = float(step) / max(1.0, float(args.total_steps))
+            prog_diff = 1 if progress_frac < 0.25 else (2 if progress_frac < 0.55 else (3 if progress_frac < 0.80 else 4))
+            num_loops = _choose_loop_count(step, args.total_steps, loop_rng, args.fixed_loops)
+
+            accum_ce = 0.0
+            accum_jev = 0.0
+            accum_surp = 0.0
+            accum_delta = 0.0
+            valid_micros = 0
+            step_tokens = 0
+            aborted_nonfinite = False
+
+            for _micro in range(max(1, args.grad_accum_steps)):
+                use_prog = mix_rng.random() < float(args.programmatic_ratio)
+                if use_prog:
+                    x, y, _ = prog_sampler.sample_train_batch(args.batch_size, prog_diff, device)
+                else:
+                    x, y = fineweb_sampler.sample_train_batch(args.batch_size, device)
+
+                with amp_ctx:
+                    out = model(
+                        x,
+                        num_loops=num_loops,
+                        adaptive_halt=False,
+                        return_dict=True,
+                        update_stats=True,
+                        compute_jev_loss=True,
+                        surprise_bonus=0.10 if use_prog else 0.0,
+                    )
+                    ce_loss = F.cross_entropy(
+                        out.logits.float().reshape(-1, vocab_size),
+                        y.reshape(-1),
+                        ignore_index=-100,
+                    )
+                    jev_loss = out.jev_loss if out.jev_loss is not None else torch.zeros((), device=device)
+                    total_loss = (ce_loss + float(args.jev_weight) * jev_loss) / float(max(1, args.grad_accum_steps))
+
+                if not torch.isfinite(total_loss):
+                    aborted_nonfinite = True
+                    break
+
+                total_loss.backward()
+                accum_ce += float(ce_loss.detach().item())
+                accum_jev += float(jev_loss.detach().item())
+                accum_surp += float(out.mean_surprise)
+                accum_delta += float(out.state_deltas[-1]) if out.state_deltas else 0.0
+                valid_micros += 1
+                step_tokens += int(x.numel())
+
+            if aborted_nonfinite or valid_micros == 0:
+                optimizer.zero_grad()
+                logger.log(f"[WARN] Non-finite loss encountered at step {step}; skipped update.")
+                continue
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+            if not math.isfinite(grad_norm):
+                optimizer.zero_grad()
+                logger.log(f"[WARN] Non-finite grad_norm={grad_norm} at step {step}; skipped update.")
+                continue
+
+            mean_ce = accum_ce / valid_micros
+            mean_jev = accum_jev / valid_micros
+            mean_surp = accum_surp / valid_micros
+            mean_delta = accum_delta / valid_micros
+
+            optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
+            optimizer.step()
+            tokens_seen += step_tokens
+
+            dt_step = max(1e-4, time.perf_counter() - step_t0)
+            inst_tok_s = float(step_tokens) / dt_step
+            ema_tok_s = inst_tok_s if ema_tok_s == 0.0 else (0.9 * ema_tok_s + 0.1 * inst_tok_s)
+            vram_mb = (
+                float(torch.cuda.max_memory_allocated(device) / (1024**2)) if device.type == "cuda" else 0.0
+            )
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+
+            if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.total_steps):
+                last_eval = evaluate_holdouts(
+                    model,
+                    fineweb_sampler,
+                    prog_sampler,
+                    device,
+                    vocab_size=vocab_size,
+                    eval_batches=args.eval_batches,
+                    eval_batch_size=min(2, args.batch_size),
+                    eval_loops=2,
+                )
+                last_sample = greedy_generate(
+                    model,
+                    tokenizer,
+                    "Science and computation advance when",
+                    device,
+                    max_new_tokens=36,
+                    num_loops=2,
+                )
+                logger.log(
+                    f"[Eval @ step {step}] eval_loss={last_eval['eval_loss']:.4f} "
+                    f"eval_ppl={last_eval['eval_ppl']:.2f} prog_eval={last_eval['prog_eval_loss']:.4f} "
+                    f"| sample: {last_sample[:140]!r}"
+                )
+                if last_eval["eval_loss"] < best_eval_loss:
+                    best_eval_loss = last_eval["eval_loss"]
+                    _save_ckpt(ckpt_dir / "best.pt", step)
+
+            if args.sleep_every > 0 and step % args.sleep_every == 0:
+                run_sleep_cycle(
+                    step=step,
+                    model=model,
+                    optimizer=optimizer,
+                    replay_buffer=replay_buffer,
+                    fineweb_sampler=fineweb_sampler,
+                    prog_sampler=prog_sampler,
+                    tokenizer=tokenizer,
+                    device=device,
+                    vocab_size=vocab_size,
+                    current_lr=current_lr,
+                    total_steps=args.total_steps,
+                    sleep_steps=args.sleep_steps,
+                    sleep_batch_size=args.sleep_batch_size,
+                    logger=logger,
+                )
+                sleep_cycles += 1
+
+            if args.save_every > 0 and (step % args.save_every == 0 or step == args.total_steps):
+                _save_ckpt(latest_path, step)
+
+            if args.milestone_every > 0 and step % args.milestone_every == 0:
+                _save_ckpt(ckpt_dir / f"step_{step}.pt", step)
+
+            rem_tokens = max(0, (args.total_steps - step) * args.batch_size * args.grad_accum_steps * args.seq_len)
+            eta_hours = (rem_tokens / max(1.0, ema_tok_s)) / 3600.0
+            rec = {
+                "timestamp": _now_iso(),
+                "step": step,
+                "total_steps": args.total_steps,
+                "progress_pct": round(100.0 * step / max(1, args.total_steps), 2),
+                "tokens_seen": tokens_seen,
+                "loops": num_loops,
+                "lm_loss": round(mean_ce, 4),
+                "jev_loss": round(mean_jev, 4),
+                "mean_surprise": round(mean_surp, 5),
+                "final_delta": round(mean_delta, 5),
+                "grad_norm": round(grad_norm, 4),
+                "lr": round(current_lr, 8),
+                "tok_per_sec": round(inst_tok_s, 1),
+                "ema_tok_per_sec": round(ema_tok_s, 1),
+                "vram_peak_mb": round(vram_mb, 1),
+                "eta_hours": round(eta_hours, 2),
+                "sleep_cycles": sleep_cycles,
+                "best_eval_loss": round(best_eval_loss, 4) if math.isfinite(best_eval_loss) else None,
+                **last_eval,
+                "last_sample": last_sample[:200],
+            }
+
+            if step % max(1, args.log_every) == 0 or step == start_step + 1 or step == args.total_steps:
+                with open(metrics_path, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(rec) + "\n")
+                _atomic_write_json(rec, telemetry_path)
+                logger.log(
+                    f"step={step}/{args.total_steps} ({rec['progress_pct']:.1f}%) "
+                    f"T={num_loops} lm={mean_ce:.4f} jev={mean_jev:.4f} surp={mean_surp:.4f} "
+                    f"lr={current_lr:.2e} {inst_tok_s:.0f} tok/s vram={vram_mb:.0f}MB eta={eta_hours:.2f}h"
+                )
+
+            if stop_requested["flag"]:
+                _save_ckpt(latest_path, step)
+                _atomic_write_json({**rec, "stopped_gracefully": True}, telemetry_path)
+                logger.log(f"Graceful checkpoint saved at step {step}. Exiting.")
+                break
+
+        return {
+            "final_step": step,
+            "tokens_seen": tokens_seen,
+            "best_eval_loss": round(best_eval_loss, 4) if math.isfinite(best_eval_loss) else None,
+            "sleep_cycles": sleep_cycles,
+            "elapsed_sec": round(time.perf_counter() - run_t0, 2),
+        }
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        logger.close()
+
+
+if __name__ == "__main__":
+    main()
