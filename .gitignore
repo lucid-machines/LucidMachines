@@ -44,6 +44,8 @@ my_data.txt
 tokenized_data.pt
 data/*large*.jsonl
 data/*.bin
+data/junkie_v2_shards/
+memory_packs/
 
 # LaTeX intermediates
 *.aux
