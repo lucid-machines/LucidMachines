@@ -13,10 +13,42 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 import numpy as np
-from datasets import DownloadConfig, load_dataset
-from tokenizers import Tokenizer
 
-from lucid_machines.data.dataset import _extract_sample_text, parse_dataset_mix
+
+def _ensure_hf_env() -> str | None:
+    """Ensure HF Hub timeouts and HF_TOKEN (env or .env) are loaded before opening streams."""
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
+    os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
+    if token:
+        return token
+    for env_path in (Path(".env"), Path(__file__).resolve().parents[1] / ".env"):
+        if not env_path.is_file():
+            continue
+        try:
+            for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                key = k.strip()
+                if key not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+                    continue
+                val = v.strip().strip('"').strip("'").strip()
+                if val:
+                    os.environ["HF_TOKEN"] = val
+                    return val
+        except OSError:
+            continue
+    return None
+
+
+_HF_TOKEN_BOOT = _ensure_hf_env()
+
+from datasets import DownloadConfig, load_dataset  # noqa: E402
+from tokenizers import Tokenizer  # noqa: E402
+
+from lucid_machines.data.dataset import _extract_sample_text, parse_dataset_mix  # noqa: E402
 
 DEFAULT_PRESET_TOKENS: dict[str, int] = {
     "junkie_stage1": 20_000_000_000,
@@ -74,7 +106,7 @@ def _default_stream_factory(repo: str, cfg: str | None) -> Iterator[dict]:
 
         return _local_iter()
 
-    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
+    token = _ensure_hf_env()
     ds = load_dataset(
         repo,
         name=cfg,
@@ -224,6 +256,14 @@ def prepare_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
     safe_name = preset if preset.isidentifier() else "custom_mix"
     factory = stream_factory or _default_stream_factory
+    if stream_factory is None:
+        tok_loaded = bool(_ensure_hf_env())
+        print(
+            "🔑 HF Hub token loaded from environment/.env (timeout=60s)"
+            if tok_loaded
+            else "ℹ️ No HF_TOKEN found in environment/.env (unauthenticated HF Hub limits apply)",
+            flush=True,
+        )
 
     if not sharded:
         bin_path = out_dir / f"{safe_name}.bin"
