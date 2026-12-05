@@ -259,3 +259,66 @@ class TestEngramMemoryCPU(unittest.TestCase):
 
             rb = VerifiedReplayBuffer(replay_path)
             self.assertGreaterEqual(rb.stats()["total_entries"], 1)
+
+    def test_cli_streaming_hf_preset_zero_disk_raw(self) -> None:
+        torch.manual_seed(55)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg()
+        model = JunkieV2Transformer(cfg)
+
+        def _fake_stream_factory(repo: str, config: str | None):
+            for i in range(4):
+                yield {
+                    "task": f"Stream task {repo}/{config} #{i}",
+                    "thought": "Zero-disk single-pass streaming memory compression",
+                    "tool_call": f"eval_step({i})",
+                    "tool_result": "pass",
+                    "final_answer": f"ans_{i}",
+                }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_path = tmp_dir / "tiny.pt"
+            mem_dir = tmp_dir / "stream_mem"
+            torch.save(
+                {
+                    "step": 5,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+
+            summary = ingest_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--hf_preset",
+                    "junkie_agentic",
+                    "--max_stream_docs",
+                    "6",
+                    "--max_stream_tokens",
+                    "200",
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--device",
+                    "cpu",
+                    "--precision",
+                    "bf16",
+                    "--rank",
+                    "16",
+                    "--write_surprise_threshold",
+                    "0.0",
+                    "--force_episodic",
+                ],
+                tokenizer=tok,
+                stream_factory=_fake_stream_factory,
+            )
+            self.assertEqual(summary["files_ingested"], 0)
+            self.assertGreater(summary["stream_docs_ingested"], 0)
+            self.assertGreater(summary["stream_tokens_ingested"], 0)
+            self.assertGreater(summary["engrams_added_now"], 0)
+            self.assertTrue((mem_dir / "memory_meta.json").is_file())
+            self.assertTrue((mem_dir / "cartridge.pt").is_file())
+            self.assertFalse(any(p.suffix in {".jsonl", ".txt"} for p in tmp_dir.rglob("*")))

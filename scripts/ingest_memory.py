@@ -12,9 +12,10 @@ import argparse
 import contextlib
 import dataclasses
 import json
+import random
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import torch
 
@@ -187,6 +188,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, default="junkie-v2-500m", help="Preset name or config JSON")
     p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
     p.add_argument("--input", type=Path, nargs="*", default=[], help="Files or directories to ingest")
+    p.add_argument("--hf_preset", type=str, default=None, help="Optional HF mix preset or repo:cfg:weight to stream with zero raw disk files")
+    p.add_argument("--max_stream_docs", type=int, default=200, help="Maximum documents to ingest from --hf_preset")
+    p.add_argument("--max_stream_tokens", type=int, default=50_000, help="Maximum tokens to ingest from --hf_preset")
     p.add_argument("--memory_dir", type=Path, required=True, help="Directory for persistent HashEngramMemory + cartridge.pt")
     p.add_argument("--precision", type=str, default="auto", choices=("auto", "bf16", "fp8", "mxfp8", "nvfp4"))
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
@@ -258,10 +262,42 @@ def _run_ab_query(
     }
 
 
+def _iter_stream_documents(
+    hf_preset: str,
+    *,
+    max_docs: int,
+    stream_factory: Optional[Callable[[str, str | None], Iterator[dict]]] = None,
+    seed: int = 42,
+) -> Iterator[tuple[str, str]]:
+    from scripts.prepare_local_dataset import _default_stream_factory, _open_weighted_streams
+
+    factory = stream_factory or _default_stream_factory
+    _specs, active = _open_weighted_streams(hf_preset, factory)
+    rng = random.Random(int(seed))
+    yielded = 0
+    while active and yielded < int(max_docs):
+        weights = [entry[2] for entry in active]
+        idx = rng.choices(range(len(active)), weights=weights, k=1)[0]
+        repo, cfg, w, it = active[idx]
+        try:
+            sample = next(it)
+        except StopIteration:
+            active.pop(idx)
+            continue
+        except Exception:
+            active.pop(idx)
+            continue
+        txt = _extract_sample_text(sample)
+        if txt.strip():
+            yielded += 1
+            yield f"hf://{repo}" + (f"/{cfg}" if cfg else ""), txt
+
+
 def main(
     argv: Optional[list[str]] = None,
     *,
     tokenizer: Any = None,
+    stream_factory: Optional[Callable[[str, str | None], Iterator[dict]]] = None,
 ) -> dict[str, Any]:
     args = build_parser().parse_args(argv)
     if args.device == "auto":
@@ -315,6 +351,8 @@ def main(
     total_tokens = 0
     total_engrams_added = 0
     total_episodic_added = 0
+    stream_docs = 0
+    stream_tokens = 0
 
     with ctx_fn():
         for fp in files:
@@ -330,6 +368,31 @@ def main(
                     source=str(fp),
                     force_episodic=bool(args.force_episodic),
                 )
+                total_tokens += int(res["tokens_ingested"])
+                total_engrams_added += int(res["engrams_written"])
+                total_episodic_added += int(res["episodic_written"])
+
+        if args.hf_preset:
+            for src_label, doc in _iter_stream_documents(
+                args.hf_preset,
+                max_docs=int(args.max_stream_docs),
+                stream_factory=stream_factory,
+            ):
+                if stream_tokens >= int(args.max_stream_tokens):
+                    break
+                res = memory.ingest_text(
+                    model,
+                    tok,
+                    doc,
+                    chunk_size=int(args.chunk_size),
+                    num_loops=int(args.num_loops),
+                    cartridge=cartridge,
+                    use_delta_rule=bool(args.use_delta_rule),
+                    source=src_label,
+                    force_episodic=bool(args.force_episodic),
+                )
+                stream_docs += 1
+                stream_tokens += int(res["tokens_ingested"])
                 total_tokens += int(res["tokens_ingested"])
                 total_engrams_added += int(res["engrams_written"])
                 total_episodic_added += int(res["episodic_written"])
@@ -367,6 +430,8 @@ def main(
         "sm": f"{caps.compute_capability[0]}.{caps.compute_capability[1]}",
         "triton": is_triton_available(),
         "files_ingested": len(files),
+        "stream_docs_ingested": stream_docs,
+        "stream_tokens_ingested": stream_tokens,
         "tokens_ingested_now": total_tokens,
         "engrams_added_now": total_engrams_added,
         "episodic_added_now": total_episodic_added,
