@@ -75,6 +75,8 @@ class JunkieV2Output:
     calm_margins: list[float] = field(default_factory=list)
     calm_entropies: list[float] = field(default_factory=list)
     exit_policy: str = "jev"
+    engram_hits: int = 0
+    episodic_recalls: int = 0
 
 
 class JunkieV2Transformer(nn.Module):
@@ -234,6 +236,7 @@ class JunkieV2Transformer(nn.Module):
         prev_delta: float,
         update_stats: bool,
         surprise_bonus: float,
+        loop_states: Optional[list[Optional[torch.Tensor]]] = None,
     ) -> torch.Tensor:
         t_norm = float(t_step) / max(1.0, float(total_loops))
         inv_T = 1.0 / max(1.0, float(total_loops))
@@ -243,16 +246,19 @@ class JunkieV2Transformer(nn.Module):
             h = h + inj.to(h.dtype) * h_prelude
 
         loop_ctx = (t_norm, min(2.0, max(0.0, float(prev_delta))))
-        for blk, step_norm in zip(self.loop_core, self.loop_step_norms):
+        for idx, (blk, step_norm) in enumerate(zip(self.loop_core, self.loop_step_norms)):
             h_in = step_norm(h, t_norm=t_norm, inv_T=inv_T)
-            h_blk, _, _ = blk(
+            blk_cache = {"state": loop_states[idx], "offset": 0} if loop_states is not None else None
+            h_blk, _, new_cache = blk(
                 h_in,
                 return_exit=False,
-                cache=None,
+                cache=blk_cache,
                 update_stats=update_stats,
                 loop_context=loop_ctx,
                 surprise_bonus=surprise_bonus,
             )
+            if loop_states is not None and isinstance(new_cache, dict):
+                loop_states[idx] = new_cache.get("state")
             h = h_blk
 
         alpha = float(self.config.damping_alpha)
@@ -265,14 +271,47 @@ class JunkieV2Transformer(nn.Module):
             return damped
         return h_curr + gate * (damped - h_curr)
 
-    def _run_coda_norm(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
+    def _run_coda_norm(
+        self,
+        h: torch.Tensor,
+        *,
+        update_stats: bool = False,
+        memory_cartridge: Optional[Any] = None,
+        update_cartridge: bool = False,
+    ) -> torch.Tensor:
         h_out = h
-        for blk in self.coda:
-            h_out, _, _ = blk(h_out, return_exit=False, cache=None, update_stats=update_stats)
+        for idx, blk in enumerate(self.coda):
+            blk_cache = (
+                {
+                    "state": memory_cartridge.get_state(
+                        "coda", idx, batch_size=h_out.size(0), device=h_out.device, dtype=h_out.dtype
+                    ),
+                    "offset": 0,
+                }
+                if memory_cartridge is not None
+                else None
+            )
+            h_out, _, new_cache = blk(h_out, return_exit=False, cache=blk_cache, update_stats=update_stats)
+            if memory_cartridge is not None and update_cartridge and isinstance(new_cache, dict):
+                memory_cartridge.set_state("coda", idx, new_cache.get("state"))
         return self.final_norm(h_out)
 
-    def _project_head(self, h: torch.Tensor, *, update_stats: bool = False) -> torch.Tensor:
-        return self.final_head(self._run_coda_norm(h, update_stats=update_stats))
+    def _project_head(
+        self,
+        h: torch.Tensor,
+        *,
+        update_stats: bool = False,
+        memory_cartridge: Optional[Any] = None,
+        update_cartridge: bool = False,
+    ) -> torch.Tensor:
+        return self.final_head(
+            self._run_coda_norm(
+                h,
+                update_stats=update_stats,
+                memory_cartridge=memory_cartridge,
+                update_cartridge=update_cartridge,
+            )
+        )
 
     def forward(
         self,
@@ -291,13 +330,47 @@ class JunkieV2Transformer(nn.Module):
         use_chunked_ce: bool = False,
         ce_chunk_size: int = 1024,
         ignore_index: int = -100,
+        memory: Optional[Any] = None,
+        memory_cartridge: Optional[Any] = None,
+        update_cartridge: bool = False,
+        memory_alpha: float = 0.15,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
         x = self.token_embed(input_ids)
-        for blk in self.prelude:
-            x, _, _ = blk(x, return_exit=False, cache=None, update_stats=update_stats)
+        for idx, blk in enumerate(self.prelude):
+            blk_cache = (
+                {
+                    "state": memory_cartridge.get_state(
+                        "prelude", idx, batch_size=x.size(0), device=x.device, dtype=x.dtype
+                    ),
+                    "offset": 0,
+                }
+                if memory_cartridge is not None
+                else None
+            )
+            x, _, new_cache = blk(x, return_exit=False, cache=blk_cache, update_stats=update_stats)
+            if memory_cartridge is not None and update_cartridge and isinstance(new_cache, dict):
+                memory_cartridge.set_state("prelude", idx, new_cache.get("state"))
+
+        engram_hits = 0
+        if memory is not None:
+            delta_eng, engram_hits = memory.retrieve_engram_residual(
+                input_ids, x, alpha=float(memory_alpha)
+            )
+            if engram_hits > 0:
+                x = x + delta_eng.to(device=x.device, dtype=x.dtype)
+
         h_prelude = x
+
+        loop_states: Optional[list[Optional[torch.Tensor]]] = None
+        if memory_cartridge is not None:
+            loop_states = [
+                memory_cartridge.get_state(
+                    "loop_core", idx, batch_size=x.size(0), device=x.device, dtype=x.dtype
+                )
+                for idx in range(len(self.loop_core))
+            ]
 
         h = h_prelude
         state_deltas: list[float] = []
@@ -307,6 +380,7 @@ class JunkieV2Transformer(nn.Module):
         loop_hiddens: list[torch.Tensor] = []
         halted_early = False
         loops_used = 0
+        episodic_recalls = 0
         prev_delta = 1.0
         jev_losses: list[torch.Tensor] = []
         precomputed_logits: Optional[torch.Tensor] = None
@@ -321,6 +395,7 @@ class JunkieV2Transformer(nn.Module):
                 prev_delta=prev_delta,
                 update_stats=update_stats,
                 surprise_bonus=surprise_bonus,
+                loop_states=loop_states,
             )
             loops_used = t_idx
             if collect_loop_hiddens:
@@ -345,6 +420,16 @@ class JunkieV2Transformer(nn.Module):
 
             if self.training and update_stats:
                 self.ema_target.update_from(self.final_norm if hasattr(self.final_norm, "weight") else None)
+
+            if (
+                memory is not None
+                and t_idx < T_loops
+                and s_val >= float(getattr(memory, "recall_surprise_threshold", 0.08))
+            ):
+                delta_ep, ep_hits = memory.retrieve_episodic_residual(h, alpha=float(memory_alpha))
+                if ep_hits:
+                    h = h + delta_ep.to(device=h.device, dtype=h.dtype)
+                    episodic_recalls += len(ep_hits)
 
             should_halt = jev_halt
             cand_logits: Optional[torch.Tensor] = None
@@ -373,9 +458,18 @@ class JunkieV2Transformer(nn.Module):
                         precomputed_logits = cand_logits
                     break
 
+        if memory_cartridge is not None and update_cartridge and loop_states is not None:
+            for idx, st in enumerate(loop_states):
+                memory_cartridge.set_state("loop_core", idx, st)
+
         lm_loss_val: Optional[torch.Tensor] = None
         if targets is not None and use_chunked_ce and precomputed_logits is None:
-            h_norm = self._run_coda_norm(h, update_stats=update_stats)
+            h_norm = self._run_coda_norm(
+                h,
+                update_stats=update_stats,
+                memory_cartridge=memory_cartridge,
+                update_cartridge=update_cartridge,
+            )
             lm_loss_val = chunked_cross_entropy_from_hidden(
                 h_norm,
                 self.final_head,
@@ -386,7 +480,16 @@ class JunkieV2Transformer(nn.Module):
             )
             logits = None
         else:
-            logits = precomputed_logits if precomputed_logits is not None else self._project_head(h, update_stats=update_stats)
+            logits = (
+                precomputed_logits
+                if precomputed_logits is not None
+                else self._project_head(
+                    h,
+                    update_stats=update_stats,
+                    memory_cartridge=memory_cartridge,
+                    update_cartridge=update_cartridge,
+                )
+            )
             if targets is not None:
                 lm_loss_val = fast_cross_entropy(
                     logits,
@@ -415,6 +518,8 @@ class JunkieV2Transformer(nn.Module):
             calm_margins=calm_margins,
             calm_entropies=calm_entropies,
             exit_policy=policy,
+            engram_hits=int(engram_hits),
+            episodic_recalls=int(episodic_recalls),
         )
 
     def plastic_parameters(self) -> list[nn.Parameter]:

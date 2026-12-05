@@ -1,0 +1,945 @@
+"""Three-tier zero-training persistent memory for Junkie v2:
+Tier 1: Multi-head n-gram blake2b Hash Engram table (O(1) latent key-value recall).
+Tier 2: Compact GLA / Gated DeltaNet recurrent fast-weight Memory Cartridges.
+Tier 3: JEV surprise-gated Episodic Latent Bank for inter-loop multi-hop retrieval & Sleep export.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "wb") as fp:
+        np.save(fp, arr, allow_pickle=False)
+    os.replace(tmp, path)
+
+
+def _clamp_delta(delta: torch.Tensor, ref: torch.Tensor, max_rel_norm: float) -> torch.Tensor:
+    """Bound injected memory residual relative to hidden RMS norm so forward dynamics stay stable."""
+    if max_rel_norm <= 0.0:
+        return torch.zeros_like(delta)
+    ref_norm = ref.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
+    d_norm = delta.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    cap = float(max_rel_norm) * ref_norm
+    scale = torch.clamp(cap / d_norm, max=1.0)
+    return (delta.float() * scale).to(dtype=delta.dtype)
+
+
+@dataclass
+class DeltaNetMemoryCartridge:
+    """Compact fast-weight GLA / Gated DeltaNet recurrent state snapshot across all layers."""
+
+    preset: str = ""
+    hidden_dim: int = 0
+    num_heads: int = 0
+    head_dim: int = 0
+    tokens_ingested: int = 0
+    use_delta_rule: bool = True
+    sources: list[str] = field(default_factory=list)
+    created_at: str = field(default_factory=_now_iso)
+    states: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    @staticmethod
+    def _key(section: str, idx: int) -> str:
+        return f"{section}.{int(idx)}"
+
+    def get_state(
+        self,
+        section: str,
+        idx: int,
+        *,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Optional[torch.Tensor]:
+        raw = self.states.get(self._key(section, idx))
+        if raw is None:
+            return None
+        t = raw.to(device=device, dtype=dtype)
+        if t.size(0) == 1 and batch_size > 1:
+            t = t.expand(batch_size, -1, -1, -1).contiguous()
+        elif t.size(0) != batch_size:
+            t = t[:1].expand(batch_size, -1, -1, -1).contiguous()
+        return t
+
+    def set_state(self, section: str, idx: int, state: Optional[torch.Tensor]) -> None:
+        if state is None:
+            return
+        s = state.detach()
+        if not bool(torch.isfinite(s).all().item()):
+            return
+        if s.size(0) > 1:
+            s = s.float().mean(dim=0, keepdim=True)
+        else:
+            s = s[:1]
+        max_abs = float(s.abs().max().item()) if s.numel() > 0 else 0.0
+        store_dtype = torch.float16 if max_abs <= 60000.0 else torch.float32
+        self.states[self._key(section, idx)] = s.to(device="cpu", dtype=store_dtype).contiguous()
+
+    def size_bytes(self) -> int:
+        return sum(int(t.numel()) * int(t.element_size()) for t in self.states.values())
+
+    def save(self, path: str | Path) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".tmp")
+        payload = {
+            "preset": self.preset,
+            "hidden_dim": int(self.hidden_dim),
+            "num_heads": int(self.num_heads),
+            "head_dim": int(self.head_dim),
+            "tokens_ingested": int(self.tokens_ingested),
+            "use_delta_rule": bool(self.use_delta_rule),
+            "sources": list(self.sources),
+            "created_at": self.created_at,
+            "states": self.states,
+        }
+        torch.save(payload, tmp)
+        os.replace(tmp, out)
+        return out
+
+    @classmethod
+    def load(cls, path: str | Path) -> "DeltaNetMemoryCartridge":
+        raw = torch.load(Path(path), map_location="cpu", weights_only=False)
+        return cls(
+            preset=str(raw.get("preset", "")),
+            hidden_dim=int(raw.get("hidden_dim", 0)),
+            num_heads=int(raw.get("num_heads", 0)),
+            head_dim=int(raw.get("head_dim", 0)),
+            tokens_ingested=int(raw.get("tokens_ingested", 0)),
+            use_delta_rule=bool(raw.get("use_delta_rule", True)),
+            sources=[str(s) for s in raw.get("sources", [])],
+            created_at=str(raw.get("created_at", _now_iso())),
+            states={str(k): v.detach().cpu() for k, v in (raw.get("states") or {}).items()},
+        )
+
+    @classmethod
+    def blend(
+        cls,
+        cartridges: Sequence["DeltaNetMemoryCartridge"],
+        weights: Optional[Sequence[float]] = None,
+    ) -> "DeltaNetMemoryCartridge":
+        if not cartridges:
+            raise ValueError("Need at least one cartridge to blend")
+        w_list = [1.0] * len(cartridges) if weights is None else [max(0.0, float(w)) for w in weights]
+        if len(w_list) != len(cartridges):
+            raise ValueError("weights length must match cartridges length")
+        w_sum = sum(w_list)
+        if w_sum <= 0.0:
+            raise ValueError("At least one cartridge blend weight must be positive")
+        norm_w = [w / w_sum for w in w_list]
+
+        all_keys: set[str] = set()
+        for c in cartridges:
+            all_keys.update(c.states.keys())
+
+        ref = cartridges[0]
+        blended = cls(
+            preset=ref.preset,
+            hidden_dim=ref.hidden_dim,
+            num_heads=ref.num_heads,
+            head_dim=ref.head_dim,
+            tokens_ingested=sum(c.tokens_ingested for c in cartridges),
+            use_delta_rule=all(c.use_delta_rule for c in cartridges),
+            sources=sorted({s for c in cartridges for s in c.sources}),
+        )
+        for key in sorted(all_keys):
+            acc: Optional[torch.Tensor] = None
+            active_w = 0.0
+            for c, w in zip(cartridges, norm_w):
+                st = c.states.get(key)
+                if st is None or w <= 0.0:
+                    continue
+                term = st.float() * float(w)
+                acc = term if acc is None else (acc + term)
+                active_w += w
+            if acc is not None and active_w > 0.0:
+                if active_w < 0.999999:
+                    acc = acc / active_w
+                section, idx_s = key.rsplit(".", 1)
+                blended.set_state(section, int(idx_s), acc)
+        return blended
+
+
+class MemoryResidualGate(nn.Module):
+    """Zero-initialized learnable gate for smooth fusion of non-parametric engram residuals."""
+
+    def __init__(self, hidden_dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        mid = max(16, min(128, hidden_dim // 4))
+        self.gate = nn.Sequential(
+            nn.Linear(hidden_dim * 2, mid),
+            nn.SiLU(),
+            nn.Linear(mid, 1),
+        )
+        self.out_scale = nn.Parameter(torch.zeros(1))
+        with torch.no_grad():
+            nn.init.eye_(self.proj.weight)
+            nn.init.zeros_(self.gate[-1].weight)
+            nn.init.constant_(self.gate[-1].bias, -2.0)
+
+    def forward(self, h: torch.Tensor, mem: torch.Tensor) -> torch.Tensor:
+        h_f = h.float()
+        m_f = self.proj(mem.to(dtype=self.proj.weight.dtype, device=self.proj.weight.device)).float()
+        g_in = torch.cat([h_f, m_f], dim=-1).to(dtype=self.gate[0].weight.dtype)
+        alpha = torch.sigmoid(self.gate(g_in)) * torch.tanh(self.out_scale).float()
+        return (alpha.to(dtype=h.dtype) * m_f.to(dtype=h.dtype))
+
+
+@dataclass
+class EpisodicRecord:
+    """Single surprise-gated episodic latent entry in Tier 3 memory."""
+
+    entry_id: int
+    content_hash: str
+    token_ids: list[int]
+    text_preview: str
+    surprise: float
+    recall_count: int = 0
+    verified: bool = False
+    lesson_kind: str = "fact"
+    source: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+class HashEngramMemory:
+    """Unified Tier 1 Hash Engram table + Tier 3 JEV Surprise-Gated Episodic Latent Bank."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        *,
+        rank: int = 64,
+        ngram_sizes: tuple[int, ...] = (2, 3),
+        max_engrams: int = 250_000,
+        write_surprise_threshold: float = 0.10,
+        recall_surprise_threshold: float = 0.08,
+        seed: int = 2026,
+    ) -> None:
+        self.hidden_dim = int(hidden_dim)
+        self.rank = max(4, min(int(rank), self.hidden_dim))
+        self.ngram_sizes = tuple(sorted({max(1, int(n)) for n in ngram_sizes}))
+        self.max_engrams = max(64, int(max_engrams))
+        self.write_surprise_threshold = float(write_surprise_threshold)
+        self.recall_surprise_threshold = float(recall_surprise_threshold)
+        self.seed = int(seed)
+
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
+        raw_proj = torch.randn(self.hidden_dim, self.rank, generator=gen, dtype=torch.float32)
+        q_basis, _ = torch.linalg.qr(raw_proj, mode="reduced")
+        self.basis: torch.Tensor = q_basis.contiguous()  # [D, R] orthonormal columns
+
+        # Tier 1: N-gram blake2b Hash Engrams
+        self._engram_vecs: dict[int, np.ndarray] = {}
+        self._engram_counts: dict[int, int] = {}
+        self._engram_surprise: dict[int, float] = {}
+        self._engram_next_tok: dict[int, int] = {}
+
+        # Tier 3: JEV Surprise-Gated Episodic Bank
+        self._episodic: list[EpisodicRecord] = []
+        self._ep_keys: Optional[np.ndarray] = None  # [N, R] float32 unit norm
+        self._ep_vals: Optional[np.ndarray] = None  # [N, R] float16
+        self._ep_hash_to_idx: dict[str, int] = {}
+        self._next_entry_id: int = 1
+
+    @staticmethod
+    def _hash_ngram(tokens: Sequence[int], n: int) -> int:
+        arr = np.asarray([int(n), *(int(t) & 0xFFFFFFFF for t in tokens)], dtype=np.uint32)
+        digest = hashlib.blake2b(arr.tobytes(), digest_size=8).digest()
+        return int.from_bytes(digest, byteorder="little", signed=False)
+
+    @staticmethod
+    def _content_hash(tokens: Sequence[int]) -> str:
+        arr = np.asarray([int(t) & 0xFFFFFFFF for t in tokens], dtype=np.uint32)
+        return hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
+
+    def compress(self, h: torch.Tensor) -> np.ndarray:
+        h_cpu = h.detach().float().cpu()
+        proj = torch.matmul(h_cpu, self.basis)
+        return proj.numpy().astype(np.float16, copy=False)
+
+    def decompress(self, comp: np.ndarray, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        t = torch.from_numpy(np.asarray(comp, dtype=np.float32)).float()
+        full = torch.matmul(t, self.basis.t())
+        return full.to(device=device, dtype=dtype)
+
+    def _evict_if_needed(self) -> None:
+        if len(self._engram_vecs) <= self.max_engrams:
+            return
+        drop_n = max(1, len(self._engram_vecs) - self.max_engrams + self.max_engrams // 10)
+        scored = sorted(
+            self._engram_vecs.keys(),
+            key=lambda k: float(self._engram_counts.get(k, 1)) * (1.0 + float(self._engram_surprise.get(k, 0.0))),
+        )
+        for k in scored[:drop_n]:
+            self._engram_vecs.pop(k, None)
+            self._engram_counts.pop(k, None)
+            self._engram_surprise.pop(k, None)
+            self._engram_next_tok.pop(k, None)
+
+    def _write_engram(self, key: int, vec_f16: np.ndarray, surprise: float, next_tok: int = -1) -> None:
+        prev = self._engram_vecs.get(key)
+        if prev is None:
+            self._engram_vecs[key] = np.array(vec_f16, dtype=np.float16, copy=True)
+            self._engram_counts[key] = 1
+            self._engram_surprise[key] = float(surprise)
+            if next_tok >= 0:
+                self._engram_next_tok[key] = int(next_tok)
+            self._evict_if_needed()
+            return
+        cnt = self._engram_counts.get(key, 1) + 1
+        alpha = 1.0 / float(min(cnt, 16))
+        blended = ((1.0 - alpha) * prev.astype(np.float32) + alpha * vec_f16.astype(np.float32)).astype(np.float16)
+        self._engram_vecs[key] = blended
+        self._engram_counts[key] = cnt
+        self._engram_surprise[key] = 0.9 * float(self._engram_surprise.get(key, surprise)) + 0.1 * float(surprise)
+        if next_tok >= 0:
+            self._engram_next_tok[key] = int(next_tok)
+
+    def record_episodic(
+        self,
+        *,
+        key_comp: np.ndarray,
+        val_comp: np.ndarray,
+        token_ids: Sequence[int],
+        surprise: float,
+        verified: bool = False,
+        lesson_kind: str = "fact",
+        source: str = "",
+        text_preview: str = "",
+    ) -> EpisodicRecord:
+        k_f32 = np.asarray(key_comp, dtype=np.float32).reshape(self.rank)
+        k_norm = float(np.linalg.norm(k_f32))
+        if k_norm > 1e-8:
+            k_f32 = k_f32 / k_norm
+        v_f16 = np.asarray(val_comp, dtype=np.float16).reshape(self.rank)
+
+        c_hash = self._content_hash(token_ids)
+        existing_idx = self._ep_hash_to_idx.get(c_hash)
+        if existing_idx is not None:
+            rec = self._episodic[existing_idx]
+            rec.surprise = max(rec.surprise, float(surprise))
+            rec.verified = rec.verified or bool(verified)
+            if verified and lesson_kind != "fact":
+                rec.lesson_kind = lesson_kind
+            if text_preview and not rec.text_preview:
+                rec.text_preview = text_preview[:400]
+            assert self._ep_keys is not None and self._ep_vals is not None
+            self._ep_keys[existing_idx] = k_f32
+            self._ep_vals[existing_idx] = v_f16
+            return rec
+
+        rec = EpisodicRecord(
+            entry_id=self._next_entry_id,
+            content_hash=c_hash,
+            token_ids=[int(t) for t in token_ids],
+            text_preview=text_preview[:400],
+            surprise=float(surprise),
+            recall_count=0,
+            verified=bool(verified),
+            lesson_kind=str(lesson_kind),
+            source=str(source),
+        )
+        self._next_entry_id += 1
+        idx = len(self._episodic)
+        self._episodic.append(rec)
+        self._ep_hash_to_idx[c_hash] = idx
+
+        k_row = k_f32[None, :]
+        v_row = v_f16[None, :]
+        if self._ep_keys is None or self._ep_vals is None:
+            self._ep_keys = k_row
+            self._ep_vals = v_row
+        else:
+            self._ep_keys = np.vstack([self._ep_keys, k_row])
+            self._ep_vals = np.vstack([self._ep_vals, v_row])
+        return rec
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _delta_rule_context(model: Any, enable: bool):
+        touched: list[tuple[Any, bool]] = []
+        was_training = bool(model.training)
+        model.eval()
+        try:
+            if enable:
+                for blk in (*model.prelude, *model.loop_core, *model.coda):
+                    gla = getattr(getattr(blk, "attn", None), "gla", None)
+                    if gla is not None and hasattr(gla, "use_delta_rule"):
+                        touched.append((gla, bool(gla.use_delta_rule)))
+                        gla.use_delta_rule = True
+            yield
+        finally:
+            for gla, prev in touched:
+                gla.use_delta_rule = prev
+            model.train(was_training)
+
+    @torch.no_grad()
+    def ingest_tokens(
+        self,
+        model: Any,
+        token_ids: Sequence[int] | torch.Tensor,
+        *,
+        chunk_size: int = 256,
+        num_loops: int = 2,
+        cartridge: Optional[DeltaNetMemoryCartridge] = None,
+        use_delta_rule: bool = True,
+        source: str = "stream",
+        text_decoder: Optional[Callable[[list[int]], str]] = None,
+        force_episodic: bool = False,
+    ) -> dict[str, Any]:
+        """Ingest a token sequence in one no-grad forward pass across all three memory tiers."""
+        if torch.is_tensor(token_ids):
+            toks = [int(t) for t in token_ids.reshape(-1).tolist()]
+        else:
+            toks = [int(t) for t in token_ids]
+        if not toks:
+            return {
+                "tokens_ingested": 0,
+                "chunks_processed": 0,
+                "engrams_written": 0,
+                "total_engrams": len(self._engram_vecs),
+                "episodic_written": 0,
+                "total_episodic": len(self._episodic),
+                "mean_surprise": 0.0,
+                "cartridge_bytes": cartridge.size_bytes() if cartridge is not None else 0,
+            }
+
+        device = next(model.parameters()).device
+        max_ctx = int(getattr(model.config, "rope_max_seq_len", chunk_size))
+        eff_chunk = max(2, min(int(chunk_size), max_ctx))
+        if cartridge is not None:
+            if cartridge.hidden_dim == 0:
+                cartridge.hidden_dim = int(model.hidden_dim)
+                cartridge.num_heads = int(model.num_heads)
+                cartridge.head_dim = int(model.head_dim)
+            if source and source not in cartridge.sources:
+                cartridge.sources.append(source)
+
+        engrams_written = 0
+        episodic_written = 0
+        chunks_processed = 0
+        surprises: list[float] = []
+
+        with self._delta_rule_context(model, bool(use_delta_rule and cartridge is not None)):
+            for start in range(0, len(toks), eff_chunk):
+                chunk_toks = toks[start : start + eff_chunk]
+                inp = torch.tensor([chunk_toks], dtype=torch.long, device=device)
+                out = model(
+                    inp,
+                    num_loops=int(num_loops),
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    collect_loop_hiddens=True,
+                    memory_cartridge=cartridge,
+                    update_cartridge=(cartridge is not None),
+                )
+                prelude_h = out.prelude_hidden[0] if out.prelude_hidden is not None else out.converged_hidden[0]
+                conv_h = out.converged_hidden[0]
+                surp = float(out.mean_surprise)
+                surprises.append(surp)
+                chunks_processed += 1
+
+                # Batch-compress all token hidden states in one matmul
+                conv_comp = self.compress(conv_h)  # [T_chunk, R] float16
+                t_len = len(chunk_toks)
+                for n in self.ngram_sizes:
+                    if t_len < n:
+                        continue
+                    for t_idx in range(n - 1, t_len):
+                        key = self._hash_ngram(chunk_toks[t_idx - n + 1 : t_idx + 1], n)
+                        next_tok = chunk_toks[t_idx + 1] if (t_idx + 1) < t_len else -1
+                        self._write_engram(key, conv_comp[t_idx], surp, next_tok=next_tok)
+                        engrams_written += 1
+
+                if force_episodic or surp >= self.write_surprise_threshold:
+                    key_vec = (0.5 * prelude_h.float() + 0.5 * conv_h.float()).mean(dim=0, keepdim=True)
+                    val_vec = conv_h.float().mean(dim=0, keepdim=True)
+                    k_comp = self.compress(key_vec)[0]
+                    v_comp = self.compress(val_vec)[0]
+                    preview = ""
+                    if text_decoder is not None:
+                        try:
+                            preview = text_decoder(chunk_toks[: min(128, len(chunk_toks))])
+                        except Exception:
+                            preview = ""
+                    self.record_episodic(
+                        key_comp=k_comp,
+                        val_comp=v_comp,
+                        token_ids=chunk_toks,
+                        surprise=surp,
+                        verified=False,
+                        lesson_kind="fact",
+                        source=source,
+                        text_preview=preview,
+                    )
+                    episodic_written += 1
+
+                if cartridge is not None:
+                    cartridge.tokens_ingested += t_len
+
+        return {
+            "tokens_ingested": len(toks),
+            "chunks_processed": chunks_processed,
+            "engrams_written": engrams_written,
+            "total_engrams": len(self._engram_vecs),
+            "episodic_written": episodic_written,
+            "total_episodic": len(self._episodic),
+            "mean_surprise": round(sum(surprises) / max(1, len(surprises)), 5),
+            "cartridge_bytes": cartridge.size_bytes() if cartridge is not None else 0,
+        }
+
+    @torch.no_grad()
+    def ingest_text(
+        self,
+        model: Any,
+        tokenizer: Any,
+        text: str,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        ids = list(tokenizer.encode(text).ids)
+        return self.ingest_tokens(
+            model,
+            ids,
+            text_decoder=getattr(tokenizer, "decode", None),
+            **kwargs,
+        )
+
+    @torch.no_grad()
+    def record_verified_lesson(
+        self,
+        model: Any,
+        prompt_ids: Sequence[int] | torch.Tensor,
+        fix_ids: Sequence[int] | torch.Tensor,
+        *,
+        error_signature: str = "",
+        source: str = "verifier",
+        num_loops: int = 2,
+        text_decoder: Optional[Callable[[list[int]], str]] = None,
+    ) -> dict[str, Any]:
+        """Store a verified error/task -> working fix transition into Tier 1 & Tier 3."""
+        p_toks = [int(t) for t in (prompt_ids.reshape(-1).tolist() if torch.is_tensor(prompt_ids) else prompt_ids)]
+        f_toks = [int(t) for t in (fix_ids.reshape(-1).tolist() if torch.is_tensor(fix_ids) else fix_ids)]
+        if not p_toks or not f_toks:
+            raise ValueError("Both prompt_ids and fix_ids must be non-empty")
+
+        device = next(model.parameters()).device
+        max_ctx = int(getattr(model.config, "rope_max_seq_len", 512))
+        p_clip = p_toks[-max_ctx:]
+        both_clip = (p_toks + f_toks)[-max_ctx:]
+
+        was_training = bool(model.training)
+        model.eval()
+        try:
+            p_out = model(torch.tensor([p_clip], dtype=torch.long, device=device), num_loops=num_loops, return_dict=True, update_stats=False, collect_loop_hiddens=True)
+            f_out = model(torch.tensor([both_clip], dtype=torch.long, device=device), num_loops=num_loops, return_dict=True, update_stats=False, collect_loop_hiddens=True)
+        finally:
+            model.train(was_training)
+
+        h_prompt = p_out.converged_hidden[0]
+        h_fix = f_out.converged_hidden[0]
+        lesson_surp = max(1.0, self.write_surprise_threshold, float(f_out.mean_surprise))
+
+        fix_comp = self.compress(h_fix[-1:])[0]
+        engrams_written = 0
+        for n in self.ngram_sizes:
+            if len(p_clip) >= n:
+                key = self._hash_ngram(p_clip[-n:], n)
+                self._write_engram(key, fix_comp, lesson_surp, next_tok=f_toks[0])
+                engrams_written += 1
+
+        k_comp = self.compress(h_prompt.float().mean(dim=0, keepdim=True))[0]
+        v_comp = self.compress(h_fix.float().mean(dim=0, keepdim=True))[0]
+        preview = error_signature.strip()
+        if not preview and text_decoder is not None:
+            try:
+                preview = text_decoder(both_clip[:128])
+            except Exception:
+                preview = ""
+        rec = self.record_episodic(
+            key_comp=k_comp,
+            val_comp=v_comp,
+            token_ids=both_clip,
+            surprise=lesson_surp,
+            verified=True,
+            lesson_kind="failure_fix",
+            source=source,
+            text_preview=preview,
+        )
+        return {
+            "entry_id": rec.entry_id,
+            "engrams_written": engrams_written,
+            "verified": rec.verified,
+            "total_episodic": len(self._episodic),
+        }
+
+    def retrieve_engram_residual(
+        self,
+        input_ids: torch.Tensor,
+        current_hidden: torch.Tensor,
+        *,
+        alpha: float = 0.15,
+        min_cosine: float = 0.0,
+        gate: Optional[MemoryResidualGate] = None,
+    ) -> tuple[torch.Tensor, int]:
+        """Lookup O(1) n-gram engrams across the batch and return norm-bounded residual delta."""
+        if not self._engram_vecs:
+            return torch.zeros_like(current_hidden), 0
+
+        ids_cpu = input_ids.detach().cpu().tolist()
+        B, T = input_ids.shape
+        matched_coords: list[tuple[int, int]] = []
+        matched_vecs: list[np.ndarray] = []
+
+        for b in range(B):
+            row = ids_cpu[b]
+            for t in range(T):
+                hits_t: list[np.ndarray] = []
+                for n in self.ngram_sizes:
+                    if t + 1 < n:
+                        continue
+                    key = self._hash_ngram(row[t - n + 1 : t + 1], n)
+                    vec = self._engram_vecs.get(key)
+                    if vec is not None:
+                        hits_t.append(vec)
+                if hits_t:
+                    avg_v = hits_t[0].astype(np.float32)
+                    for extra in hits_t[1:]:
+                        avg_v = avg_v + extra.astype(np.float32)
+                    avg_v = avg_v / float(len(hits_t))
+                    matched_coords.append((b, t))
+                    matched_vecs.append(avg_v)
+
+        if not matched_coords:
+            return torch.zeros_like(current_hidden), 0
+
+        stacked = np.stack(matched_vecs, axis=0)
+        decompressed = self.decompress(stacked, device=current_hidden.device, dtype=current_hidden.dtype)
+        b_idx = torch.tensor([c[0] for c in matched_coords], dtype=torch.long, device=current_hidden.device)
+        t_idx = torch.tensor([c[1] for c in matched_coords], dtype=torch.long, device=current_hidden.device)
+        h_sel = current_hidden[b_idx, t_idx]
+
+        if gate is not None:
+            upd = gate(h_sel, decompressed)
+        else:
+            cos = F.cosine_similarity(h_sel.float(), decompressed.float(), dim=-1, eps=1e-6)
+            weight = torch.clamp(cos, min=float(min_cosine), max=1.0).unsqueeze(-1)
+            upd = float(alpha) * weight.to(dtype=current_hidden.dtype) * decompressed
+
+        upd = _clamp_delta(upd, h_sel, max_rel_norm=float(alpha))
+        delta = torch.zeros_like(current_hidden)
+        delta[b_idx, t_idx] = upd
+        return delta, len(matched_coords)
+
+    def retrieve_episodic_residual(
+        self,
+        current_hidden: torch.Tensor,
+        *,
+        top_k: int = 4,
+        alpha: float = 0.15,
+        min_similarity: float = 0.25,
+        gate: Optional[MemoryResidualGate] = None,
+    ) -> tuple[torch.Tensor, list[dict[str, Any]]]:
+        """Semantic latent lookup over JEV-gated Episodic Bank between loop iterations."""
+        if not self._episodic or self._ep_keys is None or self._ep_vals is None:
+            return torch.zeros_like(current_hidden), []
+
+        B, T, _D = current_hidden.shape
+        q_raw = self.compress(current_hidden.float().mean(dim=1)).astype(np.float32)  # [B, R]
+        q_norms = np.linalg.norm(q_raw, axis=-1, keepdims=True)
+        q_norm = np.where(q_norms > 1e-8, q_raw / np.maximum(q_norms, 1e-8), 0.0)
+        sims = q_norm @ self._ep_keys.T  # [B, N]
+
+        k_eff = min(max(1, int(top_k)), len(self._episodic))
+        delta = torch.zeros_like(current_hidden)
+        hit_summaries: list[dict[str, Any]] = []
+
+        for b in range(B):
+            row_sims = sims[b]
+            cand_idx = np.argsort(-row_sims)[:k_eff]
+            kept_idx = [int(i) for i in cand_idx if float(row_sims[i]) >= float(min_similarity)]
+            if not kept_idx:
+                continue
+            kept_scores = row_sims[kept_idx]
+            exps = np.exp(kept_scores - np.max(kept_scores))
+            attn = (exps / np.maximum(exps.sum(), 1e-8)).astype(np.float32)
+            v_mix = (attn[:, None] * self._ep_vals[kept_idx].astype(np.float32)).sum(axis=0, keepdims=True)
+            v_full = self.decompress(v_mix, device=current_hidden.device, dtype=current_hidden.dtype).expand(T, -1)
+
+            max_sim = float(kept_scores[0])
+            h_b = current_hidden[b]
+            if gate is not None:
+                upd = gate(h_b, v_full)
+            else:
+                upd = (float(alpha) * min(1.0, max_sim)) * v_full
+            delta[b] = _clamp_delta(upd, h_b, max_rel_norm=float(alpha))
+
+            for i in kept_idx:
+                rec = self._episodic[i]
+                rec.recall_count += 1
+                hit_summaries.append(
+                    {
+                        "batch_idx": b,
+                        "entry_id": rec.entry_id,
+                        "similarity": round(float(row_sims[i]), 4),
+                        "verified": rec.verified,
+                        "lesson_kind": rec.lesson_kind,
+                        "source": rec.source,
+                    }
+                )
+
+        return delta, hit_summaries
+
+    def export_for_sleep_consolidation(
+        self,
+        replay_buffer: Any,
+        *,
+        tokenizer: Any = None,
+        min_recalls: int = 1,
+        max_items: int = 64,
+        include_verified: bool = True,
+        loop_count_t: int = 4,
+    ) -> int:
+        """Push frequently recalled or verified episodic entries into VerifiedReplayBuffer for Sleep distillation."""
+        eligible = [
+            rec
+            for rec in self._episodic
+            if (rec.recall_count >= int(min_recalls) or (include_verified and rec.verified))
+            and len(rec.token_ids) >= 2
+        ]
+        if not eligible:
+            return 0
+        eligible.sort(key=lambda r: (1 if r.verified else 0, r.recall_count, r.surprise), reverse=True)
+
+        min_surp = float(getattr(replay_buffer, "surprise_threshold", 0.25))
+        exported = 0
+        for rec in eligible[: int(max_items)]:
+            half = max(1, len(rec.token_ids) // 2)
+            p_ids = rec.token_ids[:half]
+            t_ids = rec.token_ids[half:]
+            if tokenizer is not None and hasattr(tokenizer, "decode"):
+                prompt = str(tokenizer.decode(p_ids)).strip()
+                target = str(tokenizer.decode(t_ids)).strip()
+            else:
+                prompt = " ".join(str(x) for x in p_ids)
+                target = " ".join(str(x) for x in t_ids)
+            if not prompt or not target:
+                continue
+            res = replay_buffer.record(
+                prompt,
+                target,
+                loop_count_t=int(loop_count_t),
+                surprise_score=max(float(rec.surprise), min_surp),
+                verifier_passed=True,
+                family=f"memory_{rec.lesson_kind}",
+            )
+            if res.get("stored"):
+                exported += 1
+        return exported
+
+    def save(self, dir_path: str | Path) -> Path:
+        root = Path(dir_path)
+        root.mkdir(parents=True, exist_ok=True)
+
+        if self._engram_vecs:
+            keys_sorted = sorted(self._engram_vecs.keys())
+            keys_arr = np.asarray(keys_sorted, dtype=np.uint64)
+            vecs_arr = np.stack([self._engram_vecs[k] for k in keys_sorted], axis=0).astype(np.float16, copy=False)
+            cnts_arr = np.asarray([self._engram_counts.get(k, 1) for k in keys_sorted], dtype=np.int32)
+            surp_arr = np.asarray([self._engram_surprise.get(k, 0.0) for k in keys_sorted], dtype=np.float32)
+            next_arr = np.asarray([self._engram_next_tok.get(k, -1) for k in keys_sorted], dtype=np.int32)
+        else:
+            keys_arr = np.empty((0,), dtype=np.uint64)
+            vecs_arr = np.empty((0, self.rank), dtype=np.float16)
+            cnts_arr = np.empty((0,), dtype=np.int32)
+            surp_arr = np.empty((0,), dtype=np.float32)
+            next_arr = np.empty((0,), dtype=np.int32)
+
+        _atomic_save_npy(root / "engram_keys.npy", keys_arr)
+        _atomic_save_npy(root / "engram_vecs.npy", vecs_arr)
+        _atomic_save_npy(root / "engram_counts.npy", cnts_arr)
+        _atomic_save_npy(root / "engram_surprise.npy", surp_arr)
+        _atomic_save_npy(root / "engram_next_tok.npy", next_arr)
+
+        ep_keys = self._ep_keys if self._ep_keys is not None else np.empty((0, self.rank), dtype=np.float32)
+        ep_vals = self._ep_vals if self._ep_vals is not None else np.empty((0, self.rank), dtype=np.float16)
+        _atomic_save_npy(root / "episodic_keys.npy", ep_keys.astype(np.float32, copy=False))
+        _atomic_save_npy(root / "episodic_vals.npy", ep_vals.astype(np.float16, copy=False))
+
+        db_path = root / "episodic_index.sqlite"
+        db_tmp = root / "episodic_index.sqlite.tmp"
+        if db_tmp.exists():
+            db_tmp.unlink()
+        conn = sqlite3.connect(str(db_tmp), timeout=10.0)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE episodic_records (
+                    idx INTEGER PRIMARY KEY,
+                    entry_id INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    token_ids_json TEXT NOT NULL,
+                    text_preview TEXT NOT NULL,
+                    surprise REAL NOT NULL,
+                    recall_count INTEGER NOT NULL,
+                    verified INTEGER NOT NULL,
+                    lesson_kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.executemany(
+                """
+                INSERT INTO episodic_records
+                (idx, entry_id, content_hash, token_ids_json, text_preview, surprise, recall_count, verified, lesson_kind, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        idx,
+                        rec.entry_id,
+                        rec.content_hash,
+                        json.dumps(rec.token_ids),
+                        rec.text_preview,
+                        rec.surprise,
+                        rec.recall_count,
+                        1 if rec.verified else 0,
+                        rec.lesson_kind,
+                        rec.source,
+                        rec.created_at,
+                    )
+                    for idx, rec in enumerate(self._episodic)
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        os.replace(db_tmp, db_path)
+
+        meta = {
+            "hidden_dim": self.hidden_dim,
+            "rank": self.rank,
+            "ngram_sizes": list(self.ngram_sizes),
+            "max_engrams": self.max_engrams,
+            "write_surprise_threshold": self.write_surprise_threshold,
+            "recall_surprise_threshold": self.recall_surprise_threshold,
+            "seed": self.seed,
+            "num_engrams": len(self._engram_vecs),
+            "num_episodic": len(self._episodic),
+            "next_entry_id": self._next_entry_id,
+            "updated_at": _now_iso(),
+        }
+        _atomic_write_json(root / "memory_meta.json", meta)
+        return root
+
+    @classmethod
+    def load(cls, dir_path: str | Path) -> "HashEngramMemory":
+        root = Path(dir_path)
+        meta = json.loads((root / "memory_meta.json").read_text(encoding="utf-8"))
+        mem = cls(
+            hidden_dim=int(meta["hidden_dim"]),
+            rank=int(meta["rank"]),
+            ngram_sizes=tuple(int(n) for n in meta["ngram_sizes"]),
+            max_engrams=int(meta["max_engrams"]),
+            write_surprise_threshold=float(meta["write_surprise_threshold"]),
+            recall_surprise_threshold=float(meta["recall_surprise_threshold"]),
+            seed=int(meta["seed"]),
+        )
+        mem._next_entry_id = int(meta.get("next_entry_id", 1))
+
+        keys_arr = np.load(root / "engram_keys.npy", allow_pickle=False)
+        vecs_arr = np.load(root / "engram_vecs.npy", allow_pickle=False)
+        cnts_arr = np.load(root / "engram_counts.npy", allow_pickle=False)
+        surp_arr = np.load(root / "engram_surprise.npy", allow_pickle=False)
+        next_arr = np.load(root / "engram_next_tok.npy", allow_pickle=False)
+
+        for i in range(int(keys_arr.shape[0])):
+            k = int(keys_arr[i])
+            mem._engram_vecs[k] = np.array(vecs_arr[i], dtype=np.float16, copy=True)
+            mem._engram_counts[k] = int(cnts_arr[i])
+            mem._engram_surprise[k] = float(surp_arr[i])
+            nt = int(next_arr[i])
+            if nt >= 0:
+                mem._engram_next_tok[k] = nt
+
+        ep_keys = np.load(root / "episodic_keys.npy", allow_pickle=False)
+        ep_vals = np.load(root / "episodic_vals.npy", allow_pickle=False)
+        mem._ep_keys = ep_keys.astype(np.float32, copy=True) if ep_keys.shape[0] > 0 else None
+        mem._ep_vals = ep_vals.astype(np.float16, copy=True) if ep_vals.shape[0] > 0 else None
+
+        db_path = root / "episodic_index.sqlite"
+        if db_path.is_file():
+            conn = sqlite3.connect(str(db_path), timeout=10.0)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT entry_id, content_hash, token_ids_json, text_preview, surprise, recall_count, verified, lesson_kind, source, created_at
+                    FROM episodic_records
+                    ORDER BY idx ASC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+            for idx, row in enumerate(rows):
+                rec = EpisodicRecord(
+                    entry_id=int(row[0]),
+                    content_hash=str(row[1]),
+                    token_ids=[int(x) for x in json.loads(row[2])],
+                    text_preview=str(row[3]),
+                    surprise=float(row[4]),
+                    recall_count=int(row[5]),
+                    verified=bool(row[6]),
+                    lesson_kind=str(row[7]),
+                    source=str(row[8]),
+                    created_at=float(row[9]),
+                )
+                mem._episodic.append(rec)
+                mem._ep_hash_to_idx[rec.content_hash] = idx
+
+        return mem
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "hidden_dim": self.hidden_dim,
+            "rank": self.rank,
+            "ngram_sizes": list(self.ngram_sizes),
+            "num_engrams": len(self._engram_vecs),
+            "num_episodic": len(self._episodic),
+            "verified_episodic": sum(1 for r in self._episodic if r.verified),
+            "total_recalls": sum(r.recall_count for r in self._episodic),
+        }
+
+    def close(self) -> None:
+        """No persistent OS file handles are held across calls; clear caches cleanly if desired."""
+        return None

@@ -1,0 +1,386 @@
+"""Single-pass zero-training ingestion & A/B recall CLI for Junkie v2 3-tier memory.
+
+Reads text, code, markdown, or JSONL files in one no_grad() forward pass and writes:
+  1. Multi-head n-gram blake2b Hash Engrams
+  2. Compact GLA / Gated DeltaNet recurrent Memory Cartridge (cartridge.pt)
+  3. JEV surprise-gated Episodic Latent Bank (episodic_index.sqlite + npy vectors)
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import dataclasses
+import json
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lucid_machines.data import load_tokenizer
+from lucid_machines.data.dataset import _extract_sample_text
+from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
+from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
+from lucid_machines.model.junkie_v2 import (
+    JunkieV2Config,
+    JunkieV2Transformer,
+    adapt_state_dict_for_model,
+)
+from lucid_machines.recipes import (
+    bf16_autocast,
+    build_fp8_precision_context,
+    build_mxfp8_precision_context,
+    build_precision_context,
+)
+from lucid_machines.runtime.capabilities import PrecisionCapabilities
+from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
+
+SUPPORTED_EXTENSIONS = frozenset({".txt", ".md", ".py", ".json", ".jsonl"})
+
+
+def _resolve_precision(requested: str, device: torch.device):
+    caps = PrecisionCapabilities.detect(device)
+    req = str(requested or "auto").lower()
+    if req == "auto":
+        if device.type == "cuda":
+            if caps.fp4_gemm:
+                req = "nvfp4"
+            elif caps.fp8_gemm:
+                req = "fp8"
+            elif caps.bf16_supported:
+                req = "bf16"
+            else:
+                req = "fp32"
+        else:
+            req = "fp32"
+
+    use_fp4 = req == "nvfp4"
+    use_fp8 = req in {"fp8", "mxfp8"}
+    if device.type != "cuda":
+        return caps, req, use_fp4, use_fp8, (lambda: contextlib.nullcontext()), f"CPU ({req})"
+
+    if req == "nvfp4":
+        try:
+            ctx_fn = build_precision_context(use_fp4=True, device=device)
+            desc = "NVFP4 BlockScaling + FP4Linear"
+        except Exception as exc:
+            ctx_fn = lambda: bf16_autocast(device.type)
+            desc = f"FP4Linear + BF16 autocast ({exc})"
+    elif req == "mxfp8":
+        ctx_fn = build_mxfp8_precision_context(device=device)
+        desc = getattr(ctx_fn, "description", "MXFP8 + FP8Linear")
+    elif req == "fp8":
+        ctx_fn = build_fp8_precision_context(device=device, use_te=caps.transformer_engine)
+        desc = getattr(ctx_fn, "description", "FP8 + FP8Linear")
+    else:
+        ctx_fn = lambda: bf16_autocast(device.type)
+        desc = "BF16 + TF32"
+    return caps, req, use_fp4, use_fp8, ctx_fn, desc
+
+
+def _build_model_and_load(
+    *,
+    checkpoint: Optional[Path],
+    preset: str,
+    vocab_size: int,
+    device: torch.device,
+    use_fp4: bool,
+    use_fp8: bool,
+) -> tuple[JunkieV2Transformer, str]:
+    spec_dict: dict[str, Any] = {}
+    ckpt_payload: Optional[dict[str, Any]] = None
+    eff_preset = preset
+
+    if checkpoint is not None:
+        ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("model_config"), dict):
+            spec_dict = dict(ckpt_payload["model_config"])
+        eff_preset = str(ckpt_payload.get("preset") or preset)
+
+    if not spec_dict:
+        direct_cfg = Path(preset)
+        cfg_file = direct_cfg if direct_cfg.is_file() else (REPO_ROOT / "models" / "configs" / f"{preset}.json")
+        if cfg_file.is_file():
+            spec_dict = json.loads(cfg_file.read_text(encoding="utf-8"))
+        else:
+            spec = get_model_spec(preset)
+            spec_dict = {**spec.to_dict(), **(spec.extra_config or {})}
+
+    valid_fields = {f.name for f in dataclasses.fields(JunkieV2Config)}
+    filtered = {k: v for k, v in spec_dict.items() if k in valid_fields}
+    filtered["vocab_size"] = int(vocab_size if ckpt_payload is None else spec_dict.get("vocab_size", vocab_size))
+    filtered["use_fp4"] = bool(use_fp4)
+    filtered["use_fp8"] = bool(use_fp8 and not use_fp4)
+    cfg = JunkieV2Config(**filtered)
+
+    prev_dtype = torch.get_default_dtype()
+    if device.type == "cuda":
+        torch.set_default_dtype(torch.bfloat16)
+    try:
+        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        with ctx:
+            model = JunkieV2Transformer(cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    if ckpt_payload is not None and "model_state_dict" in ckpt_payload:
+        adapted = adapt_state_dict_for_model(ckpt_payload["model_state_dict"], model)
+        model.load_state_dict(adapted, strict=True)
+    if device.type != "cuda":
+        model = model.to(device)
+    model.eval()
+    return model, eff_preset
+
+
+def _collect_input_files(inputs: list[Path]) -> list[Path]:
+    files: list[Path] = []
+    for p in inputs:
+        if p.is_file():
+            files.append(p)
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if child.is_file() and child.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    files.append(child)
+    return files
+
+
+def _read_documents(path: Path) -> list[str]:
+    ext = path.suffix.lower()
+    if ext == ".jsonl":
+        docs: list[str] = []
+        with open(path, "r", encoding="utf-8", errors="replace") as fp:
+            for raw in fp:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    txt = _extract_sample_text(obj)
+                except json.JSONDecodeError:
+                    txt = line
+                if txt.strip():
+                    docs.append(txt)
+        return docs
+    if ext == ".json":
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, list):
+                return [t for item in obj if (t := _extract_sample_text(item)).strip()]
+            txt = _extract_sample_text(obj)
+            return [txt] if txt.strip() else []
+        except json.JSONDecodeError:
+            raw_txt = path.read_text(encoding="utf-8", errors="replace")
+            return [raw_txt] if raw_txt.strip() else []
+    raw_txt = path.read_text(encoding="utf-8", errors="replace")
+    return [raw_txt] if raw_txt.strip() else []
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Single-pass zero-training 3-tier memory ingestion & recall for Junkie v2")
+    p.add_argument("--checkpoint", type=Path, default=None, help="Trained Junkie v2 .pt checkpoint")
+    p.add_argument("--preset", type=str, default="junkie-v2-500m", help="Preset name or config JSON")
+    p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    p.add_argument("--input", type=Path, nargs="*", default=[], help="Files or directories to ingest")
+    p.add_argument("--memory_dir", type=Path, required=True, help="Directory for persistent HashEngramMemory + cartridge.pt")
+    p.add_argument("--precision", type=str, default="auto", choices=("auto", "bf16", "fp8", "mxfp8", "nvfp4"))
+    p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--chunk_size", type=int, default=256)
+    p.add_argument("--num_loops", type=int, default=2)
+    p.add_argument("--use_delta_rule", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--write_surprise_threshold", type=float, default=0.10)
+    p.add_argument("--recall_surprise_threshold", type=float, default=0.08)
+    p.add_argument("--max_engrams", type=int, default=250_000)
+    p.add_argument("--rank", type=int, default=64)
+    p.add_argument("--force_episodic", action="store_true", help="Store episodic latent records regardless of surprise threshold")
+    p.add_argument("--query", type=str, default=None, help="Optional query prompt for immediate A/B recall telemetry")
+    p.add_argument("--memory_alpha", type=float, default=0.15)
+    p.add_argument("--export_replay", type=Path, default=None, help="Optional VerifiedReplayBuffer SQLite path for sleep export")
+    p.add_argument("--export_min_recalls", type=int, default=1)
+    return p
+
+
+@torch.no_grad()
+def _run_ab_query(
+    model: JunkieV2Transformer,
+    tokenizer: Any,
+    query: str,
+    memory: HashEngramMemory,
+    cartridge: DeltaNetMemoryCartridge,
+    device: torch.device,
+    *,
+    num_loops: int,
+    memory_alpha: float,
+    ctx_fn: Any,
+) -> dict[str, Any]:
+    ids = list(tokenizer.encode(query).ids)
+    if len(ids) < 2:
+        ids = (ids + [1, 2])[:2]
+    max_ctx = int(model.config.rope_max_seq_len)
+    ids = ids[-max_ctx:]
+    x = torch.tensor([ids[:-1]], dtype=torch.long, device=device)
+    y = torch.tensor([ids[1:]], dtype=torch.long, device=device)
+
+    with ctx_fn():
+        base_out = model(
+            x,
+            num_loops=max(2, int(num_loops)),
+            adaptive_halt=False,
+            return_dict=True,
+            update_stats=False,
+            targets=y,
+        )
+        mem_out = model(
+            x,
+            num_loops=max(2, int(num_loops)),
+            adaptive_halt=False,
+            return_dict=True,
+            update_stats=False,
+            targets=y,
+            memory=memory,
+            memory_cartridge=cartridge,
+            update_cartridge=False,
+            memory_alpha=float(memory_alpha),
+        )
+    return {
+        "query_tokens": len(ids),
+        "baseline_loss": round(float(base_out.lm_loss.item()), 4) if base_out.lm_loss is not None else None,
+        "memory_loss": round(float(mem_out.lm_loss.item()), 4) if mem_out.lm_loss is not None else None,
+        "baseline_surprise": round(float(base_out.mean_surprise), 5),
+        "memory_surprise": round(float(mem_out.mean_surprise), 5),
+        "engram_hits": int(mem_out.engram_hits),
+        "episodic_recalls": int(mem_out.episodic_recalls),
+    }
+
+
+def main(
+    argv: Optional[list[str]] = None,
+    *,
+    tokenizer: Any = None,
+) -> dict[str, Any]:
+    args = build_parser().parse_args(argv)
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
+    if device.type == "cuda":
+        set_turbo_mode(True)
+
+    caps, eff_prec, use_fp4, use_fp8, ctx_fn, prec_desc = _resolve_precision(args.precision, device)
+    tok = tokenizer if tokenizer is not None else load_tokenizer(args.tokenizer_path)
+    vocab_size = int(tok.get_vocab_size())
+
+    model, eff_preset = _build_model_and_load(
+        checkpoint=args.checkpoint,
+        preset=args.preset,
+        vocab_size=vocab_size,
+        device=device,
+        use_fp4=use_fp4,
+        use_fp8=use_fp8,
+    )
+
+    mem_dir = Path(args.memory_dir)
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    cart_path = mem_dir / "cartridge.pt"
+
+    if (mem_dir / "memory_meta.json").is_file():
+        memory = HashEngramMemory.load(mem_dir)
+    else:
+        memory = HashEngramMemory(
+            hidden_dim=model.hidden_dim,
+            rank=int(args.rank),
+            max_engrams=int(args.max_engrams),
+            write_surprise_threshold=float(args.write_surprise_threshold),
+            recall_surprise_threshold=float(args.recall_surprise_threshold),
+        )
+
+    if cart_path.is_file():
+        cartridge = DeltaNetMemoryCartridge.load(cart_path)
+    else:
+        cartridge = DeltaNetMemoryCartridge(
+            preset=eff_preset,
+            hidden_dim=model.hidden_dim,
+            num_heads=model.num_heads,
+            head_dim=model.head_dim,
+            use_delta_rule=bool(args.use_delta_rule),
+        )
+
+    files = _collect_input_files([Path(p) for p in args.input])
+    total_tokens = 0
+    total_engrams_added = 0
+    total_episodic_added = 0
+
+    with ctx_fn():
+        for fp in files:
+            for doc in _read_documents(fp):
+                res = memory.ingest_text(
+                    model,
+                    tok,
+                    doc,
+                    chunk_size=int(args.chunk_size),
+                    num_loops=int(args.num_loops),
+                    cartridge=cartridge,
+                    use_delta_rule=bool(args.use_delta_rule),
+                    source=str(fp),
+                    force_episodic=bool(args.force_episodic),
+                )
+                total_tokens += int(res["tokens_ingested"])
+                total_engrams_added += int(res["engrams_written"])
+                total_episodic_added += int(res["episodic_written"])
+
+    query_telemetry: Optional[dict[str, Any]] = None
+    if args.query:
+        query_telemetry = _run_ab_query(
+            model,
+            tok,
+            args.query,
+            memory,
+            cartridge,
+            device,
+            num_loops=int(args.num_loops),
+            memory_alpha=float(args.memory_alpha),
+            ctx_fn=ctx_fn,
+        )
+
+    memory.save(mem_dir)
+    cartridge.save(cart_path)
+
+    exported_count = 0
+    if args.export_replay is not None:
+        buf = VerifiedReplayBuffer(args.export_replay)
+        exported_count = memory.export_for_sleep_consolidation(
+            buf,
+            tokenizer=tok,
+            min_recalls=int(args.export_min_recalls),
+        )
+
+    summary = {
+        "preset": eff_preset,
+        "device": str(device),
+        "precision": f"{eff_prec} ({prec_desc})",
+        "sm": f"{caps.compute_capability[0]}.{caps.compute_capability[1]}",
+        "triton": is_triton_available(),
+        "files_ingested": len(files),
+        "tokens_ingested_now": total_tokens,
+        "engrams_added_now": total_engrams_added,
+        "episodic_added_now": total_episodic_added,
+        "cartridge_bytes": cartridge.size_bytes(),
+        "cartridge_tokens_total": cartridge.tokens_ingested,
+        "memory_stats": memory.stats(),
+        "memory_dir": str(mem_dir),
+        "cartridge_path": str(cart_path),
+        "query_telemetry": query_telemetry,
+        "sleep_exported": exported_count,
+    }
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
+if __name__ == "__main__":
+    main()

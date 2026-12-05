@@ -14,6 +14,7 @@ from .base import (
     register_model,
 )
 from .block import TransformerBlock
+from .engram_memory import DeltaNetMemoryCartridge, HashEngramMemory, MemoryResidualGate
 from .factory import build_model
 from .fp4 import FP4Linear
 from .fp8 import FP8Linear
@@ -60,6 +61,9 @@ __all__ = [
     "JunkieV2Config",
     "JunkieV2Output",
     "JunkieV2Transformer",
+    "DeltaNetMemoryCartridge",
+    "HashEngramMemory",
+    "MemoryResidualGate",
     "DualSignalHaltingGate",
     "EMALatentTargetEncoder",
     "CALMJEVCalibrationResult",
