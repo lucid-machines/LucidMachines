@@ -171,33 +171,11 @@ else
         --output_json benchmarks/junkie_v2_1.5b_post_sleep_memory.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
-CURRENT_STAGE="stage_7_iso_token_baselines"
-if [ ! -f "benchmarks/pythia_410m_step64_baseline.json" ]; then
-    log "Stage 7a: Iso-Token Public Baseline (EleutherAI/pythia-410m @ step64, 134M tokens)"
-    write_status "$CURRENT_STAGE" "running" "Evaluating EleutherAI/pythia-410m@step64 across 8 public benchmarks"
-    python3 -u scripts/eval_downstream.py \
-        --hf_model "EleutherAI/pythia-410m" \
-        --hf_revision "step64" \
-        --device cuda \
-        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
-        --modes "hf_base" \
-        --max_samples 150 \
-        --output_json benchmarks/pythia_410m_step64_baseline.json 2>&1 | tee -a "$LOG_FILE"
-fi
-
-if [ ! -f "benchmarks/pythia_1.4b_step64_baseline.json" ]; then
-    log "Stage 7b: Iso-Token Public Baseline (EleutherAI/pythia-1.4b @ step64, 134M tokens)"
-    write_status "$CURRENT_STAGE" "running" "Evaluating EleutherAI/pythia-1.4b@step64 across 8 public benchmarks"
-    python3 -u scripts/eval_downstream.py \
-        --hf_model "EleutherAI/pythia-1.4b" \
-        --hf_revision "step64" \
-        --device cuda \
-        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
-        --modes "hf_base" \
-        --max_samples 150 \
-        --output_json benchmarks/pythia_1.4b_step64_baseline.json 2>&1 | tee -a "$LOG_FILE"
-fi
+CURRENT_STAGE="stage_7_comparison_charts"
+log "Stage 7: Generating Junkie by Lucid Machines comparison charts vs published EleutherAI Pythia curves"
+write_status "$CURRENT_STAGE" "running" "Generating Junkie vs published Pythia scaling charts in benchmarks/charts/"
+python3 -u scripts/generate_junkie_charts.py 2>&1 | tee -a "$LOG_FILE"
 
 CURRENT_STAGE="completed"
-log "Post-ingestion sleep, mutation & iso-token baseline chain (Stages 4.5-7) completed cleanly!"
-write_status "completed" "completed" "Stages 4.5-7 finished cleanly -> benchmarks/junkie_v2_1.5b_post_sleep_memory.json + pythia baselines"
+log "Post-ingestion sleep, mutation & chart generation chain (Stages 4.5-7) completed cleanly!"
+write_status "completed" "completed" "Stages 4.5-7 finished cleanly -> benchmarks/junkie_v2_1.5b_post_sleep_memory.json + benchmarks/charts/"
