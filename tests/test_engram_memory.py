@@ -14,10 +14,13 @@ import torch
 
 from lucid_machines.data.dataset import CURRICULUM_MIX_PRESETS, _extract_sample_text
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+from lucid_machines.inference import build_junkie_v2_from_checkpoint, safe_torch_load
 from lucid_machines.kernels.fast_engram_hash import fast_engram_ingest_chunk, fast_engram_lookup_batch
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+from lucid_machines.model.rotary import RotaryEmbedding
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
+from scripts.evolve_junkie_v2 import load_model_from_checkpoint_or_preset
 from scripts.evolve_junkie_v2 import main as evolve_main
 from scripts.expand_depth import upcycle_junkie_v2_checkpoint
 from scripts.ingest_memory import main as ingest_main
@@ -1314,3 +1317,64 @@ class TestEngramMemoryCPU(unittest.TestCase):
             base_vocab_limit=64,
         )
         self.assertEqual(batch_out, single_out)
+
+    def test_low_cpu_mem_mmap_checkpoint_load_matches_standard(self) -> None:
+        torch.manual_seed(505)
+        cfg = self._tiny_cfg(vocab_size=64, hidden_dim=32, rope_max_seq_len=32)
+        src_model = JunkieV2Transformer(cfg).to(dtype=torch.bfloat16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_path = Path(tmp) / "toy_bf16.pt"
+            torch.save(
+                {
+                    "step": 7,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": src_model.state_dict(),
+                },
+                ckpt_path,
+            )
+            ckpt_mmap = safe_torch_load(ckpt_path, mmap=True)
+            m_low = build_junkie_v2_from_checkpoint(
+                ckpt_mmap,
+                vocab_size_fallback=64,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                low_cpu_mem=True,
+            )
+            m_std = build_junkie_v2_from_checkpoint(
+                ckpt_mmap,
+                vocab_size_fallback=64,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                low_cpu_mem=False,
+            )
+            self.assertFalse(any(p.device.type == "meta" for p in m_low.parameters()))
+            self.assertFalse(any(b.device.type == "meta" for b in m_low.buffers()))
+            self.assertEqual(m_low.token_embed.weight.data_ptr(), m_low.final_head.weight.data_ptr())
+
+            ropes_low = [mod for mod in m_low.modules() if isinstance(mod, RotaryEmbedding)]
+            ropes_std = [mod for mod in m_std.modules() if isinstance(mod, RotaryEmbedding)]
+            self.assertEqual(len(ropes_low), len(ropes_std))
+            for r_low, r_std in zip(ropes_low, ropes_std):
+                for bname in ("inv_freq", "cos_cached", "sin_cached"):
+                    diff = (getattr(r_low, bname) - getattr(r_std, bname)).abs().max().item()
+                    self.assertEqual(diff, 0.0)
+
+            inp = torch.randint(0, 64, (2, 12), dtype=torch.long)
+            with torch.no_grad():
+                out_low = m_low(inp, num_loops=2, return_dict=True).logits
+                out_std = m_std(inp, num_loops=2, return_dict=True).logits
+            self.assertLess((out_low.float() - out_std.float()).abs().max().item(), 1e-4)
+
+            evolve_model, _ = load_model_from_checkpoint_or_preset(
+                checkpoint_path=ckpt_path,
+                preset="junkie-v2-tiny",
+                vocab_size=64,
+                device=torch.device("cpu"),
+            )
+            self.assertFalse(any(p.device.type == "meta" for p in evolve_model.parameters()))
+            self.assertFalse(any(b.device.type == "meta" for b in evolve_model.buffers()))
+            loss = evolve_model(inp, num_loops=2, return_dict=True).logits.float().sum()
+            loss.backward()
+            self.assertIsNotNone(evolve_model.final_head.weight.grad)

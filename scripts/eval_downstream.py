@@ -790,6 +790,7 @@ def _pack_model_nvfp4_chunked(model: torch.nn.Module, device: torch.device, *, h
             for blk in group:
                 blk.to(device)
                 convert_to_nvfp4(blk, hadamard=hadamard, protect_sensitive=True)
+                gc.collect()
         model.to(device)
         gc.collect()
         if device.type == "cuda":
@@ -839,23 +840,28 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     tok = load_tokenizer(Path(args.tokenizer))
     base_vocab = int(tok.get_vocab_size())
     ckpt_path = Path(args.checkpoint)
-    ckpt_obj = safe_torch_load(ckpt_path) if ckpt_path.is_file() else None
+    ckpt_obj = safe_torch_load(ckpt_path, mmap=True) if ckpt_path.is_file() else None
     if ckpt_obj is not None and is_junkie_v2_checkpoint(ckpt_obj):
-        model = build_junkie_v2_from_checkpoint(ckpt_obj, vocab_size_fallback=base_vocab, device=torch.device("cpu"))
-        if device.type == "cuda" and torch.cuda.is_bf16_supported():
-            model = model.to(dtype=torch.bfloat16)
-        if args.nvfp4:
-            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
-        else:
-            model = model.to(device)
         model_meta = {
             "architecture": "JunkieV2Transformer",
             "preset": ckpt_obj.get("preset"),
             "step": ckpt_obj.get("step"),
             "nvfp4": bool(args.nvfp4),
         }
+        target_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
+        model = build_junkie_v2_from_checkpoint(
+            ckpt_obj,
+            vocab_size_fallback=base_vocab,
+            device=torch.device("cpu"),
+            dtype=target_dtype,
+            low_cpu_mem=True,
+        )
         del ckpt_obj
         gc.collect()
+        if args.nvfp4:
+            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        else:
+            model = model.to(device)
     else:
         del ckpt_obj
         model, model_meta = load_trained_model(

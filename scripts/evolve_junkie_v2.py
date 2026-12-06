@@ -20,6 +20,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lucid_machines.data import load_tokenizer
+from lucid_machines.inference import _materialize_meta_buffers
 from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
 from lucid_machines.model.base import get_model_spec
@@ -99,7 +100,14 @@ def load_model_from_checkpoint_or_preset(
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
     ckpt: dict[str, Any] | None = None
     if checkpoint_path is not None and checkpoint_path.is_file():
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        try:
+            ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False, mmap=True)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if "zip" in msg or "mmap" in msg or "legacy" in msg:
+                ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False, mmap=False)
+            else:
+                raise
         raw_cfg = dict(ckpt.get("model_config") or {})
     else:
         cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
@@ -118,26 +126,51 @@ def load_model_from_checkpoint_or_preset(
 
     use_bf16 = device.type == "cuda"
     prev_dtype = torch.get_default_dtype()
-    if use_bf16:
-        torch.set_default_dtype(torch.bfloat16)
-    try:
-        ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_frozen_logic_experts) else contextlib.nullcontext()
-        with ctx:
-            model = JunkieV2Transformer(cfg)
-    finally:
-        torch.set_default_dtype(prev_dtype)
-
     if ckpt is not None and "model_state_dict" in ckpt:
+        init_dtype = (
+            torch.bfloat16
+            if use_bf16
+            else next(
+                (v.dtype for v in ckpt["model_state_dict"].values() if isinstance(v, torch.Tensor) and v.is_floating_point()),
+                prev_dtype,
+            )
+        )
+        torch.set_default_dtype(init_dtype)
+        try:
+            with torch.device("meta"):
+                model = JunkieV2Transformer(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
         adapted = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
-        model.load_state_dict(adapted, strict=True)
-        del adapted
-    if ckpt is not None:
-        del ckpt
-    gc.collect()
+        model.load_state_dict(adapted, strict=True, assign=True)
+        _materialize_meta_buffers(model, device="cpu")
+        if (
+            hasattr(model, "token_embed")
+            and hasattr(model, "final_head")
+            and model.token_embed.weight.shape == model.final_head.weight.shape
+            and model.token_embed.weight.data_ptr() != model.final_head.weight.data_ptr()
+            and torch.equal(model.token_embed.weight, model.final_head.weight)
+        ):
+            model.token_embed.weight = model.final_head.weight
+        del adapted, ckpt
+        gc.collect()
+    else:
+        if use_bf16:
+            torch.set_default_dtype(torch.bfloat16)
+        try:
+            ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_frozen_logic_experts) else contextlib.nullcontext()
+            with ctx:
+                model = JunkieV2Transformer(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        if ckpt is not None:
+            del ckpt
+        gc.collect()
+
     if nvfp4_frozen_logic_experts:
         _pack_logic_experts_nvfp4(model, device, hadamard=bool(nvfp4_hadamard))
         model.to(device)
-    elif device.type != "cuda":
+    else:
         model = model.to(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()

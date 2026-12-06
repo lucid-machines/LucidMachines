@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 from lucid_machines.data import load_tokenizer
 from lucid_machines.data.dataset import _extract_sample_text
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+from lucid_machines.inference import _materialize_meta_buffers
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
@@ -103,6 +104,7 @@ def _pack_model_nvfp4_chunked(
         for blk in group:
             blk.to(device)
             convert_to_nvfp4(blk, hadamard=hadamard, protect_sensitive=True)
+            gc.collect()
     model.to(device)
     gc.collect()
     if device.type == "cuda":
@@ -124,7 +126,14 @@ def _build_model_and_load(
     eff_preset = preset
 
     if checkpoint is not None:
-        ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+        try:
+            ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if "zip" in msg or "mmap" in msg or "legacy" in msg:
+                ckpt_payload = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=False)
+            else:
+                raise
         if isinstance(ckpt_payload, dict) and isinstance(ckpt_payload.get("model_config"), dict):
             spec_dict = dict(ckpt_payload["model_config"])
         eff_preset = str(ckpt_payload.get("preset") or preset)
@@ -146,26 +155,54 @@ def _build_model_and_load(
     cfg = JunkieV2Config(**filtered)
 
     prev_dtype = torch.get_default_dtype()
-    if device.type == "cuda":
-        torch.set_default_dtype(torch.bfloat16)
-    try:
-        ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_pack) else contextlib.nullcontext()
-        with ctx:
-            model = JunkieV2Transformer(cfg)
-    finally:
-        torch.set_default_dtype(prev_dtype)
-
     if ckpt_payload is not None and "model_state_dict" in ckpt_payload:
+        init_dtype = (
+            torch.bfloat16
+            if device.type == "cuda"
+            else next(
+                (v.dtype for v in ckpt_payload["model_state_dict"].values() if isinstance(v, torch.Tensor) and v.is_floating_point()),
+                prev_dtype,
+            )
+        )
+        torch.set_default_dtype(init_dtype)
+        try:
+            with torch.device("meta"):
+                model = JunkieV2Transformer(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
         adapted = adapt_state_dict_for_model(ckpt_payload["model_state_dict"], model)
-        model.load_state_dict(adapted, strict=True)
-        del adapted
-    if ckpt_payload is not None:
-        del ckpt_payload
-    gc.collect()
-    if nvfp4_pack:
-        _pack_model_nvfp4_chunked(model, device, hadamard=True)
-    elif device.type != "cuda":
-        model = model.to(device)
+        model.load_state_dict(adapted, strict=True, assign=True)
+        _materialize_meta_buffers(model, device="cpu")
+        if (
+            hasattr(model, "token_embed")
+            and hasattr(model, "final_head")
+            and model.token_embed.weight.shape == model.final_head.weight.shape
+            and model.token_embed.weight.data_ptr() != model.final_head.weight.data_ptr()
+            and torch.equal(model.token_embed.weight, model.final_head.weight)
+        ):
+            model.token_embed.weight = model.final_head.weight
+        del adapted, ckpt_payload
+        gc.collect()
+        if nvfp4_pack:
+            _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        else:
+            model = model.to(device)
+    else:
+        if device.type == "cuda":
+            torch.set_default_dtype(torch.bfloat16)
+        try:
+            ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_pack) else contextlib.nullcontext()
+            with ctx:
+                model = JunkieV2Transformer(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        if ckpt_payload is not None:
+            del ckpt_payload
+        gc.collect()
+        if nvfp4_pack:
+            _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        elif device.type != "cuda":
+            model = model.to(device)
     model.eval()
     return model, eff_preset
 

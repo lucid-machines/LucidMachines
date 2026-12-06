@@ -30,10 +30,20 @@ _SUPPORTED_HF_CG_CLASSES = frozenset(
 _LUCID_STATIC_CACHE_CLS = None
 
 
+def _torch_load_cpu(path: str | Path, *, weights_only: bool = True, mmap: bool = False) -> Any:
+    try:
+        return torch.load(path, map_location="cpu", weights_only=weights_only, mmap=mmap)
+    except RuntimeError as exc:
+        msg = str(exc).lower()
+        if mmap and ("zip" in msg or "mmap" in msg or "legacy" in msg):
+            return torch.load(path, map_location="cpu", weights_only=weights_only, mmap=False)
+        raise
+
+
 def safe_torch_load(path: str | Path, *, mmap: bool = False) -> Any:
     """Load PyTorch checkpoints with ``weights_only=True``, allowlisting NumPy RNG globals if needed."""
     try:
-        return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+        return _torch_load_cpu(path, weights_only=True, mmap=mmap)
     except Exception:
         allowed: list[Any] = []
         try:
@@ -58,7 +68,7 @@ def safe_torch_load(path: str | Path, *, mmap: bool = False) -> Any:
         if not allowed or not hasattr(torch.serialization, "safe_globals"):
             raise
         with torch.serialization.safe_globals(allowed):
-            return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+            return _torch_load_cpu(path, weights_only=True, mmap=mmap)
 
 
 def is_junkie_v2_checkpoint(checkpoint: Mapping[str, Any]) -> bool:
@@ -67,11 +77,43 @@ def is_junkie_v2_checkpoint(checkpoint: Mapping[str, Any]) -> bool:
     return "model_state_dict" in checkpoint and isinstance(cfg, Mapping) and "num_loop_layers" in cfg
 
 
+def _materialize_meta_buffers(model: torch.nn.Module, device: torch.device | str = "cpu") -> None:
+    """Recompute or zero-initialize any non-persistent meta-device buffers left after assign=True loading."""
+    from .model.rotary import RotaryEmbedding
+
+    target_dev = torch.device(device)
+    for mod in model.modules():
+        if isinstance(mod, RotaryEmbedding):
+            if any(
+                (buf := getattr(mod, bname, None)) is not None and buf.device.type == "meta"
+                for bname in ("inv_freq", "cos_cached", "sin_cached")
+            ):
+                inv_freq = 1.0 / (
+                    mod.base ** (torch.arange(0, mod.dim, 2, device=target_dev, dtype=torch.float32) / mod.dim)
+                )
+                t = torch.arange(mod.max_seq_len, device=target_dev, dtype=torch.float32)
+                freqs = torch.einsum("i,j->ij", t, inv_freq)
+                emb = torch.cat((freqs, freqs), dim=-1)
+                mod.register_buffer("inv_freq", inv_freq, persistent=False)
+                mod.register_buffer("cos_cached", emb.cos(), persistent=False)
+                mod.register_buffer("sin_cached", emb.sin(), persistent=False)
+
+        for bname, buf in list(mod.named_buffers(recurse=False)):
+            if buf is not None and buf.device.type == "meta":
+                mod.register_buffer(
+                    bname,
+                    torch.zeros(buf.shape, dtype=buf.dtype, device=target_dev),
+                    persistent=bname not in mod._non_persistent_buffers_set,
+                )
+
+
 def build_junkie_v2_from_checkpoint(
     checkpoint: Mapping[str, Any],
     *,
     vocab_size_fallback: int = 32000,
     device: torch.device,
+    dtype: torch.dtype | None = None,
+    low_cpu_mem: bool = True,
 ) -> torch.nn.Module:
     """Construct a JunkieV2Transformer and load weights from a Junkie v2 checkpoint dict."""
     from .model.junkie_v2 import (
@@ -88,13 +130,54 @@ def build_junkie_v2_from_checkpoint(
         filtered["use_fp4"] = False
         filtered["use_fp8"] = False
     cfg = JunkieV2Config(**filtered)
-    model = JunkieV2Transformer(cfg)
-    adapted = adapt_state_dict_for_model(checkpoint["model_state_dict"], model)
-    model.load_state_dict(adapted, strict=True)
-    if device.type == "cuda" and torch.cuda.is_bf16_supported():
-        model = model.to(device=device, dtype=torch.bfloat16)
+
+    target_dtype: torch.dtype | None = dtype
+    if target_dtype is None and device.type == "cuda" and torch.cuda.is_bf16_supported():
+        target_dtype = torch.bfloat16
+
+    if low_cpu_mem:
+        init_dtype = target_dtype
+        if init_dtype is None:
+            init_dtype = next(
+                (v.dtype for v in checkpoint["model_state_dict"].values() if isinstance(v, torch.Tensor) and v.is_floating_point()),
+                torch.float32,
+            )
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(init_dtype)
+        try:
+            with torch.device("meta"):
+                model = JunkieV2Transformer(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+        adapted = adapt_state_dict_for_model(checkpoint["model_state_dict"], model)
+        model.load_state_dict(adapted, strict=True, assign=True)
+        _materialize_meta_buffers(model, device="cpu")
+        if (
+            hasattr(model, "token_embed")
+            and hasattr(model, "final_head")
+            and model.token_embed.weight.shape == model.final_head.weight.shape
+            and model.token_embed.weight.data_ptr() != model.final_head.weight.data_ptr()
+            and torch.equal(model.token_embed.weight, model.final_head.weight)
+        ):
+            model.token_embed.weight = model.final_head.weight
+        remaining_meta = [n for n, p in model.named_parameters() if p.device.type == "meta"] + [
+            n for n, b in model.named_buffers() if b.device.type == "meta"
+        ]
+        if remaining_meta:
+            raise RuntimeError(f"Unmaterialized meta tensors remain after checkpoint load: {remaining_meta[:8]}")
+        if device.type != "cpu":
+            model = model.to(device=device, dtype=target_dtype) if target_dtype is not None else model.to(device)
+        elif target_dtype is not None:
+            model = model.to(dtype=target_dtype)
     else:
-        model = model.to(device)
+        model = JunkieV2Transformer(cfg)
+        adapted = adapt_state_dict_for_model(checkpoint["model_state_dict"], model)
+        model.load_state_dict(adapted, strict=True)
+        if target_dtype is not None:
+            model = model.to(device=device, dtype=target_dtype)
+        else:
+            model = model.to(device)
+
     model.eval()
     model._is_lucid = True
     model._is_junkie_v2 = True

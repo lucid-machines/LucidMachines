@@ -113,22 +113,51 @@ else
 fi
 
 CURRENT_STAGE="stage_3_full_ingest"
-log "Stage 3: Full 2.5B-Token Resumable Memory Ingestion across ALL 50 shards"
-write_status "$CURRENT_STAGE" "running" "Sweeping all shards in data/junkie_v2_shards/junkie_stage1 (--max_memmap_tokens 0)"
-python3 -u scripts/ingest_memory.py \
-    --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
-    --preset junkie-v2-1.5b \
-    --device cuda \
-    --nvfp4 \
-    --fineweb_bin data/junkie_v2_shards/junkie_stage1 \
-    --dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" \
-    --use_dynamic_tokenizer \
-    --compress_mode order_pool \
-    --max_memmap_tokens 0 \
-    --max_engrams 1000000 \
-    --save_every_shards 1 \
-    --memory_dir "${EVOLVE_DIR}/memory_pack" \
-    --export_replay "${EVOLVE_DIR}/replay_buffer.sqlite" 2>&1 | tee -a "$LOG_FILE"
+STAGE3_READY=0
+if [ -f "${EVOLVE_DIR}/memory_pack/ingest_cursor.json" ] \
+    && [ -f "${EVOLVE_DIR}/memory_pack/memory_meta.json" ] \
+    && [ -f "${EVOLVE_DIR}/replay_buffer.sqlite" ]; then
+    STAGE3_MSG=$(python3 - "${EVOLVE_DIR}/memory_pack/ingest_cursor.json" "data/junkie_v2_shards/junkie_stage1" <<'PY'
+import json, pathlib, sys
+cursor_path = pathlib.Path(sys.argv[1])
+shard_dir = pathlib.Path(sys.argv[2])
+shards = sorted(p.name for p in shard_dir.glob("*.bin"))
+if not shards:
+    sys.exit(1)
+try:
+    cursor = json.loads(cursor_path.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+done = set(cursor.get("completed_shards") or [])
+if all(s in done for s in shards):
+    print(f"All {len(shards)}/{len(shards)} shards")
+    sys.exit(0)
+sys.exit(1)
+PY
+    ) && STAGE3_READY=1 || STAGE3_READY=0
+fi
+
+if [ "$STAGE3_READY" -eq 1 ]; then
+    log "Stage 3: ${STAGE3_MSG} already ingested in ${EVOLVE_DIR}/memory_pack — skipping Stage 3"
+else
+    log "Stage 3: Full 2.5B-Token Resumable Memory Ingestion across ALL 50 shards"
+    write_status "$CURRENT_STAGE" "running" "Sweeping all shards in data/junkie_v2_shards/junkie_stage1 (--max_memmap_tokens 0)"
+    python3 -u scripts/ingest_memory.py \
+        --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
+        --preset junkie-v2-1.5b \
+        --device cuda \
+        --nvfp4 \
+        --fineweb_bin data/junkie_v2_shards/junkie_stage1 \
+        --dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" \
+        --use_dynamic_tokenizer \
+        --compress_mode order_pool \
+        --max_memmap_tokens 0 \
+        --max_engrams 1000000 \
+        --save_every_shards 1 \
+        --cursor_file "ingest_cursor.json" \
+        --memory_dir "${EVOLVE_DIR}/memory_pack" \
+        --export_replay "${EVOLVE_DIR}/replay_buffer.sqlite" 2>&1 | tee -a "$LOG_FILE"
+fi
 
 CURRENT_STAGE="stage_4_post_eval"
 log "Stage 4: Post-Evolution + Full-Memory Public Benchmarks"
