@@ -84,6 +84,7 @@ class JunkieV2Config(PretrainedConfig):
         top_k_experts: int = 2,
         shared_expert: bool = True,
         shared_expert_scale: float = 0.5,
+        shared_hidden_multiplier: int | None = None,
         expert_hidden_multiplier: int = 4,
         factored_plastic_routing: bool = True,
         loop_step_conditioning: bool = True,
@@ -95,6 +96,12 @@ class JunkieV2Config(PretrainedConfig):
         surprise_threshold: float = 0.15,
         rope_max_seq_len: int = 8192,
         rms_norm_eps: float = 1e-6,
+        plastic_top_k: int = 1,
+        use_swiglu: bool = False,
+        use_delta_rule: bool = False,
+        coda_use_sdpa: bool = False,
+        coda_sdpa_alpha: float = 0.0,
+        per_token_halting: bool = False,
         use_cache: bool = True,
         tie_word_embeddings: bool = True,
         pad_token_id: int = 0,
@@ -124,6 +131,7 @@ class JunkieV2Config(PretrainedConfig):
         self.top_k_experts = int(top_k_experts)
         self.shared_expert = bool(shared_expert)
         self.shared_expert_scale = float(shared_expert_scale)
+        self.shared_hidden_multiplier = int(shared_hidden_multiplier) if shared_hidden_multiplier is not None else None
         self.expert_hidden_multiplier = int(expert_hidden_multiplier)
         self.factored_plastic_routing = bool(factored_plastic_routing)
         self.loop_step_conditioning = bool(loop_step_conditioning)
@@ -135,6 +143,12 @@ class JunkieV2Config(PretrainedConfig):
         self.surprise_threshold = float(surprise_threshold)
         self.rope_max_seq_len = int(rope_max_seq_len)
         self.rms_norm_eps = float(rms_norm_eps)
+        self.plastic_top_k = max(1, int(plastic_top_k))
+        self.use_swiglu = bool(use_swiglu)
+        self.use_delta_rule = bool(use_delta_rule)
+        self.coda_use_sdpa = bool(coda_use_sdpa)
+        self.coda_sdpa_alpha = float(coda_sdpa_alpha)
+        self.per_token_halting = bool(per_token_halting)
         self.use_cache = bool(use_cache)
 '''
 
@@ -304,15 +318,49 @@ def _chunk_gla_reference(
     return torch.stack(outputs, dim=1), state
 
 
-class JunkieV2GLA(nn.Module):
-    """Vectorised Gated Linear Attention with RoPE."""
+def _chunk_gated_deltanet_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    initial_state: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact reference Gated DeltaNet recurrent transition (erase-before-write)."""
+    B, T, H, HD = q.shape
+    state = (
+        initial_state.to(device=q.device, dtype=q.dtype).clone()
+        if initial_state is not None
+        else torch.zeros(B, H, HD, HD, device=q.device, dtype=q.dtype)
+    )
+    decay = torch.exp(torch.clamp(g, max=0.0))
+    outputs = []
+    for t in range(T):
+        d_t = decay[:, t].unsqueeze(-1)
+        v_pred = torch.matmul(k[:, t].unsqueeze(-2), state).squeeze(-2)
+        u_t = v[:, t] - v_pred
+        write = torch.matmul(k[:, t].unsqueeze(-1), u_t.unsqueeze(-2))
+        state = state * d_t + write
+        outputs.append(torch.matmul(q[:, t].unsqueeze(-2), state).squeeze(-2))
+    return torch.stack(outputs, dim=1), state
 
-    def __init__(self, dim: int, num_heads: int, head_dim: int, max_seq_len: int = 8192) -> None:
+
+class JunkieV2GLA(nn.Module):
+    """Vectorised Gated Linear Attention / Gated DeltaNet with RoPE."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        head_dim: int,
+        max_seq_len: int = 8192,
+        use_delta_rule: bool = False,
+    ) -> None:
         super().__init__()
         self.dim = int(dim)
         self.heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.hidden_dim = self.heads * self.head_dim
+        self.use_delta_rule = bool(use_delta_rule)
         self.q_proj = nn.Linear(self.dim, self.hidden_dim, bias=False)
         self.k_proj = nn.Linear(self.dim, self.hidden_dim, bias=False)
         self.v_proj = nn.Linear(self.dim, self.hidden_dim, bias=False)
@@ -342,30 +390,96 @@ class JunkieV2GLA(nn.Module):
         qk1, qk2 = qk.chunk(2, dim=-1)
         qk = (qk * cos_b + torch.cat((-qk2, qk1), dim=-1) * sin_b).to(dtype=v.dtype)
 
-        out, final_state = _chunk_gla_reference(qk[:, :, 0], qk[:, :, 1], v, g, initial_state=initial_state)
+        if self.use_delta_rule:
+            out, final_state = _chunk_gated_deltanet_reference(qk[:, :, 0], qk[:, :, 1], v, g, initial_state=initial_state)
+        else:
+            out, final_state = _chunk_gla_reference(qk[:, :, 0], qk[:, :, 1], v, g, initial_state=initial_state)
         out = out.reshape(B, T, self.hidden_dim).to(dtype=x.dtype)
         new_cache = {"state": final_state, "offset": offset + T} if cache is not None else None
         return self.out_proj(out), new_cache
 
 
 class JunkieV2AttentionWrapper(nn.Module):
-    """Wrapper matching ``.attn.gla`` hierarchy from Triune/Junkie v2."""
+    """Wrapper matching ``.attn.gla`` hierarchy with optional Flash SDPA / blend."""
 
-    def __init__(self, dim: int, num_heads: int, head_dim: int, max_seq_len: int = 8192) -> None:
-        super().__init__()
-        self.gla = JunkieV2GLA(dim, num_heads, head_dim, max_seq_len=max_seq_len)
-
-    def forward(
+    def __init__(
         self,
-        x: torch.Tensor,
-        cache: Optional[dict[str, Any]] = None,
-    ) -> tuple[torch.Tensor, Optional[dict[str, Any]]]:
-        return self.gla(x, cache=cache)
+        dim: int,
+        num_heads: int,
+        head_dim: int,
+        max_seq_len: int = 8192,
+        use_delta_rule: bool = False,
+        use_sdpa: bool = False,
+        sdpa_blend_alpha: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.use_sdpa = bool(use_sdpa)
+        self.sdpa_blend_alpha = float(sdpa_blend_alpha) if self.use_sdpa else 0.0
+        self.gla = JunkieV2GLA(dim, num_heads, head_dim, max_seq_len=max_seq_len, use_delta_rule=use_delta_rule)
+
+    def _forward_sdpa(self, x: torch.Tensor, cache: Any = None) -> tuple[torch.Tensor, Any]:
+        B, T, _ = x.shape
+        H, HD = self.gla.heads, self.gla.head_dim
+        q = self.gla.q_proj(x).view(B, T, H, HD).transpose(1, 2)
+        k = self.gla.k_proj(x).view(B, T, H, HD).transpose(1, 2)
+        v = self.gla.v_proj(x).view(B, T, H, HD).transpose(1, 2)
+
+        offset = 0
+        k_cache = None
+        v_cache = None
+        if isinstance(cache, dict):
+            k_cache = cache.get("k")
+            v_cache = cache.get("v")
+            offset = int(cache.get("offset", 0))
+        elif isinstance(cache, tuple) and len(cache) == 2 and isinstance(cache[0], tuple):
+            (k_cache, v_cache), offset = cache
+
+        cos, sin = self.gla.rope(T, x.device, offset=offset)
+        cos_b = cos.to(dtype=q.dtype, device=q.device).view(1, 1, T, HD)
+        sin_b = sin.to(dtype=q.dtype, device=q.device).view(1, 1, T, HD)
+        q1, q2 = q.chunk(2, dim=-1)
+        k1, k2 = k.chunk(2, dim=-1)
+        q = q * cos_b + torch.cat((-q2, q1), dim=-1) * sin_b
+        k = k * cos_b + torch.cat((-k2, k1), dim=-1) * sin_b
+
+        k_all = torch.cat([k_cache, k], dim=2) if k_cache is not None else k
+        v_all = torch.cat([v_cache, v], dim=2) if v_cache is not None else v
+        is_causal = (T > 1) and (k_cache is None or k_cache.size(2) == 0)
+        out = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=is_causal)
+        out = out.transpose(1, 2).contiguous().reshape(B, T, -1)
+        new_cache = ((k_all, v_all), offset + T) if cache is not None else None
+        return self.gla.out_proj(out), new_cache
+
+    def forward(self, x: torch.Tensor, cache: Any = None) -> tuple[torch.Tensor, Any]:
+        alpha = max(0.0, min(1.0, float(self.sdpa_blend_alpha)))
+        if alpha <= 0.0:
+            return self.gla(x, cache=cache)
+        if alpha >= 1.0:
+            return self._forward_sdpa(x, cache=cache)
+        gla_c = cache.get("gla") if isinstance(cache, dict) and "gla" in cache else cache
+        sdpa_c = cache.get("sdpa") if isinstance(cache, dict) else None
+        gla_out, new_gla = self.gla(x, gla_c)
+        sdpa_out, new_sdpa = self._forward_sdpa(x, cache=sdpa_c)
+        blended = ((1.0 - alpha) * gla_out.float() + alpha * sdpa_out.float()).to(x.dtype)
+        return blended, ({"gla": new_gla, "sdpa": new_sdpa} if cache is not None else None)
 
 
 class _TanhGELU(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.gelu(x, approximate="tanh")
+
+
+class JunkieV2SwiGLUFFN(nn.Module):
+    """Standalone SwiGLU feed-forward block matching ``SwiGLUFFN``."""
+
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(dim, hidden_dim, bias=True)
+        self.up_proj = nn.Linear(dim, hidden_dim, bias=True)
+        self.down_proj = nn.Linear(hidden_dim, dim, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
 class JunkieV2MoEFFN(nn.Module):
@@ -381,20 +495,22 @@ class JunkieV2MoEFFN(nn.Module):
         self.num_plastic_experts = config.num_plastic_experts
         self.num_logic_experts = self.num_experts - self.num_plastic_experts
         self.top_k = config.top_k_experts
+        self.plastic_top_k = max(1, int(getattr(config, "plastic_top_k", 1)))
         self.shared_expert = config.shared_expert
         self.shared_scale = config.shared_expert_scale
         self.factored_plastic_routing = config.factored_plastic_routing
+        self.use_swiglu = bool(getattr(config, "use_swiglu", False))
 
-        self.experts = nn.ModuleList(
-            [
-                nn.Sequential(nn.Linear(dim, hidden_dim), _TanhGELU(), nn.Linear(hidden_dim, dim))
-                for _ in range(self.num_experts)
-            ]
-        )
+        def _make_exp(hid: int) -> nn.Module:
+            if self.use_swiglu:
+                return JunkieV2SwiGLUFFN(dim, hid)
+            return nn.Sequential(nn.Linear(dim, hid), _TanhGELU(), nn.Linear(hid, dim))
+
+        self.experts = nn.ModuleList([_make_exp(hidden_dim) for _ in range(self.num_experts)])
         if self.shared_expert:
-            self.shared: Optional[nn.Sequential] = nn.Sequential(
-                nn.Linear(dim, hidden_dim), _TanhGELU(), nn.Linear(hidden_dim, dim)
-            )
+            sh_mult = getattr(config, "shared_hidden_multiplier", None)
+            sh_dim = dim * int(sh_mult if sh_mult is not None else config.expert_hidden_multiplier)
+            self.shared: Optional[nn.Module] = _make_exp(sh_dim)
         else:
             self.shared = None
 
@@ -421,9 +537,10 @@ class JunkieV2MoEFFN(nn.Module):
         biased_logits = bias_free + self.expert_bias.to(dtype=bias_free.dtype)
 
         if self.factored_plastic_routing and self.num_plastic_experts > 0 and self.top_k >= 2:
-            k_logic = min(self.num_logic_experts, self.top_k - 1)
+            k_plastic = min(self.num_plastic_experts, self.plastic_top_k, self.top_k - 1)
+            k_logic = min(self.num_logic_experts, self.top_k - k_plastic)
             _, logic_idx = torch.topk(biased_logits[..., : self.num_logic_experts], k_logic, dim=-1)
-            _, plastic_idx = torch.topk(biased_logits[..., self.num_logic_experts :], 1, dim=-1)
+            _, plastic_idx = torch.topk(biased_logits[..., self.num_logic_experts :], k_plastic, dim=-1)
             top_idx = torch.cat([logic_idx, plastic_idx + self.num_logic_experts], dim=-1)
         else:
             _, top_idx = torch.topk(biased_logits, self.top_k, dim=-1)
@@ -451,7 +568,15 @@ class JunkieV2MoEFFN(nn.Module):
 class JunkieV2Block(nn.Module):
     """Transformer block supporting either dense MLP (Prelude/Coda) or Split-Plasticity MoE (Loop Core)."""
 
-    def __init__(self, config: JunkieV2Config, use_moe: bool = False) -> None:
+    def __init__(
+        self,
+        config: JunkieV2Config,
+        use_moe: bool = False,
+        *,
+        use_delta_rule: bool = False,
+        use_sdpa: bool = False,
+        sdpa_blend_alpha: float = 0.0,
+    ) -> None:
         super().__init__()
         self.use_moe = use_moe
         self.norm1 = JunkieV2RMSNorm(config.hidden_dim, eps=config.rms_norm_eps)
@@ -460,20 +585,26 @@ class JunkieV2Block(nn.Module):
             config.num_heads,
             config.head_dim,
             max_seq_len=config.rope_max_seq_len,
+            use_delta_rule=use_delta_rule,
+            use_sdpa=use_sdpa,
+            sdpa_blend_alpha=sdpa_blend_alpha,
         )
         self.norm2 = JunkieV2RMSNorm(config.hidden_dim, eps=config.rms_norm_eps)
         if use_moe:
             self.ffn: nn.Module = JunkieV2MoEFFN(config, loop_step_conditioning=config.loop_step_conditioning)
         else:
             dim = config.hidden_dim
-            self.ffn = nn.Sequential(nn.Linear(dim, dim * 4), _TanhGELU(), nn.Linear(dim * 4, dim))
+            if bool(getattr(config, "use_swiglu", False)):
+                self.ffn = JunkieV2SwiGLUFFN(dim, dim * 4)
+            else:
+                self.ffn = nn.Sequential(nn.Linear(dim, dim * 4), _TanhGELU(), nn.Linear(dim * 4, dim))
 
     def forward(
         self,
         x: torch.Tensor,
-        cache: Optional[dict[str, Any]] = None,
+        cache: Any = None,
         loop_context: Optional[tuple[float, float]] = None,
-    ) -> tuple[torch.Tensor, Optional[dict[str, Any]]]:
+    ) -> tuple[torch.Tensor, Any]:
         attn_out, new_cache = self.attn(self.norm1(x), cache=cache)
         x = x + attn_out
         if self.use_moe:
@@ -490,12 +621,30 @@ class JunkieV2Model(nn.Module):
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_dim)
-        self.prelude = nn.ModuleList([JunkieV2Block(config, use_moe=False) for _ in range(config.num_prelude_layers)])
-        self.loop_core = nn.ModuleList([JunkieV2Block(config, use_moe=True) for _ in range(config.num_loop_layers)])
+        use_dr = bool(getattr(config, "use_delta_rule", False))
+        coda_sdpa = bool(getattr(config, "coda_use_sdpa", False))
+        coda_alpha = float(getattr(config, "coda_sdpa_alpha", 0.0)) if coda_sdpa else 0.0
+        self.prelude = nn.ModuleList(
+            [JunkieV2Block(config, use_moe=False, use_delta_rule=use_dr) for _ in range(config.num_prelude_layers)]
+        )
+        self.loop_core = nn.ModuleList(
+            [JunkieV2Block(config, use_moe=True, use_delta_rule=use_dr) for _ in range(config.num_loop_layers)]
+        )
         self.loop_step_norms = nn.ModuleList(
             [JunkieV2StepConditionedRMSNorm(config.hidden_dim, eps=config.rms_norm_eps) for _ in range(config.num_loop_layers)]
         )
-        self.coda = nn.ModuleList([JunkieV2Block(config, use_moe=False) for _ in range(config.num_coda_layers)])
+        self.coda = nn.ModuleList(
+            [
+                JunkieV2Block(
+                    config,
+                    use_moe=False,
+                    use_delta_rule=bool(use_dr and not (coda_sdpa and coda_alpha >= 1.0)),
+                    use_sdpa=coda_sdpa,
+                    sdpa_blend_alpha=coda_alpha,
+                )
+                for _ in range(config.num_coda_layers)
+            ]
+        )
         self.recurrent_gate = nn.Parameter(torch.zeros(1))
         self.input_inject_scale = nn.Parameter(torch.tensor(0.25))
         self.final_norm = JunkieV2RMSNorm(config.hidden_dim, eps=config.rms_norm_eps)
@@ -575,14 +724,25 @@ class JunkieV2Model(nn.Module):
             prev_delta = float((diff_norm / curr_norm).mean().item())
 
         cached_coda = past_key_values.get("coda") if isinstance(past_key_values, dict) else None
-        new_coda_states: list[Optional[torch.Tensor]] = []
+        new_coda_states: list[Any] = []
         h_out = h
         for idx, blk in enumerate(self.coda):
             init_st = cached_coda[idx] if (cached_coda is not None and idx < len(cached_coda)) else None
-            blk_cache = {"state": init_st, "offset": cache_offset} if caching else None
+            if not caching:
+                blk_cache = None
+            elif (
+                isinstance(init_st, tuple)
+                or (isinstance(init_st, dict) and ("gla" in init_st or "sdpa" in init_st))
+            ):
+                blk_cache = init_st
+            else:
+                blk_cache = {"state": init_st, "offset": cache_offset}
             h_out, nc = blk(h_out, cache=blk_cache)
             if caching:
-                new_coda_states.append(nc.get("state") if isinstance(nc, dict) else None)
+                if isinstance(nc, dict) and "state" in nc:
+                    new_coda_states.append(nc.get("state"))
+                else:
+                    new_coda_states.append(nc)
 
         h_out = self.final_norm(h_out)
         out_cache = (
@@ -814,8 +974,45 @@ def _infer_config_from_state_dict(
     head_dim = int(cfg.get("head_dim", hidden_dim // max(1, num_heads)))
     cfg["num_heads"] = num_heads
     cfg["head_dim"] = head_dim
+    has_swiglu = any(".gate_proj." in k for k in raw_state)
+    if has_swiglu:
+        cfg["use_swiglu"] = True
+    exp_w = None
+    for cand_k in (
+        "loop_core.0.ffn.experts.0.gate_proj.weight",
+        "loop_core.0.ffn.experts.0.gate_proj.linear.weight",
+        "loop_core.0.ffn.experts.0.0.weight",
+        "loop_core.0.ffn.experts.0.0.linear.weight",
+    ):
+        cand_v = raw_state.get(cand_k)
+        if cand_v is not None:
+            exp_w = cand_v
+            break
+    if isinstance(exp_w, torch.Tensor) and exp_w.ndim == 2 and hidden_dim > 0 and "expert_hidden_multiplier" not in cfg:
+        cfg["expert_hidden_multiplier"] = max(1, int(exp_w.shape[0]) // hidden_dim)
+    sh_w = None
+    for cand_k in (
+        "loop_core.0.ffn.shared.gate_proj.weight",
+        "loop_core.0.ffn.shared.gate_proj.linear.weight",
+        "loop_core.0.ffn.shared.0.weight",
+        "loop_core.0.ffn.shared.0.linear.weight",
+    ):
+        cand_v = raw_state.get(cand_k)
+        if cand_v is not None:
+            sh_w = cand_v
+            break
+    if isinstance(sh_w, torch.Tensor) and sh_w.ndim == 2 and hidden_dim > 0 and "shared_hidden_multiplier" not in cfg:
+        sh_mult = max(1, int(sh_w.shape[0]) // hidden_dim)
+        if sh_mult != int(cfg.get("expert_hidden_multiplier", 4)):
+            cfg["shared_hidden_multiplier"] = sh_mult
     cfg.setdefault("num_plastic_experts", min(2, max(0, int(cfg.get("num_experts", 8)) - 1)))
     cfg.setdefault("top_k_experts", 2)
+    cfg.setdefault("plastic_top_k", 1)
+    cfg.setdefault("use_swiglu", has_swiglu)
+    cfg.setdefault("use_delta_rule", False)
+    cfg.setdefault("coda_use_sdpa", False)
+    cfg.setdefault("coda_sdpa_alpha", 0.0)
+    cfg.setdefault("per_token_halting", False)
     cfg.setdefault("shared_expert", any("loop_core.0.ffn.shared." in k for k in raw_state))
     cfg.setdefault("shared_expert_scale", 0.5)
     cfg.setdefault("expert_hidden_multiplier", 4)
@@ -1111,4 +1308,18 @@ def export_junkie_v2_to_huggingface(
 
     bp_list = [Path(p) for p in (benchmarks_paths or [])]
     (save_dir / "README.md").write_text(_build_model_card(model_name, config_json, bp_list), encoding="utf-8")
+
+    try:
+        from .vllm_bridge import build_vllm_serving_config
+
+        vllm_cfg = build_vllm_serving_config(
+            model_name,
+            save_dir,
+            architecture="JunkieV2ForCausalLM",
+            max_model_len=int(config_json["rope_max_seq_len"]),
+            trust_remote_code=True,
+        )
+        (save_dir / "vllm_serving.json").write_text(json.dumps(vllm_cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
     return save_dir

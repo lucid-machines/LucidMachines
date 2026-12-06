@@ -945,6 +945,7 @@ class HybridAttention(nn.Module):
         use_fp8: bool = False,
         use_delta_rule: bool = False,
         use_sdpa: bool = False,
+        sdpa_blend_alpha: float | None = None,
         layer_idx: int = 0,
         reflex_exit_layer: int | None = None,
         **kwargs,
@@ -956,6 +957,7 @@ class HybridAttention(nn.Module):
         self.use_fp8 = use_fp8
         self.use_delta_rule = use_delta_rule
         self.use_sdpa = use_sdpa
+        self.sdpa_blend_alpha = (1.0 if use_sdpa else 0.0) if sdpa_blend_alpha is None else float(sdpa_blend_alpha)
         self.layer_idx = layer_idx
         self.reflex_exit_layer = reflex_exit_layer
         head_dim = dim // heads if (heads > 0 and dim % heads == 0) else GLA_HEAD_DIM
@@ -963,9 +965,20 @@ class HybridAttention(nn.Module):
         self.gla = VectorisedGLA(dim, heads, head_dim, use_delta_rule=use_delta_rule)
 
     def forward(self, x: torch.Tensor, cache=None):
-        if self.use_sdpa:
+        alpha = max(0.0, min(1.0, float(getattr(self, "sdpa_blend_alpha", 1.0 if self.use_sdpa else 0.0))))
+        if alpha <= 0.0 and not self.use_sdpa:
+            return self.gla(x, cache)
+        if alpha <= 0.0:
+            return self.gla(x, cache)
+        if alpha >= 1.0:
             return self._forward_sdpa(x, cache=cache)
-        return self.gla(x, cache)
+        gla_c = cache.get("gla") if isinstance(cache, dict) and "gla" in cache else cache
+        sdpa_c = cache.get("sdpa") if isinstance(cache, dict) else None
+        gla_out, new_gla = self.gla(x, gla_c)
+        sdpa_out, new_sdpa = self._forward_sdpa(x, cache=sdpa_c)
+        blended = ((1.0 - alpha) * gla_out.float() + alpha * sdpa_out.float()).to(x.dtype)
+        new_cache = {"gla": new_gla, "sdpa": new_sdpa} if cache is not None else None
+        return blended, new_cache
 
     def _forward_sdpa(self, x: torch.Tensor, cache=None):
         """Execute hardware-fused FlashAttention-2 / cuDNN SDPA with RoPE and KV-caching.

@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from lucid_machines.kernels.fast_swiglu import FastGELU
+from lucid_machines.kernels.fast_swiglu import FastGELU, fast_swiglu
 from lucid_machines.ops.centroid_steer import batched_qr
 
 from .config import (
@@ -270,6 +270,30 @@ class RoutingResult:
     dropped_counts: torch.Tensor  # [num_experts] tokens dropped due to capacity overflow
 
 
+class SwiGLUFFN(nn.Module):
+    """Fused SwiGLU expert / MLP block backed by ``fast_swiglu``."""
+
+    def __init__(self, dim: int, hidden_dim: int, linear_cls: Any = nn.Linear, bias: bool = True) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.hidden_dim = int(hidden_dim)
+        self.gate_proj = linear_cls(self.dim, self.hidden_dim, bias=bias)
+        self.up_proj = linear_cls(self.dim, self.hidden_dim, bias=bias)
+        self.down_proj = linear_cls(self.hidden_dim, self.dim, bias=bias)
+
+    def hidden_activation(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute gated SwiGLU hidden activations ``silu(gate(x)) * up(x)``."""
+        return fast_swiglu(self.gate_proj(x), self.up_proj(x))
+
+    def forward_with_hidden(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(output, hidden_activation)`` for online centroid/Oja statistics."""
+        h = self.hidden_activation(x)
+        return self.down_proj(h), h
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.hidden_activation(x))
+
+
 class MoE_FFN(nn.Module):
     def __init__(
         self,
@@ -285,6 +309,8 @@ class MoE_FFN(nn.Module):
         num_plastic_experts: int = 0,
         factored_plastic_routing: bool = False,
         loop_step_conditioning: bool = False,
+        use_swiglu: bool = False,
+        plastic_top_k: int = 1,
     ):
         super().__init__()
         self.dim = dim
@@ -295,6 +321,8 @@ class MoE_FFN(nn.Module):
         self.shared_expert = shared_expert
         self.shared_scale = shared_scale
         self.use_sparse_eval = use_sparse_eval
+        self.use_swiglu = bool(use_swiglu)
+        self.plastic_top_k = max(1, int(plastic_top_k))
         self.num_plastic_experts = int(num_plastic_experts)
         if self.num_plastic_experts < 0 or self.num_plastic_experts >= num_experts:
             raise ValueError(
@@ -309,25 +337,20 @@ class MoE_FFN(nn.Module):
         self.hidden_dim = hidden_dim
         self.subspace_dirs = max(1, int(CENTROID_SUBSPACE_DIRS if subspace_dirs is None else subspace_dirs))
 
-        # Standard expert MLP: canonical GELU activation matching pre-trained checkpoints
-        self.experts = nn.ModuleList(
-            [
-                nn.Sequential(
-                    Linear(dim, hidden_dim),
-                    FastGELU(),
-                    Linear(hidden_dim, dim),
-                )
-                for _ in range(num_experts)
-            ]
-        )
-
-        # DeepSeek-V3 inspired Shared Expert: always processes every token with fixed scale
-        if self.shared_expert:
-            self.shared = nn.Sequential(
+        def _make_expert() -> nn.Module:
+            if self.use_swiglu:
+                return SwiGLUFFN(dim, hidden_dim, linear_cls=Linear, bias=True)
+            return nn.Sequential(
                 Linear(dim, hidden_dim),
                 FastGELU(),
                 Linear(hidden_dim, dim),
             )
+
+        self.experts = nn.ModuleList([_make_expert() for _ in range(num_experts)])
+
+        # DeepSeek-V3 inspired Shared Expert: always processes every token with fixed scale
+        if self.shared_expert:
+            self.shared = _make_expert()
         else:
             self.shared = None
 
@@ -524,7 +547,7 @@ class MoE_FFN(nn.Module):
         gate_weights: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.factored_plastic_routing and self.num_plastic_experts > 0 and self.top_k >= 2:
-            k_plastic = 1
+            k_plastic = min(self.num_plastic_experts, self.plastic_top_k, self.top_k - 1)
             k_logic = min(self.num_logic_experts, self.top_k - k_plastic)
             _, logic_idx = torch.topk(biased_logits[..., : self.num_logic_experts], k_logic, dim=-1)
             _, plastic_idx = torch.topk(biased_logits[..., self.num_logic_experts :], k_plastic, dim=-1)
@@ -795,8 +818,10 @@ class MoE_FFN(nn.Module):
         child = copy.deepcopy(parent)
 
         # Symmetric orthogonal split along primary activation centroid / subspace direction
-        w0_p = getattr(parent[0], "weight", None)
-        w0_c = getattr(child[0], "weight", None)
+        p_mod = getattr(parent, "gate_proj", parent[0] if isinstance(parent, nn.Sequential) else None)
+        c_mod = getattr(child, "gate_proj", child[0] if isinstance(child, nn.Sequential) else None)
+        w0_p = getattr(p_mod, "weight", None)
+        w0_c = getattr(c_mod, "weight", None)
         if w0_p is not None and w0_c is not None and w0_p.ndim == 2:
             sub_dir = self.last_input_subspace[idx, :, 0].float()
             if float(sub_dir.norm().item()) <= 1e-6:
@@ -938,8 +963,10 @@ class MoE_FFN(nn.Module):
         gate_weights = F.softmax(logits, dim=-1)
         top_idx, weights = self._select_top_k(logits + self.expert_bias, gate_weights)
 
+        is_seq_experts = all(isinstance(e, nn.Sequential) for e in self.experts)
         if (
             N_tok == 1
+            and is_seq_experts
             and not self.use_fp4
             and not self.use_fp8
             and all(
@@ -1112,20 +1139,21 @@ class MoE_FFN(nn.Module):
                 )
             return None
 
-        any_b1 = any(_get_submod_weight_bias(e[0])[1] is not None for e in self.experts)
-        all_b1 = all(_get_submod_weight_bias(e[0])[1] is not None for e in self.experts)
-        any_b2 = any(_get_submod_weight_bias(e[2])[1] is not None for e in self.experts)
-        all_b2 = all(_get_submod_weight_bias(e[2])[1] is not None for e in self.experts)
+        is_seq_experts = all(isinstance(e, nn.Sequential) for e in self.experts)
+        any_b1 = is_seq_experts and any(_get_submod_weight_bias(e[0])[1] is not None for e in self.experts)
+        all_b1 = is_seq_experts and all(_get_submod_weight_bias(e[0])[1] is not None for e in self.experts)
+        any_b2 = is_seq_experts and any(_get_submod_weight_bias(e[2])[1] is not None for e in self.experts)
+        all_b2 = is_seq_experts and all(_get_submod_weight_bias(e[2])[1] is not None for e in self.experts)
         mixed_biases = (any_b1 != all_b1) or (any_b2 != all_b2)
 
-        has_lora_e0 = all(_get_submod_lora(e[0]) is not None for e in self.experts)
-        has_lora_e2 = all(_get_submod_lora(e[2]) is not None for e in self.experts)
-        no_lora_e0 = all(_get_submod_lora(e[0]) is None for e in self.experts)
-        no_lora_e2 = all(_get_submod_lora(e[2]) is None for e in self.experts)
+        has_lora_e0 = is_seq_experts and all(_get_submod_lora(e[0]) is not None for e in self.experts)
+        has_lora_e2 = is_seq_experts and all(_get_submod_lora(e[2]) is not None for e in self.experts)
+        no_lora_e0 = is_seq_experts and all(_get_submod_lora(e[0]) is None for e in self.experts)
+        no_lora_e2 = is_seq_experts and all(_get_submod_lora(e[2]) is None for e in self.experts)
 
         has_fp8_tensor = any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules())
         has_packed_weight = any(hasattr(m, "packed_weight") for m in self.experts.modules())
-        all_weights_present = all(
+        all_weights_present = is_seq_experts and all(
             _get_submod_weight_bias(e[0])[0] is not None and _get_submod_weight_bias(e[2])[0] is not None
             for e in self.experts
         )
@@ -1179,6 +1207,7 @@ class MoE_FFN(nn.Module):
         if (
             not self.training
             and N_tok == 1
+            and is_seq_experts
             and not any(isinstance(m, FP4Linear) or hasattr(m, "packed_weight") for m in self.experts.modules())
         ):
             out = torch.zeros_like(flat_x)
@@ -1601,15 +1630,23 @@ class MoE_FFN(nn.Module):
                         need_subspace
                         and batch_hid_oja is not None
                         and batch_hid_sum is not None
-                        and len(self.experts[e]) >= 3
+                        and (hasattr(self.experts[e], "forward_with_hidden") or (isinstance(self.experts[e], nn.Sequential) and len(self.experts[e]) >= 3))
                     ):
-                        h_e = self.experts[e][1](self.experts[e][0](expert_input))
-                        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
-                            h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
-                            batch_hid_sum[e].add_(h_valid.sum(dim=0))
-                            z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
-                            batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
-                        expert_output = self.experts[e][2](h_e)
+                        if hasattr(self.experts[e], "forward_with_hidden"):
+                            expert_output, h_e = self.experts[e].forward_with_hidden(expert_input)
+                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                                h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
+                                batch_hid_sum[e].add_(h_valid.sum(dim=0))
+                                z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
+                                batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
+                        else:
+                            h_e = self.experts[e][1](self.experts[e][0](expert_input))
+                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                                h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
+                                batch_hid_sum[e].add_(h_valid.sum(dim=0))
+                                z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
+                                batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
+                            expert_output = self.experts[e][2](h_e)
                     else:
                         expert_output = self.experts[e](expert_input)
 
@@ -1816,7 +1853,8 @@ class MoE_FFN(nn.Module):
             batch_hid_sum = torch.zeros(self.num_experts, h_dim, device=dev, dtype=torch.float32)
             batch_hid_oja = torch.zeros(self.num_experts, h_dim, k_dirs, device=dev, dtype=torch.float32)
             can_stack_w1 = all(
-                getattr(e[0], "weight", None) is not None and not hasattr(e[0], "packed_weight") for e in self.experts
+                isinstance(e, nn.Sequential) and getattr(e[0], "weight", None) is not None and not hasattr(e[0], "packed_weight")
+                for e in self.experts
             )
             if can_stack_w1:
                 W1_s = torch.stack([e[0].weight for e in self.experts], dim=0)
@@ -1946,12 +1984,18 @@ class MoE_FFN(nn.Module):
         if steer_mode == "legacy":
             c_e = self.last_centroids[expert_idx].to(device=dev, dtype=dt)
             if steer_role == "hidden":
-                if expert_idx < len(self.experts) and len(self.experts[expert_idx]) >= 2:
+                if expert_idx < len(self.experts):
                     exp = self.experts[expert_idx]
-                    h = exp[0](c_e.unsqueeze(0).to(device=self.last_centroids.device, dtype=self.last_centroids.dtype))
-                    if len(exp) > 2:
-                        h = exp[1](h)
-                    return h.squeeze(0).to(device=dev, dtype=dt), None
+                    if hasattr(exp, "hidden_activation"):
+                        h = exp.hidden_activation(
+                            c_e.unsqueeze(0).to(device=self.last_centroids.device, dtype=self.last_centroids.dtype)
+                        )
+                        return h.squeeze(0).to(device=dev, dtype=dt), None
+                    if isinstance(exp, nn.Sequential) and len(exp) >= 2:
+                        h = exp[0](c_e.unsqueeze(0).to(device=self.last_centroids.device, dtype=self.last_centroids.dtype))
+                        if len(exp) > 2:
+                            h = exp[1](h)
+                        return h.squeeze(0).to(device=dev, dtype=dt), None
                 return None, None
             return c_e, None
 
@@ -1995,18 +2039,20 @@ class MoE_FFN(nn.Module):
                     return c_primary, None
             # Fallback when last_centroids was externally overridden or hidden centroids not yet populated
             c_e = self.last_centroids[expert_idx]
-            if (
-                float(c_e.float().norm().item()) > 1e-8
-                and expert_idx < len(self.experts)
-                and len(self.experts[expert_idx]) >= 2
-            ):
+            if float(c_e.float().norm().item()) > 1e-8 and expert_idx < len(self.experts):
                 exp = self.experts[expert_idx]
-                h = exp[0](c_e.unsqueeze(0))
-                if len(exp) > 2:
-                    h = exp[1](h)
-                h_vec = h.squeeze(0).to(device=dev, dtype=dt)
-                if float(h_vec.float().norm().item()) > 1e-8:
-                    return h_vec, F.normalize(h_vec.float(), dim=0).to(dtype=dt).unsqueeze(-1)
+                if hasattr(exp, "hidden_activation"):
+                    h = exp.hidden_activation(c_e.unsqueeze(0))
+                elif isinstance(exp, nn.Sequential) and len(exp) >= 2:
+                    h = exp[0](c_e.unsqueeze(0))
+                    if len(exp) > 2:
+                        h = exp[1](h)
+                else:
+                    h = None
+                if h is not None:
+                    h_vec = h.squeeze(0).to(device=dev, dtype=dt)
+                    if float(h_vec.float().norm().item()) > 1e-8:
+                        return h_vec, F.normalize(h_vec.float(), dim=0).to(dtype=dt).unsqueeze(-1)
             return None, None
 
         # steer_role == "input"

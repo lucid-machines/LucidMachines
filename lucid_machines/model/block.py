@@ -27,7 +27,7 @@ from .config import (
 )
 from .fp4 import FP4Linear
 from .fp8 import FP8Linear
-from .moe import MoE_FFN
+from .moe import MoE_FFN, SwiGLUFFN
 from .norms import RMSNorm
 from .rotary import RotaryEmbedding
 
@@ -50,6 +50,10 @@ class TransformerBlock(nn.Module):
         use_fp4: bool = False,
         use_fp8: bool = False,
         use_sdpa: bool = False,
+        use_delta_rule: bool = False,
+        sdpa_blend_alpha: float | None = None,
+        use_swiglu: bool = False,
+        plastic_top_k: int = 1,
         num_plastic_experts: int = 0,
         factored_plastic_routing: bool = False,
         loop_step_conditioning: bool = False,
@@ -60,12 +64,15 @@ class TransformerBlock(nn.Module):
         self.shared_expert_scale = float(shared_expert_scale)
         self.expert_hidden_multiplier = max(1, int(expert_hidden_multiplier))
         self.rope_max_seq_len = max(1, int(rope_max_seq_len))
+        self.use_swiglu = bool(use_swiglu)
         self.attn = HybridAttention(
             dim,
             heads,
             use_fp4=use_fp4,
             use_fp8=use_fp8,
+            use_delta_rule=use_delta_rule,
             use_sdpa=use_sdpa,
+            sdpa_blend_alpha=sdpa_blend_alpha,
             layer_idx=layer_idx,
             reflex_exit_layer=min(exit_layers) if exit_layers else None,
         )
@@ -83,23 +90,32 @@ class TransformerBlock(nn.Module):
                 num_plastic_experts=num_plastic_experts,
                 factored_plastic_routing=factored_plastic_routing,
                 loop_step_conditioning=loop_step_conditioning,
+                use_swiglu=self.use_swiglu,
+                plastic_top_k=plastic_top_k,
             )
             custom_hidden = dim * self.expert_hidden_multiplier
             if custom_hidden != self.ffn.hidden_dim:
                 Linear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
                 self.ffn.hidden_dim = custom_hidden
-                self.ffn.experts = nn.ModuleList(
-                    [
-                        nn.Sequential(Linear(dim, custom_hidden), FastGELU(), Linear(custom_hidden, dim))
-                        for _ in range(num_experts)
-                    ]
-                )
-                if self.shared_expert:
-                    self.ffn.shared = nn.Sequential(
-                        Linear(dim, custom_hidden),
-                        FastGELU(),
-                        Linear(custom_hidden, dim),
+                if self.use_swiglu:
+                    self.ffn.experts = nn.ModuleList(
+                        [SwiGLUFFN(dim, custom_hidden, linear_cls=Linear, bias=True) for _ in range(num_experts)]
                     )
+                    if self.shared_expert:
+                        self.ffn.shared = SwiGLUFFN(dim, custom_hidden, linear_cls=Linear, bias=True)
+                else:
+                    self.ffn.experts = nn.ModuleList(
+                        [
+                            nn.Sequential(Linear(dim, custom_hidden), FastGELU(), Linear(custom_hidden, dim))
+                            for _ in range(num_experts)
+                        ]
+                    )
+                    if self.shared_expert:
+                        self.ffn.shared = nn.Sequential(
+                            Linear(dim, custom_hidden),
+                            FastGELU(),
+                            Linear(custom_hidden, dim),
+                        )
                 self.ffn.register_buffer("last_hidden_centroids", torch.zeros(num_experts, custom_hidden))
                 self.ffn.register_buffer("last_hidden_contrastive_centroids", torch.zeros(num_experts, custom_hidden))
                 self.ffn.register_buffer(
@@ -107,7 +123,10 @@ class TransformerBlock(nn.Module):
                 )
         else:
             DenseLinear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
-            self.ffn = nn.Sequential(DenseLinear(dim, dim * 4), FastGELU(), DenseLinear(dim * 4, dim))
+            if self.use_swiglu:
+                self.ffn = SwiGLUFFN(dim, dim * 4, linear_cls=DenseLinear, bias=True)
+            else:
+                self.ffn = nn.Sequential(DenseLinear(dim, dim * 4), FastGELU(), DenseLinear(dim * 4, dim))
         self.norm1 = RMSNorm(dim)
         self.norm2 = RMSNorm(dim)
         self.layer_idx = layer_idx

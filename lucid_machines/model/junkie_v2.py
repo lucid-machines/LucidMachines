@@ -33,6 +33,7 @@ class JunkieV2Config:
     top_k_experts: int = 2
     shared_expert: bool = True
     shared_expert_scale: float = 0.5
+    shared_hidden_multiplier: Optional[int] = None
     expert_hidden_multiplier: int = 4
     factored_plastic_routing: bool = True
     loop_step_conditioning: bool = True
@@ -45,6 +46,12 @@ class JunkieV2Config:
     rope_max_seq_len: int = 8192
     use_fp4: bool = False
     use_fp8: bool = False
+    plastic_top_k: int = 1
+    use_swiglu: bool = False
+    use_delta_rule: bool = False
+    coda_use_sdpa: bool = False
+    coda_sdpa_alpha: float = 0.0
+    per_token_halting: bool = False
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -124,6 +131,8 @@ class JunkieV2Transformer(nn.Module):
                     use_moe=False,
                     use_fp4=config.use_fp4,
                     use_fp8=config.use_fp8,
+                    use_delta_rule=config.use_delta_rule,
+                    use_swiglu=config.use_swiglu,
                 )
                 for i in range(config.num_prelude_layers)
             ]
@@ -146,6 +155,9 @@ class JunkieV2Transformer(nn.Module):
                     use_moe=True,
                     use_fp4=config.use_fp4,
                     use_fp8=config.use_fp8,
+                    use_delta_rule=config.use_delta_rule,
+                    use_swiglu=config.use_swiglu,
+                    plastic_top_k=config.plastic_top_k,
                     num_plastic_experts=config.num_plastic_experts,
                     factored_plastic_routing=config.factored_plastic_routing,
                     loop_step_conditioning=config.loop_step_conditioning,
@@ -153,10 +165,26 @@ class JunkieV2Transformer(nn.Module):
                 for i in range(config.num_loop_layers)
             ]
         )
+        for blk_i, blk in enumerate(self.loop_core):
+            sh_mult = config.shared_hidden_multiplier
+            if sh_mult is not None and int(sh_mult) != int(config.expert_hidden_multiplier) and isinstance(blk.ffn, MoE_FFN) and blk.ffn.shared is not None:
+                sh_dim = self.hidden_dim * int(sh_mult)
+                from lucid_machines.kernels.fast_swiglu import FastGELU
+
+                from .fp4 import FP4Linear
+                from .fp8 import FP8Linear
+                from .moe import SwiGLUFFN
+
+                LinCls = FP8Linear if config.use_fp8 else (FP4Linear if config.use_fp4 else nn.Linear)
+                if config.use_swiglu:
+                    blk.ffn.shared = SwiGLUFFN(self.hidden_dim, sh_dim, linear_cls=LinCls, bias=True)
+                else:
+                    blk.ffn.shared = nn.Sequential(LinCls(self.hidden_dim, sh_dim), FastGELU(), LinCls(sh_dim, self.hidden_dim))
         self.loop_step_norms = nn.ModuleList(
             [StepConditionedRMSNorm(self.hidden_dim) for _ in range(config.num_loop_layers)]
         )
 
+        coda_alpha = float(config.coda_sdpa_alpha) if config.coda_use_sdpa else 0.0
         self.coda = nn.ModuleList(
             [
                 TransformerBlock(
@@ -173,6 +201,10 @@ class JunkieV2Transformer(nn.Module):
                     use_moe=False,
                     use_fp4=config.use_fp4,
                     use_fp8=config.use_fp8,
+                    use_delta_rule=bool(config.use_delta_rule and not (config.coda_use_sdpa and coda_alpha >= 1.0)),
+                    use_sdpa=config.coda_use_sdpa,
+                    sdpa_blend_alpha=coda_alpha,
+                    use_swiglu=config.use_swiglu,
                 )
                 for i in range(config.num_coda_layers)
             ]
@@ -220,6 +252,16 @@ class JunkieV2Transformer(nn.Module):
     @torch.no_grad()
     def set_recurrent_gate_value(self, value: float) -> None:
         self.recurrent_gate.fill_(float(value))
+
+    @torch.no_grad()
+    def set_coda_sdpa_alpha(self, alpha: float) -> None:
+        """Adjust GLA->SDPA blend weight smoothly across all Coda attention layers."""
+        clamped = max(0.0, min(1.0, float(alpha)))
+        self.config.coda_sdpa_alpha = clamped
+        self.config.coda_use_sdpa = clamped > 0.0
+        for blk in self.coda:
+            blk.attn.use_sdpa = clamped > 0.0
+            blk.attn.sdpa_blend_alpha = clamped
 
     def embed_compressed(
         self,
@@ -358,6 +400,7 @@ class JunkieV2Transformer(nn.Module):
         surprise_bonus: float,
         loop_states: Optional[list[Optional[torch.Tensor]]] = None,
         cache_offset: int = 0,
+        active_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         t_norm = float(t_step) / max(1.0, float(total_loops))
         inv_T = 1.0 / max(1.0, float(total_loops))
@@ -375,6 +418,7 @@ class JunkieV2Transformer(nn.Module):
                 return_exit=False,
                 cache=blk_cache,
                 update_stats=update_stats,
+                active_mask=active_mask,
                 loop_context=loop_ctx,
                 surprise_bonus=surprise_bonus,
             )
@@ -389,8 +433,12 @@ class JunkieV2Transformer(nn.Module):
             gate = torch.sigmoid(self.recurrent_gate).to(h.dtype)
         damped = alpha * h + (1.0 - alpha) * h_curr
         if isinstance(gate, float):
-            return damped
-        return h_curr + gate * (damped - h_curr)
+            out = damped
+        else:
+            out = h_curr + gate * (damped - h_curr)
+        if active_mask is not None and active_mask.shape == out.shape[:2] and not bool(active_mask.all()):
+            out = torch.where(active_mask.unsqueeze(-1), out, h_curr)
+        return out
 
     def _run_coda_norm(
         self,
@@ -409,18 +457,29 @@ class JunkieV2Transformer(nn.Module):
         for idx, blk in enumerate(self.coda):
             if coda_states is not None and idx < len(coda_states):
                 init_st = coda_states[idx]
-            elif memory_cartridge is not None:
+            elif memory_cartridge is not None and float(getattr(blk.attn, "sdpa_blend_alpha", 0.0)) < 1.0:
                 init_st = memory_cartridge.get_state(
                     "coda", idx, batch_size=h_out.size(0), device=h_out.device, dtype=h_out.dtype
                 )
             else:
                 init_st = None
-            blk_cache = {"state": init_st, "offset": int(cache_offset)} if want_cache else None
+            if not want_cache:
+                blk_cache = None
+            elif (
+                isinstance(init_st, tuple)
+                or (isinstance(init_st, dict) and ("gla" in init_st or "sdpa" in init_st))
+            ):
+                blk_cache = init_st
+            else:
+                blk_cache = {"state": init_st, "offset": int(cache_offset)}
             h_out, _, new_cache = blk(h_out, return_exit=False, cache=blk_cache, update_stats=update_stats)
-            st_out = new_cache.get("state") if isinstance(new_cache, dict) else None
+            if isinstance(new_cache, dict) and "state" in new_cache:
+                st_out = new_cache.get("state")
+            else:
+                st_out = new_cache
             if out_coda_states is not None:
                 out_coda_states.append(st_out)
-            if memory_cartridge is not None and update_cartridge:
+            if memory_cartridge is not None and update_cartridge and (st_out is None or torch.is_tensor(st_out)):
                 memory_cartridge.set_state("coda", idx, st_out)
         return self.final_norm(h_out)
 
@@ -577,6 +636,11 @@ class JunkieV2Transformer(nn.Module):
 
         init_coda_states = past_key_values.get("coda") if (caching and past_key_values is not None) else None
         new_coda_states: list[Optional[torch.Tensor]] = []
+        active_mask = (
+            torch.ones((B_seq, T_seq), dtype=torch.bool, device=x.device)
+            if (adaptive_halt and bool(getattr(self.config, "per_token_halting", False)))
+            else None
+        )
 
         for t_idx in range(1, T_loops + 1):
             h_prev = h
@@ -605,6 +669,7 @@ class JunkieV2Transformer(nn.Module):
                 surprise_bonus=surprise_bonus,
                 loop_states=step_states,
                 cache_offset=cache_offset,
+                active_mask=active_mask,
             )
             if caching and step_states is not None:
                 new_loop_cache.append(step_states)
@@ -643,6 +708,12 @@ class JunkieV2Transformer(nn.Module):
                     episodic_recalls += len(ep_hits)
 
             should_halt = jev_halt
+            if active_mask is not None and t_idx >= int(self.config.min_loops):
+                tok_diff = torch.linalg.vector_norm((h - h_prev).detach().float(), dim=-1)
+                tok_norm = torch.linalg.vector_norm(h.detach().float(), dim=-1).clamp_min(1e-6)
+                tok_rel = tok_diff / tok_norm
+                active_mask = active_mask & (tok_rel > float(self.config.delta_threshold))
+                should_halt = ~active_mask.any(dim=1)
             cand_logits: Optional[torch.Tensor] = None
             cand_coda_out: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             if adaptive_halt and t_idx >= int(self.config.min_loops):

@@ -373,7 +373,11 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     seen_param_ids.add(id(p))
                                     expert_params.append((subname, p))
                         for pos_idx, (subname, p) in enumerate(expert_params):
-                            if (
+                            if "down_proj" in subname:
+                                steer_role = "hidden"
+                            elif "gate_proj" in subname or "up_proj" in subname:
+                                steer_role = "input"
+                            elif (
                                 hasattr(module, "dim")
                                 and hasattr(module, "hidden_dim")
                                 and module.dim != module.hidden_dim
@@ -1491,13 +1495,19 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                             expert = module.experts[expert_idx]
                             with torch.no_grad():
                                 c_in = c.unsqueeze(0).to(device=proj.device, dtype=proj.dtype)
-                                h = expert[0](
-                                    c_in.to(
-                                        dtype=expert[0].weight.dtype if hasattr(expert[0], "weight") else proj.dtype
+                                if hasattr(expert, "hidden_activation"):
+                                    g_w = getattr(getattr(expert, "gate_proj", None), "weight", None)
+                                    h = expert.hidden_activation(
+                                        c_in.to(dtype=g_w.dtype if isinstance(g_w, torch.Tensor) else proj.dtype)
                                     )
-                                )
-                                if len(expert) > 2:
-                                    h = expert[1](h)
+                                else:
+                                    h = expert[0](
+                                        c_in.to(
+                                            dtype=expert[0].weight.dtype if hasattr(expert[0], "weight") else proj.dtype
+                                        )
+                                    )
+                                    if len(expert) > 2:
+                                        h = expert[1](h)
                                 c_projected = h.squeeze(0).to(device=proj.device, dtype=proj.dtype)
                     else:
                         c_projected = c.to(device=proj.device, dtype=proj.dtype)
