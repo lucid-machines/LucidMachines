@@ -24,8 +24,8 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from evolve_junkie_v2 import (  # noqa: E402
-    _atomic_json_dump,
     _atomic_torch_save,
+    _atomic_write_json,
     _export_standard_state_dict,
     _pack_logic_experts_nvfp4,
 )
@@ -43,46 +43,195 @@ from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E
 from lucid_machines.runtime.streaming import enable_layer_streaming  # noqa: E402
 from lucid_machines.trainer.finetune import LoRALayer  # noqa: E402
 from lucid_machines.trainer.grpo import GRPOHarnessTrainer, default_verifiable_task_bank  # noqa: E402
+from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator  # noqa: E402
 
 
-class _ShardBatchSampler:
-    """Zero-RAM memmap batch sampler over sharded uint16 datasets."""
+class _DomainBalancedShardSampler:
+    """Zero-RAM domain-weighted memmap sampler with held-out tail validation splits."""
 
-    def __init__(self, shard_dirs: list[Path], seq_len: int, vocab_size: int, seed: int = 42) -> None:
+    def __init__(
+        self,
+        shard_specs: list[str] | str,
+        seq_len: int,
+        vocab_size: int,
+        *,
+        seed: int = 42,
+        allow_synthetic_fallback: bool = False,
+        val_reserve_tokens: int = 65536,
+    ) -> None:
         self.seq_len = int(seq_len)
         self.vocab_size = int(vocab_size)
-        self.rng = random.Random(seed)
-        self.shards: list[Path] = []
-        for d in shard_dirs:
-            if d.is_dir():
-                self.shards.extend(sorted(d.glob("shard_*.bin")))
+        self.rng = random.Random(int(seed))
+        self.val_reserve_tokens = max(0, int(val_reserve_tokens))
         self.mmaps: dict[Path, np.memmap] = {}
+        self.domains: list[tuple[str, float, list[Path]]] = []
+
+        raw_specs = [shard_specs] if isinstance(shard_specs, str) else list(shard_specs)
+        parsed_entries: list[str] = []
+        for item in raw_specs:
+            for part in str(item).split(","):
+                part_s = part.strip()
+                if part_s:
+                    parsed_entries.append(part_s)
+
+        for entry in parsed_entries:
+            if ":" in entry and not Path(entry).exists():
+                dir_str, w_str = entry.rsplit(":", 1)
+                try:
+                    weight = max(1e-6, float(w_str))
+                except ValueError:
+                    dir_str, weight = entry, 1.0
+            else:
+                dir_str, weight = entry, 1.0
+            d_path = Path(dir_str.strip())
+            if d_path.is_dir():
+                found = sorted(d_path.glob("shard_*.bin"))
+                if found:
+                    self.domains.append((str(d_path), weight, found))
+
+        if not self.domains and not allow_synthetic_fallback:
+            raise FileNotFoundError(
+                f"No shard_*.bin files found in any configured --shard_dirs: {parsed_entries!r}. "
+                "Pass --allow_synthetic_fallback only for synthetic tests."
+            )
+
+        total_w = sum(w for _, w, _ in self.domains)
+        self.domain_weights = [w / total_w for _, w, _ in self.domains] if total_w > 0 else []
+
+    def _get_mmap(self, path: Path) -> np.memmap:
+        arr = self.mmaps.get(path)
+        if arr is None:
+            arr = np.memmap(path, dtype=np.uint16, mode="r")
+            self.mmaps[path] = arr
+        return arr
 
     def sample_batch(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self.shards:
+        if not self.domains:
             tokens = torch.randint(0, self.vocab_size, (batch_size, self.seq_len + 1), device=device, dtype=torch.long)
             return tokens[:, :-1], tokens[:, 1:]
         rows = []
         for _ in range(batch_size):
-            path = self.rng.choice(self.shards)
-            arr = self.mmaps.get(path)
-            if arr is None:
-                arr = np.memmap(path, dtype=np.uint16, mode="r")
-                self.mmaps[path] = arr
-            max_start = max(1, len(arr) - (self.seq_len + 1))
+            _, _, shard_list = self.rng.choices(self.domains, weights=self.domain_weights, k=1)[0]
+            path = self.rng.choice(shard_list)
+            arr = self._get_mmap(path)
+            reserve = self.val_reserve_tokens if len(arr) > (self.val_reserve_tokens + self.seq_len + 1024) else 0
+            max_start = max(1, len(arr) - reserve - (self.seq_len + 1))
             start = self.rng.randint(0, max_start - 1)
             seg = torch.from_numpy(np.array(arr[start : start + self.seq_len + 1], dtype=np.int64))
             rows.append(seg.clamp(min=0, max=self.vocab_size - 1))
         batch = torch.stack(rows, dim=0).to(device=device)
         return batch[:, :-1], batch[:, 1:]
 
+    def sample_val_batches(
+        self,
+        n_batches: int,
+        batch_size: int,
+        device: torch.device,
+        *,
+        seed: int = 999,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Build deterministic holdout validation batches from shard tail windows."""
+        vrng = random.Random(int(seed))
+        batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+        if not self.domains:
+            for _ in range(max(1, int(n_batches))):
+                toks = torch.randint(0, self.vocab_size, (batch_size, self.seq_len + 1), device=device, dtype=torch.long)
+                batches.append((toks[:, :-1], toks[:, 1:]))
+            return batches
 
-def _attach_attention_lora(model: JunkieV2Transformer, rank: int = 8, alpha: float = 16.0) -> list[tuple[nn.Module, str]]:
-    """Wrap Prelude & Coda GLA/SDPA projections in fast LoRA layers for zero-copy GRPO RL."""
+        for b_i in range(max(1, int(n_batches))):
+            rows = []
+            for r_j in range(batch_size):
+                dom_idx = (b_i * batch_size + r_j) % len(self.domains)
+                _, _, shard_list = self.domains[dom_idx]
+                path = shard_list[(b_i + r_j) % len(shard_list)]
+                arr = self._get_mmap(path)
+                min_tail = max(0, len(arr) - max(self.val_reserve_tokens, self.seq_len + 2))
+                max_tail = max(min_tail, len(arr) - (self.seq_len + 1))
+                start = vrng.randint(min_tail, max_tail) if max_tail > min_tail else 0
+                seg = torch.from_numpy(np.array(arr[start : start + self.seq_len + 1], dtype=np.int64))
+                rows.append(seg.clamp(min=0, max=self.vocab_size - 1))
+            batch = torch.stack(rows, dim=0).to(device=device)
+            batches.append((batch[:, :-1], batch[:, 1:]))
+        return batches
+
+
+_SFT_FAMILIES = ("modular_chain", "python_trace", "graph_shortest_path", "ast_bug_fix")
+
+
+def _sample_sft_batch(
+    tokenizer: Any,
+    task_gen: ProgrammaticTaskGenerator,
+    rng: random.Random,
+    batch_size: int,
+    seq_len: int,
+    vocab_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack structured step-by-step QA / code reasoning samples with prompt loss masking."""
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    sep_id = int(eos_id) if isinstance(eos_id, int) and 0 <= eos_id < vocab_size else 1
+    inps = torch.zeros((batch_size, seq_len), dtype=torch.long, device=device)
+    tgts = torch.full((batch_size, seq_len), -100, dtype=torch.long, device=device)
+
+    for b in range(batch_size):
+        row_inp: list[int] = []
+        row_lbl: list[int] = []
+        while len(row_inp) < seq_len + 1:
+            fam = rng.choice(_SFT_FAMILIES)
+            samp = task_gen.generate_batch(fam, 1, difficulty=rng.choice([1, 2, 3]))[0]
+            prompt_txt = f"Question: {samp.prompt.strip()}\nLet's solve step by step.\nAnswer:"
+            target_txt = f" {samp.target.strip()}"
+            p_ids = [int(t) % vocab_size for t in tokenizer.encode(prompt_txt).ids] or [1]
+            t_ids = [int(t) % vocab_size for t in tokenizer.encode(target_txt).ids] or [sep_id]
+            t_ids.append(sep_id)
+            if len(row_inp) == 0 and len(p_ids) + len(t_ids) > seq_len + 1:
+                keep_p = max(4, (seq_len + 1) - len(t_ids))
+                p_ids = p_ids[-keep_p:]
+            row_inp.extend(p_ids + t_ids)
+            row_lbl.extend([-100] * len(p_ids) + t_ids)
+        seq_x = row_inp[:seq_len]
+        seq_y = row_lbl[1 : seq_len + 1]
+        inps[b] = torch.tensor(seq_x, dtype=torch.long, device=device)
+        tgts[b] = torch.tensor(seq_y, dtype=torch.long, device=device)
+    return inps, tgts
+
+
+@torch.no_grad()
+def _evaluate_val_loss(
+    model: JunkieV2Transformer,
+    val_batches: list[tuple[torch.Tensor, torch.Tensor]],
+    amp_ctx: Any,
+) -> float:
+    was_training = model.training
+    model.eval()
+    losses: list[float] = []
+    try:
+        for inp, tgt in val_batches:
+            with amp_ctx():
+                out = model(
+                    inp,
+                    num_loops=2,
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    targets=tgt,
+                    use_chunked_ce=True,
+                    ce_chunk_size=1024,
+                )
+            if out.lm_loss is not None and math.isfinite(float(out.lm_loss.item())):
+                losses.append(float(out.lm_loss.item()))
+    finally:
+        model.train(was_training)
+    return sum(losses) / max(1, len(losses)) if losses else float("inf")
+
+
+def _attach_attention_lora(model: JunkieV2Transformer, rank: int = 16, alpha: float = 32.0) -> list[tuple[nn.Module, str]]:
+    """Wrap Prelude, Loop Core & Coda GLA/SDPA projections in fast LoRA layers for zero-copy GRPO RL."""
     wrapped: list[tuple[nn.Module, str]] = []
     for p in model.parameters():
         p.requires_grad_(False)
-    for blk in (*model.prelude, *model.coda):
+    for blk in (*model.prelude, *model.loop_core, *model.coda):
         gla = blk.attn.gla
         for proj_name in ("q_proj", "k_proj", "v_proj", "out_proj"):
             sub = getattr(gla, proj_name, None)
@@ -114,10 +263,14 @@ def main() -> None:
     parser.add_argument(
         "--shard_dirs",
         type=str,
-        default="data/junkie_reasoning_2026,data/junkie_knowledge_2026",
+        default="data/junkie_v2_shards/junkie_stage1:0.50,data/junkie_v2_shards/junkie_knowledge_2026:0.25,data/junkie_v2_shards/junkie_reasoning_2026:0.25",
     )
-    parser.add_argument("--heal_steps", type=int, default=400)
-    parser.add_argument("--grpo_steps", type=int, default=12)
+    parser.add_argument("--sft_ratio", type=float, default=0.15, help="Fraction of microbatches drawn from structured QA/CoT SFT mix")
+    parser.add_argument("--eval_every", type=int, default=200)
+    parser.add_argument("--val_batches", type=int, default=12)
+    parser.add_argument("--allow_synthetic_fallback", action="store_true")
+    parser.add_argument("--heal_steps", type=int, default=1200)
+    parser.add_argument("--grpo_steps", type=int, default=32)
     parser.add_argument("--grpo_group_size", type=int, default=4)
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--grad_accum", type=int, default=8)
@@ -204,12 +357,43 @@ def main() -> None:
             activation_checkpointing=True,
         )
 
-    shard_dirs = [Path(p.strip()) for p in args.shard_dirs.split(",") if p.strip()]
-    sampler = _ShardBatchSampler(shard_dirs, seq_len=args.seq_len, vocab_size=model.vocab_size, seed=args.seed)
+    sampler = _DomainBalancedShardSampler(
+        args.shard_dirs,
+        seq_len=args.seq_len,
+        vocab_size=model.vocab_size,
+        seed=args.seed,
+        allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
+    )
     amp_ctx = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
+    val_batches = sampler.sample_val_batches(args.val_batches, args.batch_size, device=device, seed=args.seed + 999)
+    task_gen = ProgrammaticTaskGenerator(seed=args.seed + 101)
+    sft_rng = random.Random(args.seed + 202)
+    save_path = out_dir / "healed_best.pt"
+
+    best_loss = float("inf")
+    best_val_loss = _evaluate_val_loss(model, val_batches, amp_ctx)
+    print(f"[Heal 0/{args.heal_steps}] init_val_loss={best_val_loss:.4f} coda_alpha={args.start_coda_alpha:.3f}", flush=True)
+
+    def _save_best(cur_alpha: float, val_l: float, grpo_n: int = 0) -> None:
+        prev_alpha = float(model.config.coda_sdpa_alpha)
+        model.set_coda_sdpa_alpha(cur_alpha)
+        clean_sd = _export_standard_state_dict(model) if args.nvfp4_frozen_logic_experts else model.state_dict()
+        _atomic_torch_save(
+            {
+                "model_state_dict": clean_sd,
+                "model_config": dict(model.config.__dict__),
+                "heal_best_loss": best_loss,
+                "heal_best_val_loss": val_l,
+                "grpo_steps": grpo_n,
+            },
+            save_path,
+        )
+        model.set_coda_sdpa_alpha(prev_alpha)
+
+    if math.isfinite(best_val_loss):
+        _save_best(args.start_coda_alpha, best_val_loss, 0)
 
     model.train()
-    best_loss = float("inf")
     heal_log: list[dict[str, Any]] = []
     anneal_steps = max(1, int(round(0.75 * max(1, args.heal_steps))))
     t0 = time.time()
@@ -231,7 +415,10 @@ def main() -> None:
         optimizer.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
         for _ in range(max(1, args.grad_accum)):
-            inp, tgt = sampler.sample_batch(args.batch_size, device=device)
+            if tokenizer is not None and float(args.sft_ratio) > 0.0 and sft_rng.random() < float(args.sft_ratio):
+                inp, tgt = _sample_sft_batch(tokenizer, task_gen, sft_rng, args.batch_size, args.seq_len, model.vocab_size, device)
+            else:
+                inp, tgt = sampler.sample_batch(args.batch_size, device=device)
             with amp_ctx():
                 out = model(
                     inp,
@@ -262,17 +449,27 @@ def main() -> None:
         else:
             optimizer.zero_grad(set_to_none=True)
 
+        val_l: Optional[float] = None
+        if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.heal_steps):
+            val_l = _evaluate_val_loss(model, val_batches, amp_ctx)
+            if val_l < best_val_loss:
+                best_val_loss = val_l
+                _save_best(cur_alpha, best_val_loss, 0)
+                print(f"[Heal {step}/{args.heal_steps}] NEW BEST val_loss={best_val_loss:.4f} (saved)", flush=True)
+
         if step == 1 or step % 10 == 0 or step == args.heal_steps:
             rec = {
                 "step": step,
                 "loss": round(avg_loss, 4),
                 "best_loss": round(best_loss, 4),
+                "val_loss": (round(val_l, 4) if val_l is not None else None),
+                "best_val_loss": (round(best_val_loss, 4) if math.isfinite(best_val_loss) else None),
                 "coda_sdpa_alpha": round(cur_alpha, 3),
                 "lr": round(cur_lr, 7),
                 "elapsed_s": round(time.time() - t0, 1),
             }
             heal_log.append(rec)
-            print(f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} coda_alpha={cur_alpha:.3f} lr={cur_lr:.2e}", flush=True)
+            print(f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} coda_alpha={cur_alpha:.3f} lr={cur_lr:.2e}", flush=True)
 
     # Free healing optimizer states cleanly before verifiable GRPO RL phase
     del optimizer
@@ -283,7 +480,7 @@ def main() -> None:
     if args.grpo_steps > 0 and tokenizer is not None:
         orig_default_loops = model.config.default_loops
         model.config.default_loops = 2
-        wrapped = _attach_attention_lora(model, rank=8, alpha=16.0)
+        wrapped = _attach_attention_lora(model, rank=16, alpha=32.0)
         grpo_opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=5e-5)
         tasks = default_verifiable_task_bank()
         trainer = GRPOHarnessTrainer(
@@ -310,24 +507,27 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    # Export clean BF16 standard checkpoint (dequantizing NVFP4Linear cleanly if used)
-    model.set_coda_sdpa_alpha(args.end_coda_alpha)
-    clean_sd = _export_standard_state_dict(model) if args.nvfp4_frozen_logic_experts else model.state_dict()
-    save_path = out_dir / "healed_best.pt"
-    _atomic_torch_save(
+    post_grpo_val = _evaluate_val_loss(model, val_batches, amp_ctx) if grpo_log else best_val_loss
+    if (not save_path.is_file()) or (not math.isfinite(best_val_loss)) or (post_grpo_val <= best_val_loss + 0.05):
+        best_val_loss = min(best_val_loss, post_grpo_val) if math.isfinite(post_grpo_val) else best_val_loss
+        _save_best(args.end_coda_alpha, best_val_loss, len(grpo_log))
+        print(f"Saved healed Junkie v2.1 checkpoint to: {save_path} (val_loss={best_val_loss:.4f})", flush=True)
+    else:
+        print(
+            f"[GRPO guard] Kept pre-GRPO best checkpoint at {save_path} "
+            f"(post_grpo_val={post_grpo_val:.4f} > best_val+0.05={best_val_loss + 0.05:.4f})",
+            flush=True,
+        )
+    _atomic_write_json(
         {
-            "model_state_dict": clean_sd,
-            "model_config": dict(model.config.__dict__),
-            "heal_best_loss": best_loss,
-            "grpo_steps": len(grpo_log),
+            "heal_steps": heal_log,
+            "grpo_steps": grpo_log,
+            "best_loss": best_loss,
+            "best_val_loss": (best_val_loss if math.isfinite(best_val_loss) else None),
+            "post_grpo_val_loss": (post_grpo_val if math.isfinite(post_grpo_val) else None),
         },
-        save_path,
-    )
-    _atomic_json_dump(
-        {"heal_steps": heal_log, "grpo_steps": grpo_log, "best_loss": best_loss},
         out_dir / "heal_telemetry.json",
     )
-    print(f"Saved healed Junkie v2.1 checkpoint to: {save_path}", flush=True)
 
 
 if __name__ == "__main__":

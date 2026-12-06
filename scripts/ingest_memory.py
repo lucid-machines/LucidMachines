@@ -343,6 +343,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=2_000_000,
         help="Stratified neural forward-pass token budget for Tier 2 DeltaNet + Tier 3 JEV Episodic when --fast_engram is active (0 = full neural, <0 = skip)",
     )
+    p.add_argument("--ngram_sizes", type=str, default="2,3", help="Comma-separated n-gram widths for HashEngramMemory")
+    p.add_argument("--normalize_flat_engrams", action="store_true", help="Unit-normalize projected embeddings before flat hash accumulation")
+    p.add_argument("--flat_max_load_factor", type=float, default=0.0, help="Auto-compact flat hash table when load factor exceeds this threshold (>0 enables compaction)")
+    p.add_argument("--flat_min_purity", type=float, default=0.0, help="Minimum vector norm purity to retain and inject from normalized flat slots")
+    p.add_argument("--flat_max_stopword_count", type=int, default=2000, help="Count threshold above which low-purity stopword slots are evicted during compaction")
+    p.add_argument("--cartridge_out", type=Path, default=None, help="Optional override path for saving/loading DeltaNetMemoryCartridge")
     return p
 
 
@@ -550,20 +556,30 @@ def main(
 
     mem_dir = Path(args.memory_dir)
     mem_dir.mkdir(parents=True, exist_ok=True)
-    cart_path = mem_dir / "cartridge.pt"
+    cart_path = Path(args.cartridge_out) if args.cartridge_out is not None else (mem_dir / "cartridge.pt")
     eff_batch_size = int(args.batch_size) if int(args.batch_size) > 0 else (8 if device.type == "cuda" else 1)
+    ngram_sizes = tuple(sorted({max(1, int(x)) for x in str(args.ngram_sizes).split(",") if x.strip()})) or (2, 3)
 
     if (mem_dir / "memory_meta.json").is_file():
         memory = HashEngramMemory.load(mem_dir)
         memory.max_episodic = max(16, int(args.max_episodic))
         memory.write_surprise_threshold = float(args.write_surprise_threshold)
         memory.recall_surprise_threshold = float(args.recall_surprise_threshold)
+        if bool(args.normalize_flat_engrams):
+            memory.flat_normalized = True
+        if float(args.flat_min_purity) > 0.0:
+            memory.min_flat_purity = float(args.flat_min_purity)
+            memory.min_flat_count = max(memory.min_flat_count, 2)
     else:
         memory = HashEngramMemory(
             hidden_dim=model.hidden_dim,
             rank=int(args.rank),
+            ngram_sizes=ngram_sizes,
             max_engrams=int(args.max_engrams),
             max_episodic=int(args.max_episodic),
+            flat_normalized=bool(args.normalize_flat_engrams),
+            min_flat_purity=float(args.flat_min_purity),
+            min_flat_count=(2 if float(args.flat_min_purity) > 0.0 else 1),
             write_surprise_threshold=float(args.write_surprise_threshold),
             recall_surprise_threshold=float(args.recall_surprise_threshold),
         )
@@ -697,6 +713,10 @@ def main(
                         model,
                         s_view,
                         table_size=int(args.flat_table_size),
+                        normalize_vectors=bool(args.normalize_flat_engrams),
+                        max_load_factor=float(args.flat_max_load_factor),
+                        min_purity=float(args.flat_min_purity),
+                        max_stopword_count=int(args.flat_max_stopword_count),
                         device=device,
                     )
                     memmap_tokens += int(fast_res["tokens_ingested"])
@@ -706,9 +726,14 @@ def main(
                         pass1_completed.append(shard.name)
                         pass1_set.add(shard.name)
                     p1_since_save += 1
+                    comp_msg = ""
+                    if "compaction" in fast_res:
+                        c = fast_res["compaction"]
+                        comp_msg = f" compacted={c['before']:,}->{c['after']:,} purity={c['mean_purity']:.3f}"
                     print(
                         f"[FastEngram shard {s_idx}/{len(shards)}] shard={shard.name} "
                         f"tokens={fast_res['tokens_ingested']:,} active_slots={fast_res['active_slots']:,}/{fast_res['table_size']:,} "
+                        f"load={fast_res.get('load_factor', 0.0):.2%}{comp_msg} "
                         f"tok/s={fast_res['tok_per_s'] / 1e6:.2f}M/s backend={fast_res['backend']}",
                         flush=True,
                     )
@@ -717,7 +742,16 @@ def main(
                         _save_cursor()
                         p1_since_save = 0
 
-                if p1_since_save > 0 or uncompleted:
+                if float(args.flat_min_purity) > 0.0 and float(args.flat_max_load_factor) > 0.0:
+                    comp_final = memory.compact_flat_table(
+                        max_load_factor=float(args.flat_max_load_factor),
+                        min_purity=float(args.flat_min_purity),
+                        max_stopword_count=int(args.flat_max_stopword_count),
+                    )
+                    print(f"[FastEngram Final Compaction] {comp_final}", flush=True)
+                    memory.save(mem_dir)
+                    _save_cursor()
+                elif p1_since_save > 0 or uncompleted:
                     memory.save(mem_dir)
                     _save_cursor()
 

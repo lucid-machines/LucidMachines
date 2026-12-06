@@ -246,6 +246,9 @@ class HashEngramMemory:
         max_engrams: int = 250_000,
         max_episodic: int = 50_000,
         flat_table_size: int = 0,
+        flat_normalized: bool = False,
+        min_flat_purity: float = 0.0,
+        min_flat_count: int = 1,
         write_surprise_threshold: float = 0.10,
         recall_surprise_threshold: float = 0.08,
         seed: int = 2026,
@@ -256,6 +259,9 @@ class HashEngramMemory:
         self.max_engrams = max(64, int(max_engrams))
         self.max_episodic = max(16, int(max_episodic))
         self.flat_table_size = max(0, int(flat_table_size))
+        self.flat_normalized = bool(flat_normalized)
+        self.min_flat_purity = float(min_flat_purity)
+        self.min_flat_count = max(1, int(min_flat_count))
         self.write_surprise_threshold = float(write_surprise_threshold)
         self.recall_surprise_threshold = float(recall_surprise_threshold)
         self.seed = int(seed)
@@ -319,6 +325,101 @@ class HashEngramMemory:
             self.flat_table_size = pow2_sz
             self._invalidate_gpu_cache()
         return pow2_sz
+
+    def compact_flat_table(
+        self,
+        *,
+        max_load_factor: float = 0.70,
+        min_purity: float = 0.35,
+        max_stopword_count: int = 2000,
+        max_probes: int = 4,
+    ) -> dict[str, Any]:
+        """Evict low-purity stopword slots and rehash top-information n-grams to prevent hash saturation."""
+        if (
+            self._flat_keys is None
+            or self._flat_vecs is None
+            or self._flat_counts is None
+            or self._flat_next_tok is None
+        ):
+            return {"before": 0, "after": 0, "evicted": 0, "load_factor": 0.0, "mean_purity": 0.0}
+
+        table_size = int(self._flat_keys.shape[0])
+        table_mask = table_size - 1
+        active_idx = np.flatnonzero(self._flat_keys != 0)
+        if active_idx.size == 0:
+            return {"before": 0, "after": 0, "evicted": 0, "load_factor": 0.0, "mean_purity": 0.0}
+
+        vecs_f32 = self._flat_vecs[active_idx].astype(np.float32)
+        norms = np.linalg.norm(vecs_f32, axis=-1)
+        cnts = self._flat_counts[active_idx]
+
+        is_stopword_mush = (cnts >= 3) & (norms < float(min_purity))
+        is_hyper_freq = (cnts >= int(max_stopword_count)) & (norms < min(0.85, float(min_purity) + 0.25))
+        keep_mask = ~(is_stopword_mush | is_hyper_freq)
+
+        kept_idx = active_idx[keep_mask]
+        kept_norms = norms[keep_mask]
+        kept_cnts = cnts[keep_mask]
+
+        if kept_idx.size == 0:
+            self._flat_keys.fill(0)
+            self._flat_vecs.fill(0)
+            self._flat_counts.fill(0)
+            self._flat_next_tok.fill(-1)
+            self._invalidate_gpu_cache()
+            return {"before": int(active_idx.size), "after": 0, "evicted": int(active_idx.size), "load_factor": 0.0, "mean_purity": 0.0}
+
+        scores = (kept_norms ** 2) * np.log1p(np.minimum(kept_cnts, 512).astype(np.float32))
+        order = np.argsort(-scores, kind="mergesort")
+        target = max(1, int(table_size * min(0.95, max(0.10, float(max_load_factor)))))
+        if order.size > target:
+            order = order[:target]
+
+        sel_idx = kept_idx[order]
+        sel_keys = self._flat_keys[sel_idx]
+        sel_vecs = self._flat_vecs[sel_idx]
+        sel_cnts = self._flat_counts[sel_idx]
+        sel_next = self._flat_next_tok[sel_idx]
+
+        new_keys = np.zeros((table_size,), dtype=np.int64)
+        new_vecs = np.zeros((table_size, self.rank), dtype=np.float16)
+        new_counts = np.zeros((table_size,), dtype=np.int32)
+        new_next_tok = np.full((table_size,), -1, dtype=np.int32)
+
+        placed = np.zeros((sel_keys.size,), dtype=bool)
+        for probe in range(max(1, int(max_probes))):
+            rem = np.flatnonzero(~placed)
+            if rem.size == 0:
+                break
+            cand_slots = (sel_keys[rem] + probe) & table_mask
+            empty = new_keys[cand_slots] == 0
+            empty_rem = rem[empty]
+            empty_slots = cand_slots[empty]
+            if empty_slots.size == 0:
+                continue
+            _, first_occ = np.unique(empty_slots, return_index=True)
+            win_slots = empty_slots[first_occ]
+            win_rem = empty_rem[first_occ]
+            new_keys[win_slots] = sel_keys[win_rem]
+            new_vecs[win_slots] = sel_vecs[win_rem]
+            new_counts[win_slots] = sel_cnts[win_rem]
+            new_next_tok[win_slots] = sel_next[win_rem]
+            placed[win_rem] = True
+
+        self._flat_keys = new_keys
+        self._flat_vecs = new_vecs
+        self._flat_counts = new_counts
+        self._flat_next_tok = new_next_tok
+        self._invalidate_gpu_cache()
+
+        after_slots = int((new_keys != 0).sum())
+        return {
+            "before": int(active_idx.size),
+            "after": after_slots,
+            "evicted": int(active_idx.size - after_slots),
+            "load_factor": round(float(after_slots) / float(table_size), 4),
+            "mean_purity": round(float(kept_norms[order].mean()) if order.size > 0 else 0.0, 4),
+        }
 
     @staticmethod
     def _hash_ngram(tokens: Sequence[int], n: int) -> int:
@@ -791,6 +892,10 @@ class HashEngramMemory:
         table_size: int = 2_097_152,
         chunk_tokens: int = 4_194_304,
         max_count: int = 4096,
+        normalize_vectors: bool = False,
+        max_load_factor: float = 0.0,
+        min_purity: float = 0.0,
+        max_stopword_count: int = 2000,
         device: Optional[torch.device] = None,
     ) -> dict[str, Any]:
         """Index massive token streams into the Triton GPU flat hash table using projected token embeddings."""
@@ -801,6 +906,12 @@ class HashEngramMemory:
         tok_emb_w = model.token_embed.weight.detach().float().to(dev)
         basis_dev = self.basis.to(device=dev, dtype=torch.float32)
         e_proj = torch.matmul(tok_emb_w, basis_dev).contiguous()  # [V, R] float32
+        if normalize_vectors:
+            e_proj = F.normalize(e_proj, p=2, dim=-1, eps=1e-6).contiguous()
+            self.flat_normalized = True
+        if float(min_purity) > 0.0:
+            self.min_flat_purity = float(min_purity)
+            self.min_flat_count = max(self.min_flat_count, 2)
 
         fk_gpu = torch.from_numpy(self._flat_keys).to(dev)
         fc_gpu = torch.from_numpy(self._flat_counts).to(dev)
@@ -855,14 +966,29 @@ class HashEngramMemory:
         self._invalidate_gpu_cache()
 
         active_slots = int((self._flat_keys != 0).sum())
+        comp_stats: Optional[dict[str, Any]] = None
+        if float(max_load_factor) > 0.0:
+            cur_load = float(active_slots) / float(pow2_sz)
+            if cur_load > float(max_load_factor) or (float(min_purity) > 0.0 and cur_load > float(max_load_factor) * 0.90):
+                comp_stats = self.compact_flat_table(
+                    max_load_factor=float(max_load_factor),
+                    min_purity=max(0.0, float(min_purity)),
+                    max_stopword_count=int(max_stopword_count),
+                )
+                active_slots = int(comp_stats["after"])
+
         elapsed_s = max(1e-6, time.perf_counter() - t0)
-        return {
+        res_out: dict[str, Any] = {
             "tokens_ingested": total_len,
             "active_slots": active_slots,
             "table_size": pow2_sz,
+            "load_factor": round(float(active_slots) / float(pow2_sz), 4),
             "backend": backend_used,
             "tok_per_s": round(total_len / elapsed_s, 1),
         }
+        if comp_stats is not None:
+            res_out["compaction"] = comp_stats
+        return res_out
 
     def retrieve_engram_residual(
         self,
@@ -899,8 +1025,22 @@ class HashEngramMemory:
                 or self._gpu_flat_vecs is None
                 or self._gpu_basis is None
             ):
-                self._gpu_flat_keys = torch.from_numpy(self._flat_keys).to(dev)
-                self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
+                if self.flat_normalized and self.min_flat_purity > 0.0 and self._flat_counts is not None:
+                    vecs_f32 = self._flat_vecs.astype(np.float32)
+                    norms = np.linalg.norm(vecs_f32, axis=-1)
+                    valid_mask = (
+                        (self._flat_keys != 0)
+                        & (self._flat_counts >= int(self.min_flat_count))
+                        & (norms >= float(self.min_flat_purity))
+                    )
+                    eff_keys = np.where(valid_mask, self._flat_keys, 0).astype(np.int64)
+                    weights = np.where(valid_mask, np.clip(norms, 0.0, 1.0), 0.0).astype(np.float32)
+                    eff_vecs = (vecs_f32 * weights[:, None]).astype(np.float16)
+                    self._gpu_flat_keys = torch.from_numpy(eff_keys).to(dev)
+                    self._gpu_flat_vecs = torch.from_numpy(eff_vecs).to(dev)
+                else:
+                    self._gpu_flat_keys = torch.from_numpy(self._flat_keys).to(dev)
+                    self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
                 self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
                 self._gpu_device = dev
             avg_vecs, hit_mask = fast_engram_lookup_batch(
@@ -1179,6 +1319,9 @@ class HashEngramMemory:
             "max_episodic": self.max_episodic,
             "flat_table_size": int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0,
             "flat_active_slots": int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0,
+            "flat_normalized": bool(self.flat_normalized),
+            "min_flat_purity": float(self.min_flat_purity),
+            "min_flat_count": int(self.min_flat_count),
             "write_surprise_threshold": self.write_surprise_threshold,
             "recall_surprise_threshold": self.recall_surprise_threshold,
             "seed": self.seed,
@@ -1201,6 +1344,9 @@ class HashEngramMemory:
             max_engrams=int(meta["max_engrams"]),
             max_episodic=int(meta.get("max_episodic", 50_000)),
             flat_table_size=int(meta.get("flat_table_size", 0)),
+            flat_normalized=bool(meta.get("flat_normalized", False)),
+            min_flat_purity=float(meta.get("min_flat_purity", 0.0)),
+            min_flat_count=int(meta.get("min_flat_count", 1)),
             write_surprise_threshold=float(meta["write_surprise_threshold"]),
             recall_surprise_threshold=float(meta["recall_surprise_threshold"]),
             seed=int(meta["seed"]),
@@ -1277,13 +1423,18 @@ class HashEngramMemory:
 
     def stats(self) -> dict[str, Any]:
         has_flat = self._flat_keys is not None
+        table_sz = int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0
+        active_slots = int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0
         return {
             "hidden_dim": self.hidden_dim,
             "rank": self.rank,
             "ngram_sizes": list(self.ngram_sizes),
             "num_engrams": len(self._engram_vecs),
-            "flat_table_size": int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0,
-            "flat_active_slots": int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0,
+            "flat_table_size": table_sz,
+            "flat_active_slots": active_slots,
+            "flat_load_factor": round(float(active_slots) / float(table_sz), 4) if table_sz > 0 else 0.0,
+            "flat_normalized": bool(self.flat_normalized),
+            "min_flat_purity": float(self.min_flat_purity),
             "num_episodic": len(self._episodic),
             "verified_episodic": sum(1 for r in self._episodic if r.verified),
             "total_recalls": sum(r.recall_count for r in self._episodic),

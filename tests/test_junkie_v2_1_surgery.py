@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 from transformers import AutoModelForCausalLM
 
@@ -19,6 +20,7 @@ from lucid_machines.model.junkie_surgery import (
 )
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
+from scripts.heal_and_grpo_junkie_v2_1 import _DomainBalancedShardSampler
 
 
 class TestJunkieV21Surgery(unittest.TestCase):
@@ -181,6 +183,49 @@ class TestJunkieV21Surgery(unittest.TestCase):
                         hf_logits = hf_model(input_ids=ids, use_cache=True).logits
                     max_diff = float((ref_logits - hf_logits).abs().max().item())
                     self.assertLess(max_diff, 1e-4, f"v2.1 HF export logit diff (alpha={alpha}) too high: {max_diff}")
+
+    def test_domain_balanced_shard_sampler_validation_and_weights(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            _DomainBalancedShardSampler(
+                "nonexistent_dir_a:0.5,nonexistent_dir_b:0.5",
+                seq_len=16,
+                vocab_size=96,
+                allow_synthetic_fallback=False,
+            )
+
+        syn = _DomainBalancedShardSampler(
+            "nonexistent_dir_a:0.5",
+            seq_len=16,
+            vocab_size=96,
+            allow_synthetic_fallback=True,
+        )
+        sx, sy = syn.sample_batch(2, torch.device("cpu"))
+        self.assertEqual(tuple(sx.shape), (2, 16))
+        self.assertEqual(tuple(sy.shape), (2, 16))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d1 = Path(tmp) / "dom1"
+            d2 = Path(tmp) / "dom2"
+            d1.mkdir()
+            d2.mkdir()
+            np.arange(0, 500, dtype=np.uint16).tofile(d1 / "shard_0000.bin")
+            (np.arange(0, 500, dtype=np.uint16) % 20 + 70).astype(np.uint16).tofile(d2 / "shard_0000.bin")
+
+            sampler = _DomainBalancedShardSampler(
+                f"{d1}:0.80,{d2}:0.20",
+                seq_len=16,
+                vocab_size=96,
+                seed=7,
+            )
+            self.assertEqual(len(sampler.domains), 2)
+            self.assertAlmostEqual(sampler.domain_weights[0], 0.80, places=5)
+            self.assertAlmostEqual(sampler.domain_weights[1], 0.20, places=5)
+            bx, by = sampler.sample_batch(3, torch.device("cpu"))
+            self.assertEqual(tuple(bx.shape), (3, 16))
+            self.assertEqual(tuple(by.shape), (3, 16))
+            val_batches = sampler.sample_val_batches(2, 2, torch.device("cpu"))
+            self.assertEqual(len(val_batches), 2)
+            self.assertEqual(tuple(val_batches[0][0].shape), (2, 16))
 
 
 if __name__ == "__main__":

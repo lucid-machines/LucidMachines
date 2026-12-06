@@ -1603,3 +1603,79 @@ class TestEngramMemoryCPU(unittest.TestCase):
             )
             self.assertTrue((out_dir / "evolved_best.pt").is_file())
             self.assertIn("generations", summary)
+
+    def test_flat_engram_anti_saturation_compaction_and_purity_gating(self) -> None:
+        torch.manual_seed(123)
+        cfg = self._tiny_cfg()
+        model = JunkieV2Transformer(cfg).eval()
+        # Construct well-separated embeddings so mixed next-tokens have low vector purity (<0.35).
+        with torch.no_grad():
+            q, _ = torch.linalg.qr(torch.randn(cfg.vocab_size, cfg.hidden_dim))
+            model.token_embed.weight.copy_(q)
+
+        mem = HashEngramMemory(hidden_dim=cfg.hidden_dim, rank=16, ngram_sizes=(3,))
+        seed_stream: list[int] = []
+        # Crisp factual 3-gram (10, 11, 12) -> always predicts 13 (purity ~ 1.0)
+        for _ in range(6):
+            seed_stream.extend([10, 11, 12, 13, 0])
+        # Low-purity stopword 3-gram (20, 21, 22) -> followed by 16 distinct next tokens (low norm)
+        for nxt in range(30, 46):
+            seed_stream.extend([20, 21, 22, nxt, 0])
+        mem.ingest_tokens_fast_engram(
+            model,
+            seed_stream,
+            table_size=512,
+            chunk_tokens=256,
+            normalize_vectors=True,
+        )
+
+        # Now ingest enough diverse 3-grams to push the 512-slot table above 70% load and trigger compaction
+        filler_stream: list[int] = []
+        for a in range(1, 19):
+            for b in range(1, 6):
+                filler_stream.extend([a, (a * 3 + b) % 62 + 1, (a * 5 + b * 2) % 62 + 1, (a + b) % 62 + 1])
+
+        res = mem.ingest_tokens_fast_engram(
+            model,
+            filler_stream,
+            table_size=512,
+            chunk_tokens=512,
+            normalize_vectors=True,
+            max_load_factor=0.70,
+            min_purity=0.35,
+            max_stopword_count=2000,
+        )
+        self.assertLessEqual(res["load_factor"], 0.70)
+        self.assertTrue(mem.flat_normalized)
+        self.assertAlmostEqual(mem.min_flat_purity, 0.35, places=5)
+
+        # Align query hidden state slightly with token 13's projected direction so default cosine gating (>0) activates.
+        tok13_proj = mem.decompress(
+            mem.compress(model.token_embed.weight[13:14].detach().float()),
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+        h = (tok13_proj.unsqueeze(0).expand(1, 3, -1) + 0.1).contiguous()
+        crisp_ids = torch.tensor([[10, 11, 12]], dtype=torch.long)
+        noisy_ids = torch.tensor([[20, 21, 22]], dtype=torch.long)
+
+        delta_crisp, hits_crisp = mem.retrieve_engram_residual(crisp_ids, h, alpha=0.15)
+        delta_noisy, hits_noisy = mem.retrieve_engram_residual(noisy_ids, h, alpha=0.15)
+        self.assertEqual(hits_crisp, 1)
+        self.assertGreater(float(delta_crisp.abs().max().item()), 1e-4)
+        self.assertEqual(hits_noisy, 0)
+        self.assertEqual(float(delta_noisy.abs().max().item()), 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = Path(tmp) / "anti_sat_mem"
+            mem.save(save_dir)
+            reloaded = HashEngramMemory.load(save_dir)
+            self.assertTrue(reloaded.flat_normalized)
+            self.assertAlmostEqual(reloaded.min_flat_purity, 0.35, places=5)
+            self.assertGreaterEqual(reloaded.min_flat_count, 2)
+            d_c2, h_c2 = reloaded.retrieve_engram_residual(crisp_ids, h, alpha=0.15)
+            d_n2, h_n2 = reloaded.retrieve_engram_residual(noisy_ids, h, alpha=0.15)
+            self.assertEqual(h_c2, 1)
+            self.assertEqual(h_n2, 0)
+            self.assertTrue(torch.allclose(delta_crisp, d_c2, atol=1e-5))
+            self.assertEqual(float(d_n2.abs().max().item()), 0.0)
