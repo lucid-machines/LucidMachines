@@ -872,8 +872,17 @@ class HashEngramMemory:
         alpha: float = 0.15,
         min_cosine: float = 0.0,
         gate: Optional[MemoryResidualGate] = None,
+        start_pos: int = 0,
     ) -> tuple[torch.Tensor, int]:
         """Lookup O(1) n-gram engrams across the batch and return norm-bounded residual delta."""
+        start = max(0, int(start_pos))
+        B, T_in = input_ids.shape
+        if T_in - start != current_hidden.shape[1]:
+            raise ValueError(
+                f"retrieve_engram_residual expects input_ids.shape[1] - start_pos ({T_in - start}) "
+                f"to match current_hidden.shape[1] ({current_hidden.shape[1]})"
+            )
+
         has_flat = self._flat_keys is not None and self._flat_vecs is not None
         if not has_flat and not self._engram_vecs:
             return torch.zeros_like(current_hidden), 0
@@ -900,6 +909,9 @@ class HashEngramMemory:
                 self._gpu_flat_vecs,
                 ngram_sizes=self.ngram_sizes,
             )
+            if start > 0:
+                avg_vecs = avg_vecs[:, start:]
+                hit_mask = hit_mask[:, start:]
             n_flat_hits = int(hit_mask.sum().item())
             if n_flat_hits > 0:
                 b_idx, t_idx = hit_mask.nonzero(as_tuple=True)
@@ -920,13 +932,12 @@ class HashEngramMemory:
             return delta, total_hits
 
         ids_cpu = input_ids.detach().cpu().tolist()
-        B, T = input_ids.shape
         matched_coords: list[tuple[int, int]] = []
         matched_vecs: list[np.ndarray] = []
 
         for b in range(B):
             row = ids_cpu[b]
-            for t in range(T):
+            for t in range(start, T_in):
                 hits_t: list[np.ndarray] = []
                 for n in self.ngram_sizes:
                     if t + 1 < n:
@@ -940,7 +951,7 @@ class HashEngramMemory:
                     for extra in hits_t[1:]:
                         avg_v = avg_v + extra.astype(np.float32)
                     avg_v = avg_v / float(len(hits_t))
-                    matched_coords.append((b, t))
+                    matched_coords.append((b, t - start))
                     matched_vecs.append(avg_v)
 
         if not matched_coords:

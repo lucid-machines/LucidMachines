@@ -77,6 +77,7 @@ class JunkieV2Output:
     exit_policy: str = "jev"
     engram_hits: int = 0
     episodic_recalls: int = 0
+    past_key_values: Optional[dict[str, Any]] = None
 
 
 class JunkieV2Transformer(nn.Module):
@@ -356,6 +357,7 @@ class JunkieV2Transformer(nn.Module):
         update_stats: bool,
         surprise_bonus: float,
         loop_states: Optional[list[Optional[torch.Tensor]]] = None,
+        cache_offset: int = 0,
     ) -> torch.Tensor:
         t_norm = float(t_step) / max(1.0, float(total_loops))
         inv_T = 1.0 / max(1.0, float(total_loops))
@@ -367,7 +369,7 @@ class JunkieV2Transformer(nn.Module):
         loop_ctx = (t_norm, min(2.0, max(0.0, float(prev_delta))))
         for idx, (blk, step_norm) in enumerate(zip(self.loop_core, self.loop_step_norms)):
             h_in = step_norm(h, t_norm=t_norm, inv_T=inv_T)
-            blk_cache = {"state": loop_states[idx], "offset": 0} if loop_states is not None else None
+            blk_cache = {"state": loop_states[idx], "offset": int(cache_offset)} if loop_states is not None else None
             h_blk, _, new_cache = blk(
                 h_in,
                 return_exit=False,
@@ -397,22 +399,29 @@ class JunkieV2Transformer(nn.Module):
         update_stats: bool = False,
         memory_cartridge: Optional[Any] = None,
         update_cartridge: bool = False,
+        coda_states: Optional[list[Optional[torch.Tensor]]] = None,
+        cache_offset: int = 0,
+        use_cache: bool = False,
+        out_coda_states: Optional[list[Optional[torch.Tensor]]] = None,
     ) -> torch.Tensor:
         h_out = h
+        want_cache = bool(use_cache or coda_states is not None or memory_cartridge is not None)
         for idx, blk in enumerate(self.coda):
-            blk_cache = (
-                {
-                    "state": memory_cartridge.get_state(
-                        "coda", idx, batch_size=h_out.size(0), device=h_out.device, dtype=h_out.dtype
-                    ),
-                    "offset": 0,
-                }
-                if memory_cartridge is not None
-                else None
-            )
+            if coda_states is not None and idx < len(coda_states):
+                init_st = coda_states[idx]
+            elif memory_cartridge is not None:
+                init_st = memory_cartridge.get_state(
+                    "coda", idx, batch_size=h_out.size(0), device=h_out.device, dtype=h_out.dtype
+                )
+            else:
+                init_st = None
+            blk_cache = {"state": init_st, "offset": int(cache_offset)} if want_cache else None
             h_out, _, new_cache = blk(h_out, return_exit=False, cache=blk_cache, update_stats=update_stats)
-            if memory_cartridge is not None and update_cartridge and isinstance(new_cache, dict):
-                memory_cartridge.set_state("coda", idx, new_cache.get("state"))
+            st_out = new_cache.get("state") if isinstance(new_cache, dict) else None
+            if out_coda_states is not None:
+                out_coda_states.append(st_out)
+            if memory_cartridge is not None and update_cartridge:
+                memory_cartridge.set_state("coda", idx, st_out)
         return self.final_norm(h_out)
 
     def _project_head(
@@ -422,6 +431,10 @@ class JunkieV2Transformer(nn.Module):
         update_stats: bool = False,
         memory_cartridge: Optional[Any] = None,
         update_cartridge: bool = False,
+        coda_states: Optional[list[Optional[torch.Tensor]]] = None,
+        cache_offset: int = 0,
+        use_cache: bool = False,
+        out_coda_states: Optional[list[Optional[torch.Tensor]]] = None,
     ) -> torch.Tensor:
         return self.final_head(
             self._run_coda_norm(
@@ -429,6 +442,10 @@ class JunkieV2Transformer(nn.Module):
                 update_stats=update_stats,
                 memory_cartridge=memory_cartridge,
                 update_cartridge=update_cartridge,
+                coda_states=coda_states,
+                cache_offset=cache_offset,
+                use_cache=use_cache,
+                out_coda_states=out_coda_states,
             )
         )
 
@@ -455,9 +472,14 @@ class JunkieV2Transformer(nn.Module):
         memory_alpha: float = 0.15,
         dynamic_tokenizer: Optional[Any] = None,
         compress_mode: str = "order_pool",
+        past_key_values: Optional[dict[str, Any]] = None,
+        use_cache: bool = False,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
+        caching = bool(use_cache or past_key_values is not None)
+        cache_offset = int(past_key_values.get("offset", 0)) if (caching and past_key_values is not None) else 0
+        B_seq, T_seq = input_ids.shape
         if dynamic_tokenizer is None:
             x = self.token_embed(input_ids)
         elif self._composite_id_map and bool((input_ids >= self._base_vocab_size).any()):
@@ -472,34 +494,68 @@ class JunkieV2Transformer(nn.Module):
                 x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
         else:
             x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
+
+        cached_prelude = past_key_values.get("prelude") if (caching and past_key_values is not None) else None
+        new_prelude_states: list[Optional[torch.Tensor]] = []
         for idx, blk in enumerate(self.prelude):
-            blk_cache = (
-                {
-                    "state": memory_cartridge.get_state(
+            if cached_prelude is not None and idx < len(cached_prelude):
+                blk_cache: Optional[dict[str, Any]] = {"state": cached_prelude[idx], "offset": cache_offset}
+            elif caching or memory_cartridge is not None:
+                init_st = (
+                    memory_cartridge.get_state(
                         "prelude", idx, batch_size=x.size(0), device=x.device, dtype=x.dtype
-                    ),
-                    "offset": 0,
-                }
-                if memory_cartridge is not None
-                else None
-            )
+                    )
+                    if memory_cartridge is not None
+                    else None
+                )
+                blk_cache = {"state": init_st, "offset": cache_offset}
+            else:
+                blk_cache = None
             x, _, new_cache = blk(x, return_exit=False, cache=blk_cache, update_stats=update_stats)
+            st_out = new_cache.get("state") if isinstance(new_cache, dict) else None
+            if caching:
+                new_prelude_states.append(st_out)
             if memory_cartridge is not None and update_cartridge and isinstance(new_cache, dict):
-                memory_cartridge.set_state("prelude", idx, new_cache.get("state"))
+                memory_cartridge.set_state("prelude", idx, st_out)
 
         engram_hits = 0
+        new_tail_ids: Optional[torch.Tensor] = None
         if memory is not None:
+            tail_ids = past_key_values.get("tail_ids") if (caching and past_key_values is not None) else None
+            if tail_ids is not None and tail_ids.size(0) == B_seq and tail_ids.numel() > 0:
+                tail_dev = tail_ids.to(device=input_ids.device, dtype=input_ids.dtype)
+                lookup_ids = torch.cat([tail_dev, input_ids], dim=1)
+                engram_start_pos = int(tail_dev.size(1))
+            else:
+                lookup_ids = input_ids
+                engram_start_pos = 0
             delta_eng, engram_hits = memory.retrieve_engram_residual(
-                input_ids, x, alpha=float(memory_alpha)
+                lookup_ids,
+                x,
+                alpha=float(memory_alpha),
+                start_pos=engram_start_pos,
             )
             if engram_hits > 0:
                 x = x + delta_eng.to(device=x.device, dtype=x.dtype)
+            if caching:
+                ng = getattr(memory, "ngram_sizes", (2, 3)) or (2, 3)
+                max_tail = max(2, int(max(ng)) - 1)
+                new_tail_ids = lookup_ids[:, -max_tail:].detach().clone()
+        elif caching:
+            tail_ids = past_key_values.get("tail_ids") if past_key_values is not None else None
+            if tail_ids is not None and tail_ids.size(0) == B_seq and tail_ids.numel() > 0:
+                lookup_ids = torch.cat([tail_ids.to(device=input_ids.device, dtype=input_ids.dtype), input_ids], dim=1)
+            else:
+                lookup_ids = input_ids
+            new_tail_ids = lookup_ids[:, -2:].detach().clone()
 
         h_prelude = x
 
-        loop_states: Optional[list[Optional[torch.Tensor]]] = None
-        if memory_cartridge is not None:
-            loop_states = [
+        cached_loop_all = past_key_values.get("loop_core") if (caching and past_key_values is not None) else None
+        new_loop_cache: list[list[Optional[torch.Tensor]]] = []
+        base_loop_states: Optional[list[Optional[torch.Tensor]]] = None
+        if not caching and memory_cartridge is not None:
+            base_loop_states = [
                 memory_cartridge.get_state(
                     "loop_core", idx, batch_size=x.size(0), device=x.device, dtype=x.dtype
                 )
@@ -519,8 +575,26 @@ class JunkieV2Transformer(nn.Module):
         jev_losses: list[torch.Tensor] = []
         precomputed_logits: Optional[torch.Tensor] = None
 
+        init_coda_states = past_key_values.get("coda") if (caching and past_key_values is not None) else None
+        new_coda_states: list[Optional[torch.Tensor]] = []
+
         for t_idx in range(1, T_loops + 1):
             h_prev = h
+            if caching:
+                if cached_loop_all is not None and (t_idx - 1) < len(cached_loop_all):
+                    step_states: Optional[list[Optional[torch.Tensor]]] = list(cached_loop_all[t_idx - 1])
+                elif memory_cartridge is not None:
+                    step_states = [
+                        memory_cartridge.get_state(
+                            "loop_core", idx, batch_size=x.size(0), device=x.device, dtype=x.dtype
+                        )
+                        for idx in range(len(self.loop_core))
+                    ]
+                else:
+                    step_states = [None] * len(self.loop_core)
+            else:
+                step_states = base_loop_states
+
             h = self._run_loop_pass(
                 h_prev,
                 h_prelude,
@@ -529,8 +603,11 @@ class JunkieV2Transformer(nn.Module):
                 prev_delta=prev_delta,
                 update_stats=update_stats,
                 surprise_bonus=surprise_bonus,
-                loop_states=loop_states,
+                loop_states=step_states,
+                cache_offset=cache_offset,
             )
+            if caching and step_states is not None:
+                new_loop_cache.append(step_states)
             loops_used = t_idx
             if collect_loop_hiddens:
                 loop_hiddens.append(h)
@@ -567,11 +644,21 @@ class JunkieV2Transformer(nn.Module):
 
             should_halt = jev_halt
             cand_logits: Optional[torch.Tensor] = None
+            cand_coda_out: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             if adaptive_halt and t_idx >= int(self.config.min_loops):
                 need_calm = policy == "calm" or (policy in {"calm_jev", "hybrid"} and bool(jev_halt.all().item()))
                 if need_calm:
                     with torch.no_grad():
-                        cand_logits = self._project_head(h, update_stats=False)
+                        cand_logits = self._project_head(
+                            h,
+                            update_stats=False,
+                            memory_cartridge=memory_cartridge,
+                            update_cartridge=False,
+                            coda_states=init_coda_states,
+                            cache_offset=cache_offset,
+                            use_cache=caching,
+                            out_coda_states=cand_coda_out,
+                        )
                         should_halt, _, _, c_margin, c_ent = self.halting_gate.evaluate_hybrid(
                             h_prev,
                             h,
@@ -590,20 +677,38 @@ class JunkieV2Transformer(nn.Module):
                     halted_early = t_idx < T_loops
                     if cand_logits is not None and not self.training:
                         precomputed_logits = cand_logits
+                        if caching and cand_coda_out is not None:
+                            new_coda_states = cand_coda_out
                     break
 
-        if memory_cartridge is not None and update_cartridge and loop_states is not None:
-            for idx, st in enumerate(loop_states):
-                memory_cartridge.set_state("loop_core", idx, st)
+        if caching and len(new_loop_cache) < T_loops:
+            for k in range(len(new_loop_cache), T_loops):
+                if cached_loop_all is not None and k < len(cached_loop_all):
+                    new_loop_cache.append(list(cached_loop_all[k]))
+                else:
+                    new_loop_cache.append([None] * len(self.loop_core))
+
+        if memory_cartridge is not None and update_cartridge:
+            cart_states = new_loop_cache[-1] if (caching and new_loop_cache) else base_loop_states
+            if cart_states is not None:
+                for idx, st in enumerate(cart_states):
+                    memory_cartridge.set_state("loop_core", idx, st)
 
         lm_loss_val: Optional[torch.Tensor] = None
         if targets is not None and use_chunked_ce and precomputed_logits is None:
+            coda_capture: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             h_norm = self._run_coda_norm(
                 h,
                 update_stats=update_stats,
                 memory_cartridge=memory_cartridge,
                 update_cartridge=update_cartridge,
+                coda_states=init_coda_states,
+                cache_offset=cache_offset,
+                use_cache=caching,
+                out_coda_states=coda_capture,
             )
+            if caching and coda_capture is not None:
+                new_coda_states = coda_capture
             lm_loss_val = chunked_cross_entropy_from_hidden(
                 h_norm,
                 self.final_head,
@@ -614,16 +719,22 @@ class JunkieV2Transformer(nn.Module):
             )
             logits = None
         else:
-            logits = (
-                precomputed_logits
-                if precomputed_logits is not None
-                else self._project_head(
+            if precomputed_logits is not None:
+                logits = precomputed_logits
+            else:
+                coda_capture = [] if caching else None
+                logits = self._project_head(
                     h,
                     update_stats=update_stats,
                     memory_cartridge=memory_cartridge,
                     update_cartridge=update_cartridge,
+                    coda_states=init_coda_states,
+                    cache_offset=cache_offset,
+                    use_cache=caching,
+                    out_coda_states=coda_capture,
                 )
-            )
+                if caching and coda_capture is not None:
+                    new_coda_states = coda_capture
             if targets is not None:
                 lm_loss_val = fast_cross_entropy(
                     logits,
@@ -637,6 +748,17 @@ class JunkieV2Transformer(nn.Module):
 
         mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
         jev_loss_val = torch.stack(jev_losses).mean() if jev_losses else None
+        out_cache = (
+            {
+                "offset": cache_offset + T_seq,
+                "prelude": new_prelude_states,
+                "loop_core": new_loop_cache,
+                "coda": new_coda_states,
+                "tail_ids": new_tail_ids,
+            }
+            if caching
+            else None
+        )
         return JunkieV2Output(
             logits=logits,
             loops_used=loops_used,
@@ -654,6 +776,7 @@ class JunkieV2Transformer(nn.Module):
             exit_policy=policy,
             engram_hits=int(engram_hits),
             episodic_recalls=int(episodic_recalls),
+            past_key_values=out_cache,
         )
 
     def plastic_parameters(self) -> list[nn.Parameter]:

@@ -258,6 +258,8 @@ def _forward_with_mode(
     memory: Optional[HashEngramMemory] = None,
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
     memory_alpha: float = 0.12,
+    past_key_values: Optional[dict[str, Any]] = None,
+    use_cache: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     n_tok = int(input_ids.numel())
     if isinstance(model, JunkieV2Transformer):
@@ -291,6 +293,8 @@ def _forward_with_mode(
                 memory_cartridge=memory_cartridge,
                 update_cartridge=False,
                 memory_alpha=float(memory_alpha),
+                past_key_values=past_key_values,
+                use_cache=use_cache,
             )
         used = int(getattr(out, "loops_used", num_loops) or num_loops)
         return out.logits, {
@@ -298,6 +302,7 @@ def _forward_with_mode(
             "effective_threshold": calm_tau,
             "reflex_entropy_mean": None,
             "loops_used": used,
+            "past_key_values": getattr(out, "past_key_values", None),
         }
 
     stats: dict[str, Any] = {"exit_counts": [0, 0, 0], "effective_threshold": calm_tau, "reflex_entropy_mean": None}
@@ -342,6 +347,13 @@ def _forward_with_mode(
     return logits, stats
 
 
+def _pick_next_token(logits_row: torch.Tensor, base_vocab_limit: Optional[int]) -> int:
+    next_logits = logits_row.float().clone()
+    if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
+        next_logits[int(base_vocab_limit) :] = float("-inf")
+    return int(next_logits.argmax(dim=-1).item())
+
+
 @torch.no_grad()
 def _generate_greedy_eval(
     model: torch.nn.Module,
@@ -369,7 +381,51 @@ def _generate_greedy_eval(
     eos_id = getattr(tokenizer, "eos_token_id", None)
     gen_ids: list[int] = []
     loops_acc = 0
-    for _ in range(max(1, int(max_new_tokens))):
+    n_steps = max(1, int(max_new_tokens))
+
+    if isinstance(model, JunkieV2Transformer):
+        logits, st = _forward_with_mode(
+            model,
+            seq,
+            mode,
+            calm_tau=calm_tau,
+            calm_entropy_beta=calm_entropy_beta,
+            calm_calib_entropy=calm_calib_entropy,
+            memory=memory,
+            memory_cartridge=memory_cartridge,
+            memory_alpha=memory_alpha,
+            past_key_values=None,
+            use_cache=True,
+        )
+        cache = st.get("past_key_values")
+        loops_acc += int(st.get("loops_used", 0))
+        next_tok = _pick_next_token(logits[0, -1], base_vocab_limit)
+        gen_ids.append(next_tok)
+        if next_tok != 3 and not (eos_id is not None and next_tok == int(eos_id)):
+            for _ in range(n_steps - 1):
+                step_inp = torch.tensor([[next_tok]], dtype=torch.long, device=device)
+                logits, st = _forward_with_mode(
+                    model,
+                    step_inp,
+                    mode,
+                    calm_tau=calm_tau,
+                    calm_entropy_beta=calm_entropy_beta,
+                    calm_calib_entropy=calm_calib_entropy,
+                    memory=memory,
+                    memory_cartridge=memory_cartridge,
+                    memory_alpha=memory_alpha,
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = st.get("past_key_values")
+                loops_acc += int(st.get("loops_used", 0))
+                next_tok = _pick_next_token(logits[0, -1], base_vocab_limit)
+                gen_ids.append(next_tok)
+                if next_tok == 3 or (eos_id is not None and next_tok == int(eos_id)):
+                    break
+        return tokenizer.decode(gen_ids).strip(), loops_acc
+
+    for _ in range(n_steps):
         logits, st = _forward_with_mode(
             model,
             seq,
@@ -382,10 +438,7 @@ def _generate_greedy_eval(
             memory_alpha=memory_alpha,
         )
         loops_acc += int(st.get("loops_used", 0))
-        next_logits = logits[0, -1].float().clone()
-        if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
-            next_logits[int(base_vocab_limit) :] = float("-inf")
-        next_tok = int(next_logits.argmax(dim=-1).item())
+        next_tok = _pick_next_token(logits[0, -1], base_vocab_limit)
         gen_ids.append(next_tok)
         seq = torch.cat([seq, torch.tensor([[next_tok]], dtype=torch.long, device=device)], dim=1)
         if next_tok == 3 or (eos_id is not None and next_tok == int(eos_id)):
@@ -412,7 +465,7 @@ def _generate_greedy_eval_batch(
     memory_alpha: float = 0.12,
     base_vocab_limit: Optional[int] = None,
 ) -> list[tuple[str, int]]:
-    """Length-sorted right-padded exact causal batched greedy generation."""
+    """Length-sorted exact causal batched greedy generation (with incremental GLA caching for Junkie v2)."""
     if not prompts:
         return []
     if int(batch_size) <= 1 or len(prompts) <= 1:
@@ -448,6 +501,86 @@ def _generate_greedy_eval_batch(
     bs = max(1, int(batch_size))
     n_steps = max(1, int(max_new_tokens))
 
+    if isinstance(model, JunkieV2Transformer):
+        for start in range(0, len(order), bs):
+            grp_idx = order[start : start + bs]
+            grp_len = len(grp_idx)
+            prompt_lens = [len(encoded[i]) for i in grp_idx]
+            min_p = min(prompt_lens)
+            done = [False] * grp_len
+            gen_ids: list[list[int]] = [[] for _ in range(grp_len)]
+            loops_acc = [0] * grp_len
+
+            prefill = torch.tensor([encoded[i][:min_p] for i in grp_idx], dtype=torch.long, device=device)
+            logits, st = _forward_with_mode(
+                model,
+                prefill,
+                mode,
+                calm_tau=calm_tau,
+                calm_entropy_beta=calm_entropy_beta,
+                calm_calib_entropy=calm_calib_entropy,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                memory_alpha=memory_alpha,
+                past_key_values=None,
+                use_cache=True,
+            )
+            cache = st.get("past_key_values")
+            used_l = int(st.get("loops_used", 0))
+            for r in range(grp_len):
+                if prompt_lens[r] == min_p:
+                    next_tok = _pick_next_token(logits[r, -1], base_vocab_limit)
+                    gen_ids[r].append(next_tok)
+                    loops_acc[r] += used_l
+                    if (
+                        next_tok == 3
+                        or (eos_id is not None and next_tok == int(eos_id))
+                        or len(gen_ids[r]) >= n_steps
+                    ):
+                        done[r] = True
+
+            pos = min_p
+            while not all(done):
+                step_col = [
+                    encoded[grp_idx[r]][pos]
+                    if pos < prompt_lens[r]
+                    else (gen_ids[r][-1] if gen_ids[r] else 0)
+                    for r in range(grp_len)
+                ]
+                step_toks = torch.tensor(step_col, dtype=torch.long, device=device).unsqueeze(1)
+                logits, st = _forward_with_mode(
+                    model,
+                    step_toks,
+                    mode,
+                    calm_tau=calm_tau,
+                    calm_entropy_beta=calm_entropy_beta,
+                    calm_calib_entropy=calm_calib_entropy,
+                    memory=memory,
+                    memory_cartridge=memory_cartridge,
+                    memory_alpha=memory_alpha,
+                    past_key_values=cache,
+                    use_cache=True,
+                )
+                cache = st.get("past_key_values")
+                used_l = int(st.get("loops_used", 0))
+                for r in range(grp_len):
+                    if not done[r] and (pos + 1) >= prompt_lens[r]:
+                        next_tok = _pick_next_token(logits[r, -1], base_vocab_limit)
+                        gen_ids[r].append(next_tok)
+                        loops_acc[r] += used_l
+                        if (
+                            next_tok == 3
+                            or (eos_id is not None and next_tok == int(eos_id))
+                            or len(gen_ids[r]) >= n_steps
+                        ):
+                            done[r] = True
+                pos += 1
+
+            for r, orig_i in enumerate(grp_idx):
+                results[orig_i] = (tokenizer.decode(gen_ids[r]).strip(), loops_acc[r])
+
+        return results
+
     for start in range(0, len(order), bs):
         grp_idx = order[start : start + bs]
         grp_len = len(grp_idx)
@@ -460,7 +593,7 @@ def _generate_greedy_eval_batch(
 
         cur_pos = list(prompt_lens)
         done = [False] * grp_len
-        gen_ids: list[list[int]] = [[] for _ in range(grp_len)]
+        gen_ids = [[] for _ in range(grp_len)]
         loops_acc = [0] * grp_len
 
         for _step in range(n_steps):
@@ -481,10 +614,7 @@ def _generate_greedy_eval_batch(
             )
             used_l = int(st.get("loops_used", 0))
             for r in active_rows:
-                next_logits = logits[r, cur_pos[r] - 1].float().clone()
-                if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
-                    next_logits[int(base_vocab_limit) :] = float("-inf")
-                next_tok = int(next_logits.argmax(dim=-1).item())
+                next_tok = _pick_next_token(logits[r, cur_pos[r] - 1], base_vocab_limit)
                 gen_ids[r].append(next_tok)
                 seq[r, cur_pos[r]] = next_tok
                 cur_pos[r] += 1

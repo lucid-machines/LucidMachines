@@ -1378,3 +1378,77 @@ class TestEngramMemoryCPU(unittest.TestCase):
             loss = evolve_model(inp, num_loops=2, return_dict=True).logits.float().sum()
             loss.backward()
             self.assertIsNotNone(evolve_model.final_head.weight.grad)
+
+    def test_junkie_v2_incremental_gla_cache_matches_full_forward(self) -> None:
+        from scripts.eval_downstream import _generate_greedy_eval_batch
+
+        torch.manual_seed(606)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg(vocab_size=64, hidden_dim=32, rope_max_seq_len=64)
+        model = JunkieV2Transformer(cfg).eval()
+        inp = torch.randint(4, 60, (2, 16), dtype=torch.long)
+
+        # Build HashEngramMemory with BOTH flat table and _engram_vecs dict populated.
+        mem = HashEngramMemory(hidden_dim=32, rank=16, flat_table_size=256)
+        mem.ingest_tokens_fast_engram(model, inp[0].numpy(), table_size=256, chunk_tokens=16)
+        mem.ingest_tokens(model, inp[0].tolist(), chunk_size=16, batch_size=1)
+
+        with torch.no_grad():
+            for active_mem in (None, mem):
+                full_logits = model(
+                    inp,
+                    num_loops=2,
+                    return_dict=True,
+                    update_stats=False,
+                    memory=active_mem,
+                ).logits
+                out_pre = model(
+                    inp[:, :12],
+                    num_loops=2,
+                    return_dict=True,
+                    update_stats=False,
+                    memory=active_mem,
+                    use_cache=True,
+                )
+                cache = out_pre.past_key_values
+                self.assertIsNotNone(cache)
+                step_logits = [out_pre.logits]
+                for t in range(12, 16):
+                    out_step = model(
+                        inp[:, t : t + 1],
+                        num_loops=2,
+                        return_dict=True,
+                        update_stats=False,
+                        memory=active_mem,
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                    cache = out_step.past_key_values
+                    step_logits.append(out_step.logits)
+                cat_logits = torch.cat(step_logits, dim=1)
+                diff = (full_logits - cat_logits).abs().max().item()
+                self.assertLess(diff, 1e-4)
+
+        calm_out = _generate_greedy_eval_batch(
+            model,
+            tok,
+            [
+                "Short",
+                "Mixed length adaptive calm test",
+                "Another longer sequence for adaptive calm caching parity",
+            ],
+            "adaptive_calm",
+            batch_size=3,
+            max_new_tokens=6,
+            max_seq_len=64,
+            device=torch.device("cpu"),
+            calm_tau=0.20,
+            calm_entropy_beta=0.25,
+            calm_calib_entropy=3.5,
+            memory=mem,
+            base_vocab_limit=64,
+        )
+        self.assertEqual(len(calm_out), 3)
+        for txt, loops_used in calm_out:
+            self.assertIsInstance(txt, str)
+            self.assertGreater(loops_used, 0)
