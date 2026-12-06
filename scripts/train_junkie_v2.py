@@ -799,7 +799,7 @@ def greedy_generate(
                 break
     finally:
         model.train(was_training)
-    out_ids = dynamic_tokenizer.expand_tokens(gen_ids) if dynamic_tokenizer is not None else gen_ids
+    out_ids = dynamic_tokenizer.decompress_tokens(gen_ids) if dynamic_tokenizer is not None else gen_ids
     return tokenizer.decode(out_ids).strip()
 
 

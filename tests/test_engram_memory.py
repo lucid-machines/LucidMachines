@@ -830,3 +830,37 @@ class TestEngramMemoryCPU(unittest.TestCase):
         with torch.no_grad():
             f_out = fresh(x, num_loops=2, adaptive_halt=False, return_dict=True)
         self.assertEqual(tuple(f_out.logits.shape), (2, 16, 128))
+
+        from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+        from scripts.train_junkie_v2 import greedy_generate
+
+        class _StubTok:
+            def encode(self, txt: str):
+                encoded = [ord(c) % 100 for c in txt] or [1]
+
+                class _Enc:
+                    ids = encoded
+
+                return _Enc()
+
+            def decode(self, ids: list[int]) -> str:
+                return " ".join(str(i) for i in ids)
+
+        stub_tok = _StubTok()
+        dyn = DynamicTokenizer(base_tokenizer=stub_tok, dynamic_id_start=110, _init_curated=False)
+        dyn.register_ngram("ab cd", token_id=110)
+        sample_txt = greedy_generate(
+            model,
+            stub_tok,
+            "ab cd ef",
+            torch.device("cpu"),
+            max_new_tokens=6,
+            num_loops=2,
+            repetition_penalty=1.18,
+            no_repeat_ngram_size=3,
+            temperature=0.7,
+            top_p=0.9,
+            seed=42,
+            dynamic_tokenizer=dyn,
+        )
+        self.assertIsInstance(sample_txt, str)
