@@ -771,3 +771,62 @@ class TestEngramMemoryCPU(unittest.TestCase):
             self.assertEqual(telem["training_mode"], "predictive_ingestion")
             self.assertGreaterEqual(telem["surp_count"], 2)
             self.assertLess(telem["eff_surprise_threshold"], 10.0)
+
+    def test_nvfp4_frozen_logic_experts_pack_train_and_export_roundtrip(self) -> None:
+        from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
+        from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer, adapt_state_dict_for_model
+        from lucid_machines.optim.centroid import CentroidSteerOptimizer
+        from scripts.train_junkie_v2 import _export_standard_state_dict, _pack_logic_experts_nvfp4
+
+        cfg = JunkieV2Config(
+            vocab_size=128,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=2,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=2,
+            top_k_experts=2,
+            expert_hidden_multiplier=2,
+            default_loops=2,
+        )
+        model = JunkieV2Transformer(cfg)
+        stats = _pack_logic_experts_nvfp4(model, torch.device("cpu"), hadamard=True)
+        self.assertEqual(stats["packed_experts"], 4)
+        self.assertGreater(stats["packed_params"], 0)
+        self.assertGreater(stats["packed_bytes"], 0)
+
+        for blk in model.loop_core:
+            for e_idx in range(2):
+                self.assertIsInstance(blk.ffn.experts[e_idx][0], NVFP4Linear)
+                self.assertIsInstance(blk.ffn.experts[e_idx][2], NVFP4Linear)
+            for e_idx in range(2, 4):
+                self.assertIsInstance(blk.ffn.experts[e_idx][0], torch.nn.Linear)
+                self.assertIsInstance(blk.ffn.experts[e_idx][2], torch.nn.Linear)
+
+        opt = CentroidSteerOptimizer(model, lr=1e-3, use_muon=True, use_triangular_core=True, use_8bit_base=False)
+        x = torch.randint(0, 128, (2, 16), dtype=torch.long)
+        y = torch.randint(0, 128, (2, 16), dtype=torch.long)
+        model.train()
+        opt.zero_grad()
+        out = model(x, num_loops=2, adaptive_halt=False, return_dict=True, targets=y, compute_jev_loss=True)
+        loss = out.lm_loss + 0.1 * out.jev_loss
+        loss.backward()
+
+        plastic_grads = [p.grad for p in model.plastic_parameters() if p.grad is not None and p.grad.abs().sum() > 0]
+        self.assertGreater(len(plastic_grads), 0)
+        self.assertIsNotNone(model.prelude[0].ffn[0].weight.grad)
+        opt.step()
+
+        exported_sd = _export_standard_state_dict(model)
+        self.assertFalse(any("packed_weight" in k or k.endswith(".scale") for k in exported_sd))
+        self.assertIn("loop_core.0.ffn.experts.0.0.weight", exported_sd)
+
+        fresh = JunkieV2Transformer(cfg)
+        fresh.load_state_dict(adapt_state_dict_for_model(exported_sd, fresh), strict=True)
+        fresh.eval()
+        with torch.no_grad():
+            f_out = fresh(x, num_loops=2, adaptive_halt=False, return_dict=True)
+        self.assertEqual(tuple(f_out.logits.shape), (2, 16, 128))

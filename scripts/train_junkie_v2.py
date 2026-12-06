@@ -19,6 +19,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import sys
 import time
@@ -37,13 +38,16 @@ if str(REPO_ROOT) not in sys.path:
 from lucid_machines.data import load_tokenizer
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
+from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
+from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
     JunkieV2Transformer,
     adapt_state_dict_for_model,
 )
+from lucid_machines.model.moe import MoE_FFN
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from lucid_machines.recipes import (
     bf16_autocast,
@@ -93,6 +97,57 @@ def _trim_host_heap() -> None:
             _LIBC_MALLOC_TRIM(0)
         except Exception:
             pass
+
+
+def _pack_logic_experts_nvfp4(
+    model: JunkieV2Transformer,
+    device: torch.device,
+    *,
+    hadamard: bool = True,
+) -> dict[str, int]:
+    """Pack frozen logic experts in loop_core into 4-bit NVFP4Linear on target device."""
+    packed_experts = 0
+    packed_params = 0
+    packed_bytes = 0
+    for blk in model.loop_core:
+        ffn = getattr(blk, "ffn", None)
+        if not isinstance(ffn, MoE_FFN):
+            continue
+        n_logic = max(0, int(ffn.num_experts) - int(getattr(ffn, "num_plastic_experts", 0)))
+        for e_idx in range(n_logic):
+            expert = ffn.experts[e_idx]
+            packed_params += sum(p.numel() for p in expert.parameters())
+            expert.to(device)
+            convert_to_nvfp4(expert, hadamard=hadamard, protect_sensitive=False)
+            for mod in expert.modules():
+                if isinstance(mod, NVFP4Linear):
+                    packed_bytes += int(mod.packed_weight.numel() * mod.packed_weight.element_size())
+                    packed_bytes += int(mod.scale.numel() * mod.scale.element_size())
+                    if mod.bias is not None:
+                        packed_bytes += int(mod.bias.numel() * mod.bias.element_size())
+            packed_experts += 1
+    return {
+        "packed_experts": packed_experts,
+        "packed_params": packed_params,
+        "packed_bytes": packed_bytes,
+    }
+
+
+@torch.no_grad()
+def _export_standard_state_dict(model: JunkieV2Transformer) -> dict[str, torch.Tensor]:
+    """Export a CPU BF16 state_dict, dequantizing NVFP4Linear experts back to .weight."""
+    nv_modules = {name: mod for name, mod in model.named_modules() if isinstance(mod, NVFP4Linear)}
+    skip_prefixes = tuple(f"{name}." for name in nv_modules)
+    out: dict[str, torch.Tensor] = {}
+    for k, v in model.state_dict().items():
+        if skip_prefixes and k.startswith(skip_prefixes):
+            continue
+        out[k] = v.detach().cpu() if torch.is_tensor(v) else v
+    for name, mod in nv_modules.items():
+        out[f"{name}.weight"] = mod.weight.detach().to(dtype=torch.bfloat16, device="cpu")
+        if mod.bias is not None:
+            out[f"{name}.bias"] = mod.bias.detach().to(dtype=torch.bfloat16, device="cpu")
+    return out
 
 
 def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
@@ -651,6 +706,18 @@ def evaluate_holdouts(
     }
 
 
+EVAL_PROMPTS: tuple[str, ...] = (
+    "Science and computation advance when",
+    "def binary_search(arr, target):\n    \"\"\"Return the index of target or -1.\"\"\"\n",
+    "To prove that the square root of 2 is irrational, assume",
+    "During the Industrial Revolution, the invention of the steam engine transformed",
+    "In modern GPU memory hierarchies, minimizing PCIe transfers matters because",
+    "Inside a eukaryotic cell, mitochondria generate ATP through",
+    "The difference between correlation and causation becomes critical when",
+    "At dawn the observatory dome creaked open, revealing",
+)
+
+
 @torch.no_grad()
 def greedy_generate(
     model: JunkieV2Transformer,
@@ -662,10 +729,17 @@ def greedy_generate(
     num_loops: int = 2,
     repetition_penalty: float = 1.12,
     no_repeat_ngram_size: int = 3,
+    temperature: float = 0.0,
+    top_p: float = 0.9,
+    seed: Optional[int] = None,
+    dynamic_tokenizer: Optional[DynamicTokenizer] = None,
 ) -> str:
     was_training = model.training
     model.eval()
-    ids = tokenizer.encode(prompt).ids[: max(8, model.config.rope_max_seq_len - max_new_tokens)]
+    ids = list(tokenizer.encode(prompt).ids)
+    if dynamic_tokenizer is not None and ids:
+        ids = dynamic_tokenizer.compress_tokens(ids, allow_new_merges=False)
+    ids = ids[: max(8, model.config.rope_max_seq_len - max_new_tokens)]
     if not ids:
         ids = [1]
     seq = torch.tensor([ids], dtype=torch.long, device=device)
@@ -673,6 +747,12 @@ def greedy_generate(
     gen_ids: list[int] = []
     rep_pen = max(1.0, float(repetition_penalty))
     ngram_n = int(no_repeat_ngram_size)
+    temp = float(temperature)
+    top_p_val = float(top_p)
+    gen: Optional[torch.Generator] = None
+    if temp > 0.0 and seed is not None:
+        gen = torch.Generator(device=device)
+        gen.manual_seed(int(seed))
     try:
         for _ in range(max_new_tokens):
             with amp_ctx:
@@ -693,14 +773,34 @@ def greedy_generate(
                 valid_banned = [b for b in banned if 0 <= b < logits.size(0)]
                 if valid_banned and len(valid_banned) < logits.size(0):
                     logits[valid_banned] = float("-inf")
-            next_tok = int(logits.argmax(dim=-1).item())
+            if temp > 0.0:
+                scaled = logits / max(1e-4, temp)
+                if 0.0 < top_p_val < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+                    probs_sorted = torch.softmax(sorted_logits, dim=-1)
+                    cumulative_probs = torch.cumsum(probs_sorted, dim=-1)
+                    sorted_mask = (cumulative_probs - probs_sorted) > top_p_val
+                    sorted_mask[0] = False
+                    sorted_logits[sorted_mask] = float("-inf")
+                    filtered = torch.full_like(scaled, float("-inf"))
+                    filtered.scatter_(0, sorted_indices, sorted_logits)
+                    probs = torch.softmax(filtered, dim=-1)
+                else:
+                    probs = torch.softmax(scaled, dim=-1)
+                if torch.isfinite(probs).all() and probs.sum() > 0:
+                    next_tok = int(torch.multinomial(probs, 1, generator=gen).item())
+                else:
+                    next_tok = int(logits.argmax(dim=-1).item())
+            else:
+                next_tok = int(logits.argmax(dim=-1).item())
             gen_ids.append(next_tok)
             seq = torch.cat([seq, torch.tensor([[next_tok]], dtype=torch.long, device=device)], dim=1)
             if next_tok == 3:
                 break
     finally:
         model.train(was_training)
-    return tokenizer.decode(gen_ids).strip()
+    out_ids = dynamic_tokenizer.expand_tokens(gen_ids) if dynamic_tokenizer is not None else gen_ids
+    return tokenizer.decode(out_ids).strip()
 
 
 def run_sleep_cycle(
@@ -873,6 +973,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Capture CPU forward snapshots during LayerStreamingEngine (default False for synchronous training to save ~2.7 GB host RAM)",
     )
+    p.add_argument(
+        "--nvfp4_frozen_logic_experts",
+        action="store_true",
+        help="Pack frozen logic experts into 4-bit NVFP4Linear (0.625 B/param) so 1.57B trains fully GPU-resident without CPU streaming",
+    )
+    p.add_argument(
+        "--nvfp4_hadamard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use FWHT-16 Hadamard preconditioning when packing NVFP4 logic experts",
+    )
     p.add_argument("--use_8bit_base", action="store_true")
     p.add_argument("--no_grad_checkpoint", action="store_true")
     p.add_argument("--auto_resume", action="store_true")
@@ -1021,10 +1132,16 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         eff_ckpt_mode = _resolve_grad_checkpoint_mode(args.grad_checkpoint_mode, args.no_grad_checkpoint, device)
-        stage_on_cpu = bool(args.streaming and device.type == "cuda")
+        use_nvfp4_core = bool(args.nvfp4_frozen_logic_experts)
+        use_streaming = bool(args.streaming and not use_nvfp4_core and device.type == "cuda")
+        stage_on_cpu = bool((use_streaming or use_nvfp4_core) and device.type == "cuda")
         _caps, eff_prec, use_fp4, use_fp8, precision_ctx_fn, prec_desc = _resolve_precision_and_context(
             args.precision, device, logger
         )
+        if args.streaming and use_nvfp4_core:
+            logger.log(
+                "[NVFP4 Logic Core] --nvfp4_frozen_logic_experts enabled; disabling CPU layer streaming for 100% GPU-resident execution."
+            )
 
         tokenizer = load_tokenizer(args.tokenizer_path)
         vocab_size = int(tokenizer.get_vocab_size())
@@ -1089,7 +1206,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             use_fp8=use_fp8,
             init_on_cpu=stage_on_cpu,
         )
-        if stage_on_cpu:
+        if use_streaming:
             n_res = max(0, min(len(model.loop_core), int(args.streaming_resident_layers)))
             if n_res < len(model.loop_core) and eff_ckpt_mode != "none":
                 for blk in model.loop_core[n_res:]:
@@ -1143,7 +1260,18 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         vocab_size = int(model.vocab_size)
         tot_p, act_p = model.compute_exact_params()
 
-        if stage_on_cpu:
+        if use_nvfp4_core:
+            nv_stats = _pack_logic_experts_nvfp4(model, device, hadamard=bool(args.nvfp4_hadamard))
+            model.to(device)
+            gc.collect()
+            _trim_host_heap()
+            trainable_p = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            logger.log(
+                f"[NVFP4 Logic Core] Packed {nv_stats['packed_experts']} logic experts "
+                f"({nv_stats['packed_params']/1e6:.2f}M params -> {nv_stats['packed_bytes']/(1024**2):.1f} MB NVFP4); "
+                f"{trainable_p/1e6:.2f}M BF16 params remain trainable 100% GPU-resident."
+            )
+        elif stage_on_cpu:
             for child_name, child_mod in model.named_children():
                 if child_name != "loop_core":
                     child_mod.to(device)
@@ -1206,7 +1334,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             )
 
         streaming_engine = None
-        if args.streaming and device.type == "cuda":
+        if use_streaming:
             streaming_engine = enable_layer_streaming(
                 model,
                 device=device,
@@ -1310,9 +1438,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "preset": args.preset,
                 "model_config": model_cfg,
                 "model_state_dict": (
-                    {k: v.detach().cpu() for k, v in model.state_dict().items()}
-                    if streaming_engine is not None
-                    else model.state_dict()
+                    _export_standard_state_dict(model)
+                    if use_nvfp4_core
+                    else (
+                        {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                        if streaming_engine is not None
+                        else model.state_dict()
+                    )
                 ),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "py_rng": random.getstate(),
@@ -1501,6 +1633,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
 
+            saved_best_this_step = False
+            sleep_ran_this_step = False
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.total_steps):
                 last_eval = evaluate_holdouts(
                     model,
@@ -1512,22 +1646,30 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     eval_batch_size=min(2, args.batch_size),
                     eval_loops=2,
                 )
+                eval_prompt = EVAL_PROMPTS[(step // max(1, args.eval_every)) % len(EVAL_PROMPTS)]
                 last_sample = greedy_generate(
                     model,
                     tokenizer,
-                    "Science and computation advance when",
+                    eval_prompt,
                     device,
-                    max_new_tokens=36,
+                    max_new_tokens=44,
                     num_loops=2,
+                    repetition_penalty=1.18,
+                    no_repeat_ngram_size=3,
+                    temperature=0.7,
+                    top_p=0.9,
+                    seed=args.seed + step,
+                    dynamic_tokenizer=dyn_tok,
                 )
                 logger.log(
                     f"[Eval @ step {step}] eval_loss={last_eval['eval_loss']:.4f} "
                     f"eval_ppl={last_eval['eval_ppl']:.2f} prog_eval={last_eval['prog_eval_loss']:.4f} "
-                    f"| sample: {last_sample[:140]!r}"
+                    f"| prompt={eval_prompt[:40]!r} -> {last_sample[:140]!r}"
                 )
                 if last_eval["eval_loss"] < best_eval_loss:
                     best_eval_loss = last_eval["eval_loss"]
                     _save_ckpt(ckpt_dir / "best.pt", step)
+                    saved_best_this_step = True
                 if (
                     args.auto_predictive_ingest
                     and training_mode != "predictive_ingestion"
@@ -1562,12 +1704,24 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         logger=logger,
                     )
                     sleep_cycles += 1
+                    sleep_ran_this_step = True
 
             if args.save_every > 0 and (step % args.save_every == 0 or step == args.total_steps):
-                _save_ckpt(latest_path, step)
+                if saved_best_this_step and not sleep_ran_this_step and (ckpt_dir / "best.pt").is_file():
+                    tmp_latest = latest_path.with_suffix(latest_path.suffix + ".tmp")
+                    shutil.copy2(ckpt_dir / "best.pt", tmp_latest)
+                    os.replace(tmp_latest, latest_path)
+                else:
+                    _save_ckpt(latest_path, step)
 
             if args.milestone_every > 0 and step % args.milestone_every == 0:
-                _save_ckpt(ckpt_dir / f"step_{step}.pt", step)
+                ms_path = ckpt_dir / f"step_{step}.pt"
+                if args.save_every > 0 and (step % args.save_every == 0 or step == args.total_steps) and latest_path.is_file():
+                    tmp_ms = ms_path.with_suffix(ms_path.suffix + ".tmp")
+                    shutil.copy2(latest_path, tmp_ms)
+                    os.replace(tmp_ms, ms_path)
+                else:
+                    _save_ckpt(ms_path, step)
 
             rem_tokens = max(0, (args.total_steps - step) * args.batch_size * args.grad_accum_steps * args.seq_len)
             eta_hours = (rem_tokens / max(1.0, ema_tok_s)) / 3600.0
