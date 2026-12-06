@@ -206,7 +206,7 @@ def main() -> None:
 
     shard_dirs = [Path(p.strip()) for p in args.shard_dirs.split(",") if p.strip()]
     sampler = _ShardBatchSampler(shard_dirs, seq_len=args.seq_len, vocab_size=model.vocab_size, seed=args.seed)
-    amp_ctx = (lambda: build_precision_context(device, precision="bf16")) if device.type == "cuda" else contextlib.nullcontext
+    amp_ctx = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
 
     model.train()
     best_loss = float("inf")
