@@ -30,6 +30,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lucid_machines.configs.config import build_config
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
     JunkieV2Transformer,
@@ -693,6 +694,7 @@ def upcycle_junkie_v2_checkpoint(
     smooth_scale: float = 0.05,
     noise_scale: float = 1e-3,
     verify_parity: bool = True,
+    dynamic_vocab_rules: Path | None = None,
 ) -> dict[str, Any]:
     """Load a Junkie v2 checkpoint, upcycle experts + loop_core depth, and save a new checkpoint."""
     ckpt = torch.load(input_path, map_location="cpu", weights_only=False)
@@ -774,6 +776,22 @@ def upcycle_junkie_v2_checkpoint(
         }
         up_meta.update(probe_stats)
 
+    composite_id_map: dict[int, int] = {}
+    if dynamic_vocab_rules is not None:
+        rules_path = Path(dynamic_vocab_rules)
+        if not rules_path.is_file():
+            raise FileNotFoundError(f"--dynamic-vocab-rules not found: {rules_path}")
+        dyn_tok = DynamicTokenizer.load_rules(rules_path)
+        prev_vocab = int(upcycled.vocab_size)
+        composite_id_map = upcycled.extend_vocabulary_for_tokenizer(dyn_tok)
+        dst_tot_ext, dst_act_ext = upcycled.compute_exact_params()
+        up_meta["dynamic_vocab_rules"] = str(rules_path)
+        up_meta["src_vocab_size"] = prev_vocab
+        up_meta["dst_vocab_size"] = int(upcycled.vocab_size)
+        up_meta["composite_tokens_added"] = int(upcycled.vocab_size - prev_vocab)
+        up_meta["dst_total_params"] = dst_tot_ext
+        up_meta["dst_active_params"] = dst_act_ext
+
     up_meta["source_checkpoint"] = str(input_path)
     up_meta["source_step"] = int(ckpt.get("step", 0))
     target_preset = (
@@ -791,6 +809,9 @@ def upcycle_junkie_v2_checkpoint(
         "model_state_dict": upcycled.state_dict(),
         "upcycle_metadata": up_meta,
     }
+    if composite_id_map:
+        payload["composite_id_map"] = composite_id_map
+        payload["dynamic_vocab_rules"] = str(dynamic_vocab_rules)
     saved = _atomic_save_checkpoint(payload, output_path)
     return {
         "output_path": str(saved),
@@ -814,6 +835,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--smooth-scale", type=float, default=None, help="Residual scale on duplicate blocks (default 0.25 Triune / 0.05 Junkie v2)")
     parser.add_argument("--noise-scale", type=float, default=1e-3, help="Orthogonal symmetry-breaking scale for Expert Mitosis")
     parser.add_argument("--use-fp8", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--dynamic-vocab-rules", type=Path, default=None, help="Optional frozen DynamicTokenizer JSON rules to extend vocabulary cleanly")
     args = parser.parse_args(argv)
 
     peek = torch.load(args.input, map_location="cpu", weights_only=False)
@@ -829,6 +851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             strategy=args.strategy,
             smooth_scale=eff_smooth,
             noise_scale=float(args.noise_scale),
+            dynamic_vocab_rules=args.dynamic_vocab_rules,
         )
     else:
         if args.strategy == "interleave":

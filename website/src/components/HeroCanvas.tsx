@@ -472,7 +472,14 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
     };
 
     const scheduleFrame = () => {
-      if (!closed && bothLoaded && !rafId && !document.hidden && inView && frozenProgress === null) {
+      if (
+        !closed &&
+        bothLoaded &&
+        !rafId &&
+        !document.hidden &&
+        inView &&
+        frozenProgress === null
+      ) {
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };

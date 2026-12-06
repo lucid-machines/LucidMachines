@@ -118,15 +118,24 @@ class PrecisionCapabilities:
         has_te_fp4 = False
         has_te_mxfp8 = False
         if has_te and major >= 10:
+            check_support = None
             try:
-                from transformer_engine.common.recipe import NVFP4BlockScaling  # noqa: F401
+                from transformer_engine.pytorch.quantization import check_recipe_support as check_support
+            except (ImportError, Exception):
+                check_support = None
+            try:
+                from transformer_engine.common.recipe import NVFP4BlockScaling
 
+                if check_support is not None:
+                    check_support(NVFP4BlockScaling())
                 has_te_fp4 = True
             except (ImportError, Exception):
                 has_te_fp4 = False
             try:
-                from transformer_engine.common.recipe import MXFP8BlockScaling  # noqa: F401
+                from transformer_engine.common.recipe import MXFP8BlockScaling
 
+                if check_support is not None:
+                    check_support(MXFP8BlockScaling())
                 has_te_mxfp8 = True
             except (ImportError, Exception):
                 has_te_mxfp8 = False

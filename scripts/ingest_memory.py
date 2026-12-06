@@ -11,12 +11,15 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import gc
 import json
+import math
 import random
 import sys
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+import numpy as np
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from lucid_machines.data import load_tokenizer
 from lucid_machines.data.dataset import _extract_sample_text
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
@@ -133,6 +137,10 @@ def _build_model_and_load(
     if ckpt_payload is not None and "model_state_dict" in ckpt_payload:
         adapted = adapt_state_dict_for_model(ckpt_payload["model_state_dict"], model)
         model.load_state_dict(adapted, strict=True)
+        del adapted
+    if ckpt_payload is not None:
+        del ckpt_payload
+    gc.collect()
     if device.type != "cuda":
         model = model.to(device)
     model.eval()
@@ -188,6 +196,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preset", type=str, default="junkie-v2-500m", help="Preset name or config JSON")
     p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
     p.add_argument("--input", type=Path, nargs="*", default=[], help="Files or directories to ingest")
+    p.add_argument(
+        "--fineweb_bin",
+        type=Path,
+        default=None,
+        help="Local uint16 .bin memmap file or directory of shard_*.bin files to ingest directly with zero network I/O",
+    )
+    p.add_argument("--max_memmap_tokens", type=int, default=500_000, help="Maximum tokens to ingest from --fineweb_bin")
     p.add_argument("--hf_preset", type=str, default=None, help="Optional HF mix preset or repo:cfg:weight to stream with zero raw disk files")
     p.add_argument("--max_stream_docs", type=int, default=200, help="Maximum documents to ingest from --hf_preset")
     p.add_argument("--max_stream_tokens", type=int, default=50_000, help="Maximum tokens to ingest from --hf_preset")
@@ -204,6 +219,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force_episodic", action="store_true", help="Store episodic latent records regardless of surprise threshold")
     p.add_argument("--query", type=str, default=None, help="Optional query prompt for immediate A/B recall telemetry")
     p.add_argument("--memory_alpha", type=float, default=0.15)
+    p.add_argument(
+        "--use_dynamic_tokenizer",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Compress input sequences with DynamicTokenizer before single-pass memory ingestion",
+    )
+    p.add_argument(
+        "--compress_mode",
+        type=str,
+        default="order_pool",
+        choices=("order_pool", "mean_pool", "expand"),
+        help="Embedding mode when --use_dynamic_tokenizer is enabled",
+    )
     p.add_argument("--export_replay", type=Path, default=None, help="Optional VerifiedReplayBuffer SQLite path for sleep export")
     p.add_argument("--export_min_recalls", type=int, default=1)
     return p
@@ -221,31 +249,43 @@ def _run_ab_query(
     num_loops: int,
     memory_alpha: float,
     ctx_fn: Any,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
 ) -> dict[str, Any]:
-    ids = list(tokenizer.encode(query).ids)
+    if dynamic_tokenizer is not None:
+        raw_ids = list(tokenizer.encode(query).ids)
+        ids = list(dynamic_tokenizer.compress_tokens(raw_ids))
+    else:
+        ids = list(tokenizer.encode(query).ids)
     if len(ids) < 2:
         ids = (ids + [1, 2])[:2]
     max_ctx = int(model.config.rope_max_seq_len)
     ids = ids[-max_ctx:]
     x = torch.tensor([ids[:-1]], dtype=torch.long, device=device)
-    y = torch.tensor([ids[1:]], dtype=torch.long, device=device)
+    y_ids = ids[1:]
+    # Only evaluate CE targets if all target IDs map inside model.vocab_size
+    has_unmapped_dyn = any(
+        int(t) >= int(model.vocab_size) and int(t) not in getattr(model, "_composite_id_map", {})
+        for t in y_ids
+    )
+    y = None if has_unmapped_dyn else torch.tensor([y_ids], dtype=torch.long, device=device)
+
+    common_kwargs: dict[str, Any] = {
+        "num_loops": max(2, int(num_loops)),
+        "adaptive_halt": False,
+        "return_dict": True,
+        "update_stats": False,
+        "targets": y,
+    }
+    if dynamic_tokenizer is not None:
+        common_kwargs["dynamic_tokenizer"] = dynamic_tokenizer
+        common_kwargs["compress_mode"] = str(compress_mode)
 
     with ctx_fn():
-        base_out = model(
-            x,
-            num_loops=max(2, int(num_loops)),
-            adaptive_halt=False,
-            return_dict=True,
-            update_stats=False,
-            targets=y,
-        )
+        base_out = model(x, **common_kwargs)
         mem_out = model(
             x,
-            num_loops=max(2, int(num_loops)),
-            adaptive_halt=False,
-            return_dict=True,
-            update_stats=False,
-            targets=y,
+            **common_kwargs,
             memory=memory,
             memory_cartridge=cartridge,
             update_cartridge=False,
@@ -260,6 +300,52 @@ def _run_ab_query(
         "engram_hits": int(mem_out.engram_hits),
         "episodic_recalls": int(mem_out.episodic_recalls),
     }
+
+
+def _iter_memmap_token_chunks(
+    path: Path,
+    *,
+    max_tokens: int,
+    doc_tokens: int = 2048,
+) -> Iterator[tuple[str, list[int]]]:
+    """Yield (source_label, token_ids) windows from a local uint16 .bin file or shard directory."""
+    target = Path(path)
+    if target.is_dir():
+        shards = sorted(target.glob("shard_*.bin")) or sorted(target.glob("*.bin"))
+    elif target.is_file():
+        shards = [target]
+    else:
+        raise FileNotFoundError(f"--fineweb_bin path not found: {target}")
+    if not shards or int(max_tokens) <= 0:
+        return
+
+    budget = int(max_tokens)
+    chunk_len = max(64, int(doc_tokens))
+    per_shard_cap = max(chunk_len, math.ceil(budget / len(shards)))
+    yielded_total = 0
+
+    for shard in shards:
+        if yielded_total >= budget:
+            break
+        mm = np.memmap(shard, dtype=np.uint16, mode="r")
+        n_tok = int(mm.shape[0])
+        if n_tok <= 0:
+            continue
+        shard_budget = min(budget - yielded_total, per_shard_cap, n_tok)
+        # Evenly sample across the shard when its size exceeds shard_budget
+        num_windows = max(1, math.ceil(shard_budget / chunk_len))
+        stride = max(1, (n_tok - min(n_tok, chunk_len)) // max(1, num_windows))
+        shard_taken = 0
+        pos = 0
+        while shard_taken < shard_budget and pos < n_tok:
+            take = min(chunk_len, shard_budget - shard_taken, n_tok - pos)
+            if take <= 0:
+                break
+            ids = [int(t) for t in np.asarray(mm[pos : pos + take], dtype=np.int64).tolist()]
+            yield f"memmap://{shard.name}", ids
+            shard_taken += len(ids)
+            yielded_total += len(ids)
+            pos = pos + (max(take, stride) if num_windows > 1 else take)
 
 
 def _iter_stream_documents(
@@ -347,27 +433,77 @@ def main(
             use_delta_rule=bool(args.use_delta_rule),
         )
 
+    dyn_tok: Optional[DynamicTokenizer] = (
+        DynamicTokenizer(base_tokenizer=tok) if bool(args.use_dynamic_tokenizer) else None
+    )
+    eff_decoder = dyn_tok.decode if dyn_tok is not None else getattr(tok, "decode", None)
+
     files = _collect_input_files([Path(p) for p in args.input])
     total_tokens = 0
     total_engrams_added = 0
     total_episodic_added = 0
+    memmap_tokens = 0
     stream_docs = 0
     stream_tokens = 0
+    uncompressed_tokens = 0
+    compressed_tokens = 0
+
+    def _ingest_doc(doc_text: str, source_label: str) -> dict[str, Any]:
+        nonlocal uncompressed_tokens, compressed_tokens
+        if dyn_tok is not None:
+            enc = dyn_tok.encode(doc_text, compress=True)
+            uncompressed_tokens += int(enc.uncompressed_length)
+            compressed_tokens += int(len(enc.ids))
+            tok_seq = enc.ids
+        else:
+            tok_seq = list(tok.encode(doc_text).ids)
+            uncompressed_tokens += len(tok_seq)
+            compressed_tokens += len(tok_seq)
+        return memory.ingest_tokens(
+            model,
+            tok_seq,
+            chunk_size=int(args.chunk_size),
+            num_loops=int(args.num_loops),
+            cartridge=cartridge,
+            use_delta_rule=bool(args.use_delta_rule),
+            source=source_label,
+            text_decoder=eff_decoder,
+            force_episodic=bool(args.force_episodic),
+            dynamic_tokenizer=dyn_tok,
+            compress_mode=str(args.compress_mode),
+        )
 
     with ctx_fn():
         for fp in files:
             for doc in _read_documents(fp):
-                res = memory.ingest_text(
+                res = _ingest_doc(doc, str(fp))
+                total_tokens += int(res["tokens_ingested"])
+                total_engrams_added += int(res["engrams_written"])
+                total_episodic_added += int(res["episodic_written"])
+
+        if args.fineweb_bin is not None:
+            for src_label, ids in _iter_memmap_token_chunks(
+                args.fineweb_bin,
+                max_tokens=int(args.max_memmap_tokens),
+                doc_tokens=max(256, int(args.chunk_size) * 4),
+            ):
+                uncompressed_tokens += len(ids)
+                ingest_ids = dyn_tok.compress_tokens(ids) if dyn_tok is not None else ids
+                compressed_tokens += len(ingest_ids)
+                res = memory.ingest_tokens(
                     model,
-                    tok,
-                    doc,
+                    ingest_ids,
                     chunk_size=int(args.chunk_size),
                     num_loops=int(args.num_loops),
                     cartridge=cartridge,
                     use_delta_rule=bool(args.use_delta_rule),
-                    source=str(fp),
+                    source=src_label,
                     force_episodic=bool(args.force_episodic),
+                    text_decoder=eff_decoder,
+                    dynamic_tokenizer=dyn_tok,
+                    compress_mode=str(args.compress_mode),
                 )
+                memmap_tokens += len(ids)
                 total_tokens += int(res["tokens_ingested"])
                 total_engrams_added += int(res["engrams_written"])
                 total_episodic_added += int(res["episodic_written"])
@@ -380,17 +516,7 @@ def main(
             ):
                 if stream_tokens >= int(args.max_stream_tokens):
                     break
-                res = memory.ingest_text(
-                    model,
-                    tok,
-                    doc,
-                    chunk_size=int(args.chunk_size),
-                    num_loops=int(args.num_loops),
-                    cartridge=cartridge,
-                    use_delta_rule=bool(args.use_delta_rule),
-                    source=src_label,
-                    force_episodic=bool(args.force_episodic),
-                )
+                res = _ingest_doc(doc, src_label)
                 stream_docs += 1
                 stream_tokens += int(res["tokens_ingested"])
                 total_tokens += int(res["tokens_ingested"])
@@ -409,6 +535,8 @@ def main(
             num_loops=int(args.num_loops),
             memory_alpha=float(args.memory_alpha),
             ctx_fn=ctx_fn,
+            dynamic_tokenizer=dyn_tok,
+            compress_mode=str(args.compress_mode),
         )
 
     memory.save(mem_dir)
@@ -419,7 +547,7 @@ def main(
         buf = VerifiedReplayBuffer(args.export_replay)
         exported_count = memory.export_for_sleep_consolidation(
             buf,
-            tokenizer=tok,
+            tokenizer=(dyn_tok if dyn_tok is not None else tok),
             min_recalls=int(args.export_min_recalls),
         )
 
@@ -429,7 +557,11 @@ def main(
         "precision": f"{eff_prec} ({prec_desc})",
         "sm": f"{caps.compute_capability[0]}.{caps.compute_capability[1]}",
         "triton": is_triton_available(),
+        "use_dynamic_tokenizer": bool(dyn_tok is not None),
+        "compress_mode": str(args.compress_mode) if dyn_tok is not None else None,
+        "dynamic_compression_ratio": round(uncompressed_tokens / max(1, compressed_tokens), 3) if dyn_tok is not None else 1.0,
         "files_ingested": len(files),
+        "memmap_tokens_ingested": memmap_tokens,
         "stream_docs_ingested": stream_docs,
         "stream_tokens_ingested": stream_tokens,
         "tokens_ingested_now": total_tokens,

@@ -1,7 +1,12 @@
 export function SurrealStudy({ type }: { type: number }) {
   if (type === 0) {
     return (
-      <svg viewBox="0 0 420 470" fill="none" aria-hidden="true" className="surreal-study surreal-study-0">
+      <svg
+        viewBox="0 0 420 470"
+        fill="none"
+        aria-hidden="true"
+        className="surreal-study surreal-study-0"
+      >
         <ellipse cx="220" cy="403" rx="132" ry="18" fill="#412b36" opacity=".09" />
         <g className="study-orb">
           <circle cx="273" cy="94" r="52" fill="#c56948" />
@@ -18,7 +23,12 @@ export function SurrealStudy({ type }: { type: number }) {
             const y = 369 - index * 23;
             return (
               <g key={index}>
-                <path d={`M${x} ${y}h82v20h-82Z`} fill="#dbc8aa" stroke="#68534b" strokeWidth=".6" />
+                <path
+                  d={`M${x} ${y}h82v20h-82Z`}
+                  fill="#dbc8aa"
+                  stroke="#68534b"
+                  strokeWidth=".6"
+                />
                 <path
                   d={`m${x} ${y} 62-28h82l-62 28Z`}
                   fill="#f6edda"
@@ -49,7 +59,12 @@ export function SurrealStudy({ type }: { type: number }) {
 
   if (type === 1) {
     return (
-      <svg viewBox="0 0 420 470" fill="none" aria-hidden="true" className="surreal-study surreal-study-1">
+      <svg
+        viewBox="0 0 420 470"
+        fill="none"
+        aria-hidden="true"
+        className="surreal-study surreal-study-1"
+      >
         <ellipse cx="231" cy="398" rx="127" ry="18" fill="#412b36" opacity=".12" />
         <path d="M100 383V158a110 110 0 0 1 220 0v225Z" fill="#a48e9f" stroke="#675566" />
         <path
@@ -88,7 +103,12 @@ export function SurrealStudy({ type }: { type: number }) {
   }
 
   return (
-    <svg viewBox="0 0 420 470" fill="none" aria-hidden="true" className="surreal-study surreal-study-2">
+    <svg
+      viewBox="0 0 420 470"
+      fill="none"
+      aria-hidden="true"
+      className="surreal-study surreal-study-2"
+    >
       <ellipse cx="214" cy="400" rx="129" ry="17" fill="#412b36" opacity=".12" />
       <path d="m107 362 93 37 119-53-91-37Z" fill="#b69b87" stroke="#6c554c" strokeWidth=".7" />
       <path
@@ -114,7 +134,11 @@ export function SurrealStudy({ type }: { type: number }) {
         <circle cx="99" cy="212" r="24" fill="#af6349" />
         <path d="M81 207c8 3 23 3 37 0m-41 9c13 4 26 4 45 0" stroke="#7d4b3b" opacity=".5" />
       </g>
-      <path className="study-star" d="m314 188 3 10 10 3-10 3-3 10-3-10-10-3 10-3Z" fill="#8a6458" />
+      <path
+        className="study-star"
+        d="m314 188 3 10 10 3-10 3-3 10-3-10-10-3 10-3Z"
+        fill="#8a6458"
+      />
     </svg>
   );
 }

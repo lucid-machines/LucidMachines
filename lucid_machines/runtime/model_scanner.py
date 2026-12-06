@@ -687,6 +687,31 @@ def scan_pc_models(
                                 cfg_meta=cfg_meta,
                             )
                         )
+                    elif (
+                        folder in ("checkpoints", "checkpoints_full")
+                        and item.name.lower() not in {"adapters", "agent_harness", "memory_pack", "tmp", "__pycache__"}
+                    ):
+                        for sub in sorted(item.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
+                            if not sub.is_file() or sub.name == "cartridge.pt" or "adapter" in sub.stem.lower():
+                                continue
+                            sub_rel = str(sub).replace("\\", "/")
+                            sub_name = f"{item.name}/{sub.name}"
+                            sz = _format_size(sub.stat().st_size)
+                            _add(
+                                {
+                                    "id": sub_rel,
+                                    "name": sub_name,
+                                    "path": sub_rel,
+                                    "source": "checkpoint",
+                                    "object": "checkpoint",
+                                    "kind": "checkpoint",
+                                    "size_formatted": sz,
+                                    "has_weights": True,
+                                    "can_load_direct": True,
+                                    "can_transmute": True,
+                                    "description": f"Checkpoint: {sub_name} ({sz})",
+                                }
+                            )
             except OSError:
                 continue
 

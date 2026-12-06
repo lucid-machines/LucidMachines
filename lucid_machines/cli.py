@@ -56,6 +56,40 @@ _FINETUNE_DEFAULTS: dict[str, Any] = {
 }
 
 
+_SKIP_CKPT_DIRS = frozenset({"adapters", "agent_harness", "memory_pack", "tmp", "__pycache__"})
+
+
+def iter_checkpoint_files(
+    search_dirs: tuple[str | Path, ...] = ("checkpoints", "checkpoints_full"),
+) -> list[Path]:
+    """Discover .pt checkpoints in top-level folders and depth-1 project subfolders."""
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for d in search_dirs:
+        root = Path(d)
+        if not root.is_dir():
+            continue
+        entries: list[Path] = []
+        try:
+            for item in root.iterdir():
+                if item.is_file() and item.suffix.lower() == ".pt":
+                    entries.append(item)
+                elif item.is_dir() and item.name.lower() not in _SKIP_CKPT_DIRS:
+                    for sub in item.glob("*.pt"):
+                        if sub.is_file():
+                            entries.append(sub)
+        except OSError:
+            continue
+        for f in entries:
+            if f.name == "cartridge.pt" or "adapter" in f.stem.lower() or f.name.endswith(".tmp"):
+                continue
+            resolved = f.resolve(strict=False)
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(f)
+    return sorted(found, key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+
+
 def resolve_default_checkpoint(
     explicit: str | Path | None = None,
     *,
@@ -116,9 +150,9 @@ def resolve_default_checkpoint(
         if leg.is_file():
             return leg
 
-    candidates = [f for d in search_dirs if Path(d).is_dir() for f in Path(d).glob("*.pt") if f.is_file()]
+    candidates = iter_checkpoint_files(search_dirs)
     if candidates:
-        return max(candidates, key=lambda p: (p.stat().st_mtime, p.name))
+        return candidates[0]
 
     raise FileNotFoundError(
         "No checkpoint found in checkpoints/ or checkpoints_full/. "
@@ -2139,58 +2173,58 @@ def main() -> None:
             ckpts = []
             ckpt_items: list[dict[str, Any]] = []
             with _quiet_json_stdout(use_json):
-                for d in ("checkpoints", "checkpoints_full"):
-                    p = Path(d)
-                    if p.is_dir():
-                        for f in sorted(p.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True):
-                            step_str = "-"
-                            model_str = "-"
-                            loss_str = "-"
-                            step_num = None
-                            loss_num = None
-                            try:
-                                import torch
+                from lucid_machines.inference import safe_torch_load
 
-                                meta = torch.load(f, map_location="cpu", weights_only=True, mmap=True)
-                                if isinstance(meta, dict):
-                                    if meta.get("step") is not None:
-                                        step_num = meta["step"]
-                                        step_str = str(step_num)
-                                    cfg_meta = meta.get("config") or {}
-                                    if isinstance(cfg_meta, dict) and cfg_meta.get("model_name"):
-                                        model_str = str(cfg_meta["model_name"])
-                                    loss_val = meta.get("best_eval_loss")
-                                    if loss_val is None:
-                                        loss_val = meta.get("loss")
-                                    if isinstance(loss_val, (int, float)):
-                                        loss_num = float(loss_val)
-                                        loss_str = f"{loss_val:.4f}"
-                            except Exception:
-                                pass
-                            st_stat = f.stat()
-                            size_mb = round(st_stat.st_size / (1024 * 1024), 2)
-                            modified_str = time.ctime(st_stat.st_mtime)
-                            ckpts.append(
-                                (
-                                    str(f),
-                                    step_str,
-                                    model_str,
-                                    loss_str,
-                                    f"{size_mb:.1f} MB",
-                                    modified_str,
-                                )
-                            )
-                            ckpt_items.append(
-                                {
-                                    "path": str(f),
-                                    "step": step_num,
-                                    "model": model_str if model_str != "-" else None,
-                                    "loss": loss_num,
-                                    "size_mb": size_mb,
-                                    "modified_epoch": st_stat.st_mtime,
-                                    "modified": modified_str,
-                                }
-                            )
+                for f in iter_checkpoint_files(("checkpoints", "checkpoints_full")):
+                    step_str = "-"
+                    model_str = "-"
+                    loss_str = "-"
+                    step_num = None
+                    loss_num = None
+                    try:
+                        meta = safe_torch_load(f, mmap=True)
+                        if isinstance(meta, dict):
+                            if meta.get("step") is not None:
+                                step_num = meta["step"]
+                                step_str = str(step_num)
+                            cfg_meta = meta.get("model_config") or meta.get("config") or {}
+                            if isinstance(cfg_meta, dict) and cfg_meta.get("model_name"):
+                                model_str = str(cfg_meta["model_name"])
+                            elif meta.get("preset"):
+                                model_str = str(meta["preset"])
+                            loss_val = meta.get("best_eval_loss")
+                            if loss_val is None:
+                                loss_val = meta.get("loss")
+                            if isinstance(loss_val, (int, float)):
+                                loss_num = float(loss_val)
+                                loss_str = f"{loss_val:.4f}"
+                    except Exception:
+                        pass
+                    st_stat = f.stat()
+                    size_mb = round(st_stat.st_size / (1024 * 1024), 2)
+                    modified_str = time.ctime(st_stat.st_mtime)
+                    disp_path = str(f).replace("\\", "/")
+                    ckpts.append(
+                        (
+                            disp_path,
+                            step_str,
+                            model_str,
+                            loss_str,
+                            f"{size_mb:.1f} MB",
+                            modified_str,
+                        )
+                    )
+                    ckpt_items.append(
+                        {
+                            "path": disp_path,
+                            "step": step_num,
+                            "model": model_str if model_str != "-" else None,
+                            "loss": loss_num,
+                            "size_mb": size_mb,
+                            "modified_epoch": st_stat.st_mtime,
+                            "modified": modified_str,
+                        }
+                    )
             session_p = Path("checkpoints/session_state.json")
             session_caption = None
             session_dict = None
@@ -4067,7 +4101,7 @@ def main() -> None:
                 if (ws_root / "models" / "configs").is_dir()
                 else 0
             )
-            ckpt_count = len(list((ws_root / "checkpoints").glob("*.pt"))) if (ws_root / "checkpoints").is_dir() else 0
+            ckpt_count = len(iter_checkpoint_files((ws_root / "checkpoints", ws_root / "checkpoints_full")))
             idx_st = WorkspaceContextIndex(ws_root).status()
             ws_rows: list[tuple[str, object]] = [
                 ("Root", str(ws_root)),

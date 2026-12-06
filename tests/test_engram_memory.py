@@ -11,10 +11,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
+from scripts.expand_depth import upcycle_junkie_v2_checkpoint
 from scripts.ingest_memory import main as ingest_main
+from scripts.train_junkie_v2 import greedy_generate
 from scripts.train_junkie_v2 import main as train_v2_main
 
 
@@ -407,3 +410,364 @@ class TestEngramMemoryCPU(unittest.TestCase):
             self.assertGreater(telem["predictive_skipped_micros"], 0)
             self.assertTrue((ckpt_dir / "memory_pack" / "memory_meta.json").is_file())
             self.assertTrue((ckpt_dir / "memory_pack" / "cartridge.pt").is_file())
+
+    def test_cli_local_memmap_fineweb_bin_ingestion(self) -> None:
+        torch.manual_seed(77)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg()
+        model = JunkieV2Transformer(cfg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_path = tmp_dir / "tiny.pt"
+            shard_dir = tmp_dir / "shards"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            mem_dir = tmp_dir / "memmap_mem"
+
+            torch.save(
+                {
+                    "step": 10,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+            rng = np.random.default_rng(77)
+            rng.integers(5, 60, size=180, dtype=np.uint16).tofile(shard_dir / "shard_0000.bin")
+            rng.integers(5, 60, size=180, dtype=np.uint16).tofile(shard_dir / "shard_0001.bin")
+
+            summary = ingest_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--fineweb_bin",
+                    str(shard_dir),
+                    "--max_memmap_tokens",
+                    "240",
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--device",
+                    "cpu",
+                    "--precision",
+                    "bf16",
+                    "--chunk_size",
+                    "32",
+                    "--num_loops",
+                    "2",
+                    "--rank",
+                    "16",
+                    "--write_surprise_threshold",
+                    "0.0",
+                    "--force_episodic",
+                ],
+                tokenizer=tok,
+            )
+            self.assertEqual(summary["files_ingested"], 0)
+            self.assertEqual(summary["memmap_tokens_ingested"], 240)
+            self.assertEqual(summary["tokens_ingested_now"], 240)
+            self.assertGreater(summary["engrams_added_now"], 0)
+            self.assertGreater(summary["episodic_added_now"], 0)
+            self.assertTrue((mem_dir / "memory_meta.json").is_file())
+            self.assertTrue((mem_dir / "cartridge.pt").is_file())
+
+    def test_junkie_v2_dynamic_tokenizer_modes_and_vocab_extension(self) -> None:
+        torch.manual_seed(88)
+        tok = _TestTokenizer()
+        dyn_tok = DynamicTokenizer(base_tokenizer=tok)
+        cfg = self._tiny_cfg()
+        model = JunkieV2Transformer(cfg)
+        model.eval()
+
+        text = "def __init__(self): return self.x + self.y    if __name__ == '__main__': return None"
+        enc = dyn_tok.encode(text, compress=True)
+        self.assertGreater(len(enc.ids), 2)
+        self.assertGreater(enc.compression_ratio, 1.0)
+        comp_t = torch.tensor([enc.ids[:16]], dtype=torch.long)
+
+        with torch.no_grad():
+            emb_mean = model.embed_compressed(comp_t, dyn_tok, compress_mode="mean_pool")
+            emb_order = model.embed_compressed(comp_t, dyn_tok, compress_mode="order_pool")
+            emb_expand = model.embed_compressed(comp_t, dyn_tok, compress_mode="expand")
+            self.assertEqual(emb_mean.shape, (1, comp_t.size(1), cfg.hidden_dim))
+            self.assertEqual(emb_order.shape, (1, comp_t.size(1), cfg.hidden_dim))
+            self.assertGreaterEqual(emb_expand.size(1), comp_t.size(1))
+            self.assertTrue(bool(torch.isfinite(emb_order).all().item()))
+
+            out_dyn = model(
+                comp_t,
+                num_loops=2,
+                adaptive_halt=False,
+                return_dict=True,
+                update_stats=False,
+                dynamic_tokenizer=dyn_tok,
+                compress_mode="order_pool",
+            )
+            self.assertEqual(out_dyn.logits.shape[:2], (1, comp_t.size(1)))
+            self.assertTrue(bool(torch.isfinite(out_dyn.logits).all().item()))
+
+            orig_vocab = model.vocab_size
+            id_map = model.extend_vocabulary_for_tokenizer(dyn_tok)
+            self.assertGreater(len(id_map), 0)
+            self.assertGreater(model.vocab_size, orig_vocab)
+            out_ext = model(
+                comp_t,
+                num_loops=2,
+                adaptive_halt=False,
+                return_dict=True,
+                update_stats=False,
+                dynamic_tokenizer=dyn_tok,
+                compress_mode="order_pool",
+            )
+            self.assertEqual(out_ext.logits.shape, (1, comp_t.size(1), model.vocab_size))
+            self.assertTrue(bool(torch.isfinite(out_ext.logits).all().item()))
+
+    def test_cli_local_memmap_with_dynamic_tokenizer(self) -> None:
+        torch.manual_seed(99)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg()
+        model = JunkieV2Transformer(cfg)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_path = tmp_dir / "tiny.pt"
+            shard_path = tmp_dir / "shard_0000.bin"
+            mem_dir = tmp_dir / "dyn_mem"
+
+            torch.save(
+                {
+                    "step": 10,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+            # Repetitive IDs guarantee compression > 1.0x
+            pattern = np.array([10, 12, 14, 16, 10, 12, 14, 16] * 32, dtype=np.uint16)
+            pattern.tofile(shard_path)
+
+            summary = ingest_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--fineweb_bin",
+                    str(shard_path),
+                    "--max_memmap_tokens",
+                    "256",
+                    "--use_dynamic_tokenizer",
+                    "--compress_mode",
+                    "order_pool",
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--device",
+                    "cpu",
+                    "--precision",
+                    "bf16",
+                    "--chunk_size",
+                    "32",
+                    "--num_loops",
+                    "2",
+                    "--rank",
+                    "16",
+                    "--write_surprise_threshold",
+                    "0.0",
+                    "--force_episodic",
+                    "--query",
+                    "def __init__(self): return self.x",
+                ],
+                tokenizer=tok,
+            )
+            self.assertTrue(summary["use_dynamic_tokenizer"])
+            self.assertEqual(summary["compress_mode"], "order_pool")
+            self.assertGreater(summary["dynamic_compression_ratio"], 1.0)
+            self.assertEqual(summary["memmap_tokens_ingested"], 256)
+            self.assertLess(summary["tokens_ingested_now"], 256)
+            self.assertGreater(summary["engrams_added_now"], 0)
+            self.assertIsNotNone(summary["query_telemetry"])
+            self.assertTrue((mem_dir / "memory_meta.json").is_file())
+            self.assertTrue((mem_dir / "cartridge.pt").is_file())
+
+    def test_frozen_dynamic_vocab_fit_save_load_and_upcycle(self) -> None:
+        torch.manual_seed(105)
+        tok = _TestTokenizer()
+        dyn = DynamicTokenizer(base_tokenizer=tok, dynamic_id_start=64, enable_compression=True)
+        seqs = [[10, 12, 14, 16, 18, 20] * 12 for _ in range(8)]
+        learned = dyn.fit_token_merges(seqs, num_merges=8, min_freq=4, max_vocab_id=65_534)
+        self.assertGreater(learned, 0)
+        self.assertLessEqual(dyn.next_dynamic_id - 1, 65_534)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rules_path = dyn.save_rules(tmp_dir / "dyn_rules.json")
+            reloaded = DynamicTokenizer.load_rules(rules_path, base_tokenizer=tok)
+            self.assertEqual(reloaded.vocab_size, dyn.vocab_size)
+            self.assertEqual(len(reloaded.merge_rules), len(dyn.merge_rules))
+
+            comp = reloaded.compress_tokens(seqs[0], allow_new_merges=False)
+            self.assertLess(len(comp), len(seqs[0]))
+            self.assertLess(max(comp), reloaded.vocab_size)
+            self.assertEqual(reloaded.decompress_tokens(comp), seqs[0])
+
+            # Upcycle + extend vocabulary cleanly via expand_depth.upcycle_junkie_v2_checkpoint
+            cfg = self._tiny_cfg()
+            model = JunkieV2Transformer(cfg)
+            src_ckpt = tmp_dir / "src.pt"
+            out_ckpt = tmp_dir / "upcycled.pt"
+            torch.save(
+                {
+                    "step": 20,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                src_ckpt,
+            )
+            res = upcycle_junkie_v2_checkpoint(
+                input_path=src_ckpt,
+                output_path=out_ckpt,
+                target_loop_layers=3,
+                target_experts=6,
+                target_plastic_experts=2,
+                verify_parity=True,
+                dynamic_vocab_rules=rules_path,
+            )
+            self.assertEqual(res["dst_vocab_size"], reloaded.vocab_size)
+            self.assertGreater(res["composite_tokens_added"], 0)
+            loaded_out = torch.load(out_ckpt, map_location="cpu", weights_only=False)
+            self.assertEqual(loaded_out["model_config"]["vocab_size"], reloaded.vocab_size)
+            self.assertEqual(loaded_out["model_state_dict"]["token_embed.weight"].shape[0], reloaded.vocab_size)
+
+    def test_greedy_generate_repetition_and_ngram_blocking(self) -> None:
+        class _LoopingStub(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.config = type("_Cfg", (), {"rope_max_seq_len": 64})()
+
+            def forward(self, seq: torch.Tensor, **kwargs):
+                logits = torch.full((1, seq.size(1), 64), -10.0)
+                logits[0, -1, 10] = 5.0
+                logits[0, -1, 11] = 4.9
+                logits[0, -1, 12] = 4.8
+                logits[0, -1, 13] = 4.7
+                logits[0, -1, 14] = 4.6
+                return type("_Out", (), {"logits": logits})()
+
+        class _IdTok:
+            def encode(self, text: str):
+                return _SimpleEnc([10, 11])
+
+            def decode(self, ids: list[int]) -> str:
+                return ",".join(str(i) for i in ids)
+
+        stub = _LoopingStub()
+        tok = _IdTok()
+        raw = greedy_generate(
+            stub,  # type: ignore[arg-type]
+            tok,
+            "seed",
+            torch.device("cpu"),
+            max_new_tokens=6,
+            repetition_penalty=1.0,
+            no_repeat_ngram_size=0,
+        )
+        self.assertEqual(raw, "10,10,10,10,10,10")
+
+        guarded = greedy_generate(
+            stub,  # type: ignore[arg-type]
+            tok,
+            "seed",
+            torch.device("cpu"),
+            max_new_tokens=6,
+            repetition_penalty=1.15,
+            no_repeat_ngram_size=3,
+        )
+        toks = [int(x) for x in guarded.split(",")]
+        self.assertGreater(len(set(toks)), 1)
+        trigrams = [tuple(toks[i : i + 3]) for i in range(max(0, len(toks) - 2))]
+        self.assertEqual(len(trigrams), len(set(trigrams)))
+
+    def test_adaptive_ema_surprise_gate_lowers_threshold(self) -> None:
+        torch.manual_seed(111)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "tiny_v2.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "model_name": "tiny-v2-adaptive-gate",
+                        "hidden_dim": 64,
+                        "num_heads": 2,
+                        "head_dim": 32,
+                        "num_prelude_layers": 1,
+                        "num_loop_layers": 2,
+                        "num_coda_layers": 1,
+                        "num_experts": 4,
+                        "num_plastic_experts": 1,
+                        "top_k_experts": 2,
+                        "expert_hidden_multiplier": 2,
+                        "default_loops": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bin_path = tmp_dir / "train_u16.bin"
+            np.random.default_rng(111).integers(10, 30000, size=1024, dtype=np.uint16).tofile(bin_path)
+            ckpt_dir = tmp_dir / "ckpt"
+
+            train_v2_main(
+                [
+                    "--preset",
+                    str(cfg_path),
+                    "--checkpoint_dir",
+                    str(ckpt_dir),
+                    "--fineweb_bin",
+                    str(bin_path),
+                    "--total_steps",
+                    "6",
+                    "--batch_size",
+                    "2",
+                    "--grad_accum_steps",
+                    "1",
+                    "--seq_len",
+                    "32",
+                    "--fixed_loops",
+                    "2",
+                    "--programmatic_ratio",
+                    "0.0",
+                    "--eval_every",
+                    "3",
+                    "--eval_batches",
+                    "1",
+                    "--save_every",
+                    "3",
+                    "--milestone_every",
+                    "0",
+                    "--sleep_every",
+                    "0",
+                    "--log_every",
+                    "1",
+                    "--precision",
+                    "bf16",
+                    "--grad_checkpoint_mode",
+                    "none",
+                    "--auto_predictive_ingest",
+                    "--predictive_ingest_start_step",
+                    "3",
+                    "--predictive_surprise_threshold",
+                    "10.0",
+                    "--predictive_surprise_mode",
+                    "adaptive",
+                    "--predictive_surprise_zscore",
+                    "0.5",
+                    "--predictive_surprise_min_samples",
+                    "2",
+                    "--device",
+                    "cpu",
+                ]
+            )
+
+            telem = json.loads((ckpt_dir / "telemetry.json").read_text(encoding="utf-8"))
+            self.assertEqual(telem["training_mode"], "predictive_ingestion")
+            self.assertGreaterEqual(telem["surp_count"], 2)
+            self.assertLess(telem["eff_surprise_threshold"], 10.0)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import gc
 import json
 import math
@@ -34,6 +35,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lucid_machines.data import load_tokenizer
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
@@ -69,6 +71,28 @@ DEFAULT_FINEWEB_SOURCES = ",".join(
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+_LIBC_MALLOC_TRIM = None
+_LIBC_MALLOC_TRIM_CHECKED = False
+
+
+def _trim_host_heap() -> None:
+    """Return freed glibc arenas to the Linux kernel after CPU-staged loads/steps."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_CHECKED
+    if not sys.platform.startswith("linux"):
+        return
+    if not _LIBC_MALLOC_TRIM_CHECKED:
+        _LIBC_MALLOC_TRIM_CHECKED = True
+        try:
+            _LIBC_MALLOC_TRIM = ctypes.CDLL("libc.so.6").malloc_trim
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
 
 
 def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
@@ -377,10 +401,19 @@ class ProgrammaticBatchSampler:
 
     FAMILIES = ("modular_chain", "python_trace", "graph_shortest_path", "ast_bug_fix")
 
-    def __init__(self, tokenizer: Any, sep_token_id: int, seq_len: int, *, seed: int = 777) -> None:
+    def __init__(
+        self,
+        tokenizer: Any,
+        sep_token_id: int,
+        seq_len: int,
+        *,
+        seed: int = 777,
+        dynamic_tokenizer: Optional[Any] = None,
+    ) -> None:
         self.tokenizer = tokenizer
         self.sep_token_id = int(sep_token_id)
         self.seq_len = int(seq_len)
+        self.dynamic_tokenizer = dynamic_tokenizer
         self.gen = ProgrammaticTaskGenerator(seed=seed)
         self._rng = random.Random(int(seed) + 1)
         self._holdout_gen = ProgrammaticTaskGenerator(seed=9999)
@@ -406,8 +439,11 @@ class ProgrammaticBatchSampler:
                 fam = self._rng.choice(self.FAMILIES)
                 samp = self.gen.generate_batch(fam, 1, difficulty=difficulty)[0]
                 used_samples.append(samp)
-                p_ids = self.tokenizer.encode(samp.prompt.strip() + "\n").ids
-                t_ids = self.tokenizer.encode(samp.target.strip()).ids
+                p_ids = list(self.tokenizer.encode(samp.prompt.strip() + "\n").ids)
+                t_ids = list(self.tokenizer.encode(samp.target.strip()).ids)
+                if self.dynamic_tokenizer is not None:
+                    p_ids = self.dynamic_tokenizer.compress_tokens(p_ids, allow_new_merges=False)
+                    t_ids = self.dynamic_tokenizer.compress_tokens(t_ids, allow_new_merges=False)
                 min_tgt = min(len(t_ids) + 1, max(4, self.seq_len // 3))
                 max_p = max(4, self.seq_len - min_tgt)
                 if len(stream_toks) == 0 and len(p_ids) > max_p:
@@ -440,8 +476,11 @@ class ProgrammaticBatchSampler:
         for item in items:
             prompt = str(item.get("prompt", "")).strip() + "\n"
             target = str(item.get("target", "")).strip()
-            p_ids = self.tokenizer.encode(prompt).ids
-            t_ids = self.tokenizer.encode(target).ids
+            p_ids = list(self.tokenizer.encode(prompt).ids)
+            t_ids = list(self.tokenizer.encode(target).ids)
+            if self.dynamic_tokenizer is not None:
+                p_ids = self.dynamic_tokenizer.compress_tokens(p_ids, allow_new_merges=False)
+                t_ids = self.dynamic_tokenizer.compress_tokens(t_ids, allow_new_merges=False)
             max_p = max(8, self.seq_len - min(len(t_ids) + 1, max(8, self.seq_len // 2)))
             if len(p_ids) > max_p:
                 p_ids = p_ids[-max_p:]
@@ -468,6 +507,7 @@ def build_junkie_v2_from_preset(
     grad_checkpoint_mode: str = "moe",
     use_fp4: bool = False,
     use_fp8: bool = False,
+    init_on_cpu: bool = False,
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
     direct_path = Path(preset)
     cfg_file = direct_path if direct_path.is_file() else (REPO_ROOT / "models" / "configs" / f"{preset}.json")
@@ -511,13 +551,13 @@ def build_junkie_v2_from_preset(
     if use_bf16:
         torch.set_default_dtype(torch.bfloat16)
     try:
-        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        ctx = torch.device(device) if (device.type == "cuda" and not init_on_cpu) else contextlib.nullcontext()
         with ctx:
             model = JunkieV2Transformer(cfg)
     finally:
         torch.set_default_dtype(prev_dtype)
 
-    if device.type != "cuda":
+    if device.type != "cuda" and not init_on_cpu:
         model = model.to(device)
     model.enable_gradient_checkpointing(str(grad_checkpoint_mode).lower() != "none", mode=grad_checkpoint_mode)
     return model, cfg.__dict__
@@ -620,6 +660,8 @@ def greedy_generate(
     *,
     max_new_tokens: int = 40,
     num_loops: int = 2,
+    repetition_penalty: float = 1.12,
+    no_repeat_ngram_size: int = 3,
 ) -> str:
     was_training = model.training
     model.eval()
@@ -629,11 +671,29 @@ def greedy_generate(
     seq = torch.tensor([ids], dtype=torch.long, device=device)
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else contextlib.nullcontext()
     gen_ids: list[int] = []
+    rep_pen = max(1.0, float(repetition_penalty))
+    ngram_n = int(no_repeat_ngram_size)
     try:
         for _ in range(max_new_tokens):
             with amp_ctx:
                 out = model(seq, num_loops=num_loops, adaptive_halt=False, return_dict=True, update_stats=False)
-            next_tok = int(out.logits[0, -1].argmax(dim=-1).item())
+            logits = out.logits[0, -1].float().clone()
+            history = seq[0].tolist()
+            if rep_pen > 1.0 and history:
+                seen_idx = torch.unique(seq[0]).clamp(0, logits.size(0) - 1)
+                seen_vals = logits[seen_idx]
+                logits[seen_idx] = torch.where(seen_vals > 0, seen_vals / rep_pen, seen_vals * rep_pen)
+            if ngram_n >= 2 and len(history) >= ngram_n - 1:
+                prefix = tuple(history[-(ngram_n - 1) :])
+                banned = {
+                    history[i + ngram_n - 1]
+                    for i in range(len(history) - ngram_n + 1)
+                    if tuple(history[i : i + ngram_n - 1]) == prefix
+                }
+                valid_banned = [b for b in banned if 0 <= b < logits.size(0)]
+                if valid_banned and len(valid_banned) < logits.size(0):
+                    logits[valid_banned] = float("-inf")
+            next_tok = int(logits.argmax(dim=-1).item())
             gen_ids.append(next_tok)
             seq = torch.cat([seq, torch.tensor([[next_tok]], dtype=torch.long, device=device)], dim=1)
             if next_tok == 3:
@@ -765,6 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fineweb_bin", type=Path, default=Path("data/junkie_v2_fineweb_u16.bin"))
     p.add_argument("--fineweb_sources", type=str, default=DEFAULT_FINEWEB_SOURCES)
     p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    p.add_argument("--dynamic_vocab_rules", type=Path, default=None, help="Optional frozen DynamicTokenizer JSON rules for native compressed training")
     p.add_argument("--total_steps", type=int, default=10000)
     p.add_argument("--batch_size", type=int, default=4)
     p.add_argument("--grad_accum_steps", type=int, default=4)
@@ -794,6 +855,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--streaming", action="store_true")
     p.add_argument("--streaming_chunk_size", type=int, default=1)
     p.add_argument("--streaming_fp8_weights", action="store_true")
+    p.add_argument(
+        "--streaming_resident_layers",
+        type=int,
+        default=0,
+        help="Number of loop_core layers kept hot in GPU VRAM when --streaming is enabled",
+    )
+    p.add_argument(
+        "--streaming_pin_memory",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pin streamed CPU weights in host RAM (default False to avoid WSL2 host RAM swap thrashing)",
+    )
+    p.add_argument(
+        "--streaming_capture_forward_snapshots",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Capture CPU forward snapshots during LayerStreamingEngine (default False for synchronous training to save ~2.7 GB host RAM)",
+    )
     p.add_argument("--use_8bit_base", action="store_true")
     p.add_argument("--no_grad_checkpoint", action="store_true")
     p.add_argument("--auto_resume", action="store_true")
@@ -801,7 +880,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto_predictive_ingest", action="store_true", help="Shift from pretraining to 1-pass predictive token ingestion once fluent")
     p.add_argument("--fluency_ppl_threshold", type=float, default=25.0, help="Holdout eval PPL threshold triggering predictive ingestion")
     p.add_argument("--predictive_ingest_start_step", type=int, default=None, help="Optional explicit step to trigger predictive ingestion")
-    p.add_argument("--predictive_surprise_threshold", type=float, default=0.12, help="Surprise threshold above which predictive ingestion runs selective backprop")
+    p.add_argument("--predictive_surprise_threshold", type=float, default=0.12, help="Max/fixed surprise threshold for selective backprop during predictive ingestion")
+    p.add_argument(
+        "--predictive_surprise_mode",
+        type=str,
+        default="adaptive",
+        choices=("adaptive", "fixed"),
+        help="Use adaptive EMA z-score surprise threshold (capped by --predictive_surprise_threshold) or fixed threshold",
+    )
+    p.add_argument(
+        "--predictive_surprise_zscore",
+        type=float,
+        default=1.0,
+        help="EMA standard-deviation z-score multiplier for adaptive predictive-ingestion backprop gating",
+    )
+    p.add_argument(
+        "--predictive_surprise_min_samples",
+        type=int,
+        default=16,
+        help="Minimum FineWeb surprise observations before adaptive EMA threshold activates",
+    )
     p.add_argument("--predictive_memory_alpha", type=float, default=0.12, help="Residual fusion scale during predictive ingestion")
     p.add_argument("--predictive_memory_dir", type=Path, default=None, help="Directory for persistent HashEngramMemory + cartridge during predictive ingestion")
     p.add_argument("--predictive_plastic_only", action="store_true", help="During selective high-surprise backprop, update only plastic experts")
@@ -923,12 +1021,22 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         eff_ckpt_mode = _resolve_grad_checkpoint_mode(args.grad_checkpoint_mode, args.no_grad_checkpoint, device)
+        stage_on_cpu = bool(args.streaming and device.type == "cuda")
+        if stage_on_cpu and eff_ckpt_mode != "none":
+            eff_ckpt_mode = "none"
+            logger.log(
+                "[Streaming] Forcing grad_checkpoint_mode=none (LayerStreamingEngine virtualizes activations; PyTorch checkpoint.unpack_hook conflicts with streaming bwd_pre_hook)."
+            )
         _caps, eff_prec, use_fp4, use_fp8, precision_ctx_fn, prec_desc = _resolve_precision_and_context(
             args.precision, device, logger
         )
 
         tokenizer = load_tokenizer(args.tokenizer_path)
         vocab_size = int(tokenizer.get_vocab_size())
+        dyn_tok: Optional[DynamicTokenizer] = None
+        if args.dynamic_vocab_rules is not None:
+            dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tokenizer)
+
         sep_token_id = tokenizer.token_to_id("[SEP]")
         if sep_token_id is None:
             sep_token_id = getattr(tokenizer, "eos_token_id", None)
@@ -938,27 +1046,109 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         sources = [Path(s.strip()) for s in args.fineweb_sources.split(",") if s.strip()]
         fineweb_bin = ensure_fineweb_memmap(args.fineweb_bin, sources, tokenizer, sep_token_id, logger)
         fineweb_sampler = FineWebMemmapSampler(fineweb_bin, args.seq_len, seed=args.seed)
-        prog_sampler = ProgrammaticBatchSampler(tokenizer, sep_token_id, args.seq_len, seed=args.seed + 11)
+        prog_sampler = ProgrammaticBatchSampler(
+            tokenizer,
+            sep_token_id,
+            args.seq_len,
+            seed=args.seed + 11,
+            dynamic_tokenizer=dyn_tok,
+        )
+
+        start_step = 0
+        tokens_seen = 0
+        best_eval_loss = float("inf")
+        sleep_cycles = 0
+        last_eval: dict[str, float] = {}
+        last_sample = ""
+        training_mode = "pretrain"
+        fluency_triggered_step: Optional[int] = None
+        ingested_tokens_no_grad = 0
+        predictive_skipped_micros = 0
+        predictive_bwd_micros = 0
+        surp_ema = 0.0
+        surp_var = 0.0
+        surp_count = 0
+
+        latest_path = ckpt_dir / "latest.pt"
+        resume_ckpt: Optional[dict[str, Any]] = None
+        init_ckpt: Optional[dict[str, Any]] = None
+        init_vocab_size = vocab_size
+        if args.auto_resume and latest_path.is_file():
+            logger.log(f"Resuming from {latest_path} ...")
+            resume_ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
+            init_vocab_size = int((resume_ckpt.get("model_config") or {}).get("vocab_size", vocab_size))
+        elif args.init_from is not None:
+            init_path = Path(args.init_from)
+            if not init_path.is_file():
+                raise FileNotFoundError(f"--init_from checkpoint not found: {init_path}")
+            logger.log(f"Warm-starting model weights from {init_path} ...")
+            init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
+            init_vocab_size = int((init_ckpt.get("model_config") or {}).get("vocab_size", vocab_size))
 
         model, model_cfg = build_junkie_v2_from_preset(
             args.preset,
-            vocab_size=vocab_size,
+            vocab_size=init_vocab_size,
             device=device,
             grad_checkpoint_mode=eff_ckpt_mode,
             use_fp4=use_fp4,
             use_fp8=use_fp8,
+            init_on_cpu=stage_on_cpu,
         )
+
+        if resume_ckpt is not None:
+            adapted_sd = adapt_state_dict_for_model(resume_ckpt["model_state_dict"], model)
+            model.load_state_dict(adapted_sd, strict=True)
+            del adapted_sd
+            start_step = int(resume_ckpt.get("step", 0))
+            tokens_seen = int(resume_ckpt.get("tokens_seen", 0))
+            best_eval_loss = float(resume_ckpt.get("best_eval_loss", float("inf")))
+            sleep_cycles = int(resume_ckpt.get("sleep_cycles", 0))
+            training_mode = str(resume_ckpt.get("training_mode", "pretrain"))
+            fluency_triggered_step = resume_ckpt.get("fluency_triggered_step")
+            ingested_tokens_no_grad = int(resume_ckpt.get("ingested_tokens_no_grad", 0))
+            predictive_skipped_micros = int(resume_ckpt.get("predictive_skipped_micros", 0))
+            predictive_bwd_micros = int(resume_ckpt.get("predictive_bwd_micros", 0))
+            surp_ema = float(resume_ckpt.get("surp_ema", 0.0))
+            surp_var = float(resume_ckpt.get("surp_var", 0.0))
+            surp_count = int(resume_ckpt.get("surp_count", 0))
+            if "py_rng" in resume_ckpt:
+                random.setstate(resume_ckpt["py_rng"])
+            if "np_rng" in resume_ckpt:
+                np_state = resume_ckpt["np_rng"]
+                if isinstance(np_state, (list, tuple)) and len(np_state) == 5 and isinstance(np_state[1], list):
+                    np_state = (np_state[0], np.asarray(np_state[1], dtype=np.uint32), np_state[2], np_state[3], np_state[4])
+                np.random.set_state(np_state)
+        elif init_ckpt is not None:
+            adapted_sd = adapt_state_dict_for_model(init_ckpt["model_state_dict"], model)
+            model.load_state_dict(adapted_sd, strict=True)
+            tokens_seen = int(init_ckpt.get("tokens_seen", 0))
+            del adapted_sd, init_ckpt
+            gc.collect()
+            _trim_host_heap()
+
+        if dyn_tok is not None and model.vocab_size < dyn_tok.vocab_size:
+            base_v = model.vocab_size
+            model.extend_vocabulary_for_tokenizer(dyn_tok)
+            logger.log(f"[DynamicTokenizer] Extended vocabulary {base_v} -> {model.vocab_size} from {args.dynamic_vocab_rules}")
+        elif dyn_tok is not None:
+            logger.log(f"[DynamicTokenizer] Active frozen vocabulary size={model.vocab_size} from {args.dynamic_vocab_rules}")
+        vocab_size = int(model.vocab_size)
         tot_p, act_p = model.compute_exact_params()
 
-        streaming_engine = None
-        if args.streaming and device.type == "cuda":
-            streaming_engine = enable_layer_streaming(
-                model,
-                device=device,
-                chunk_size=max(1, int(args.streaming_chunk_size)),
-                fp8_weights=bool(args.streaming_fp8_weights or use_fp8),
-                layers_path="loop_core",
-            )
+        if stage_on_cpu:
+            for child_name, child_mod in model.named_children():
+                if child_name != "loop_core":
+                    child_mod.to(device)
+            for p_name, param in list(model.named_parameters(recurse=False)):
+                setattr(
+                    model,
+                    p_name,
+                    torch.nn.Parameter(param.detach().to(device), requires_grad=param.requires_grad),
+                )
+            for b_name, buf in list(model.named_buffers(recurse=False)):
+                model.register_buffer(b_name, buf.to(device))
+            gc.collect()
+            _trim_host_heap()
 
         compiled_loop = False
         if args.compile and hasattr(torch, "compile"):
@@ -984,43 +1174,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         )
         replay_buffer = VerifiedReplayBuffer(ckpt_dir / "replay_buffer.sqlite")
 
-        start_step = 0
-        tokens_seen = 0
-        best_eval_loss = float("inf")
-        sleep_cycles = 0
-        last_eval: dict[str, float] = {}
-        last_sample = ""
-        training_mode = "pretrain"
-        fluency_triggered_step: Optional[int] = None
-        ingested_tokens_no_grad = 0
-        predictive_skipped_micros = 0
-        predictive_bwd_micros = 0
-
-        latest_path = ckpt_dir / "latest.pt"
-        if args.auto_resume and latest_path.is_file():
-            logger.log(f"Resuming from {latest_path} ...")
-            ckpt = torch.load(latest_path, map_location="cpu", weights_only=False)
-            adapted_sd = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
-            model.load_state_dict(adapted_sd, strict=True)
-            if "optimizer_state_dict" in ckpt:
+        if resume_ckpt is not None:
+            if "optimizer_state_dict" in resume_ckpt:
                 try:
-                    optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+                    optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
                 except Exception as exc:
                     logger.log(f"[WARN] Fresh optimizer state (parameter layout/precision changed on resume: {exc})")
-            start_step = int(ckpt.get("step", 0))
-            tokens_seen = int(ckpt.get("tokens_seen", 0))
-            best_eval_loss = float(ckpt.get("best_eval_loss", float("inf")))
-            sleep_cycles = int(ckpt.get("sleep_cycles", 0))
-            training_mode = str(ckpt.get("training_mode", "pretrain"))
-            fluency_triggered_step = ckpt.get("fluency_triggered_step")
-            ingested_tokens_no_grad = int(ckpt.get("ingested_tokens_no_grad", 0))
-            predictive_skipped_micros = int(ckpt.get("predictive_skipped_micros", 0))
-            predictive_bwd_micros = int(ckpt.get("predictive_bwd_micros", 0))
-            if "py_rng" in ckpt:
-                random.setstate(ckpt["py_rng"])
-            if "np_rng" in ckpt:
-                np.random.set_state(ckpt["np_rng"])
-            del ckpt, adapted_sd
+            del resume_ckpt
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -1029,21 +1189,26 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 f"Resumed cleanly at step={start_step}/{args.total_steps}, tokens_seen={tokens_seen:,}, best_eval_loss={best_eval_loss:.4f}, mode={training_mode}"
             )
         elif args.init_from is not None:
-            init_path = Path(args.init_from)
-            if not init_path.is_file():
-                raise FileNotFoundError(f"--init_from checkpoint not found: {init_path}")
-            logger.log(f"Warm-starting model weights from {init_path} ...")
-            init_ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
-            adapted_sd = adapt_state_dict_for_model(init_ckpt["model_state_dict"], model)
-            model.load_state_dict(adapted_sd, strict=True)
-            tokens_seen = int(init_ckpt.get("tokens_seen", 0))
-            del init_ckpt, adapted_sd
             gc.collect()
             if device.type == "cuda":
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats(device)
             logger.log(
-                f"Warm-started cleanly from {init_path} (prior tokens_seen={tokens_seen:,}, fresh optimizer at step=0)"
+                f"Warm-started cleanly from {args.init_from} (prior tokens_seen={tokens_seen:,}, fresh optimizer at step=0)"
+            )
+
+        streaming_engine = None
+        if args.streaming and device.type == "cuda":
+            streaming_engine = enable_layer_streaming(
+                model,
+                device=device,
+                chunk_size=max(1, int(args.streaming_chunk_size)),
+                pin_memory=bool(args.streaming_pin_memory),
+                fp8_weights=bool(args.streaming_fp8_weights or use_fp8),
+                resident_gpu_layers=max(0, int(args.streaming_resident_layers)),
+                capture_forward_snapshots=bool(args.streaming_capture_forward_snapshots),
+                optimizer=optimizer,
+                layers_path="loop_core",
             )
 
         mem_dir = Path(args.predictive_memory_dir) if args.predictive_memory_dir is not None else (ckpt_dir / "memory_pack")
@@ -1082,8 +1247,31 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             f"[Acceleration Stack] Precision={eff_prec} ({prec_desc}) | ChunkedCE={bool(args.use_chunked_ce)} | "
             f"GradCkpt={eff_ckpt_mode} | TriangularCore={bool(args.use_triangular_core)} | Muon=True | "
             f"Streaming={streaming_engine is not None} | Compile={compiled_loop} | "
-            f"AutoPredictiveIngest={bool(args.auto_predictive_ingest)} (ppl<={args.fluency_ppl_threshold:.1f}, surp_thr={args.predictive_surprise_threshold:.2f})"
+            f"AutoPredictiveIngest={bool(args.auto_predictive_ingest)} "
+            f"(ppl<={args.fluency_ppl_threshold:.1f}, mode={args.predictive_surprise_mode}, "
+            f"surp_thr={args.predictive_surprise_threshold:.2f}, z={args.predictive_surprise_zscore:.2f})"
         )
+
+        def _update_surprise_stats(val: float) -> None:
+            nonlocal surp_ema, surp_var, surp_count
+            if not math.isfinite(val):
+                return
+            if surp_count == 0:
+                surp_ema = float(val)
+                surp_var = 0.0
+            else:
+                decay = 0.05
+                diff = float(val) - surp_ema
+                surp_ema = (1.0 - decay) * surp_ema + decay * float(val)
+                surp_var = (1.0 - decay) * (surp_var + decay * diff * diff)
+            surp_count += 1
+
+        def _effective_surprise_threshold() -> float:
+            fixed_thr = float(args.predictive_surprise_threshold)
+            if str(args.predictive_surprise_mode) == "adaptive" and surp_count >= int(args.predictive_surprise_min_samples):
+                std = max(1e-4, math.sqrt(max(0.0, surp_var)))
+                return min(fixed_thr, surp_ema + float(args.predictive_surprise_zscore) * std)
+            return fixed_thr
 
         loop_rng = random.Random(args.seed + start_step)
         mix_rng = random.Random(args.seed + 99 + start_step)
@@ -1094,6 +1282,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         step = start_step
 
         def _save_ckpt(path: Path, cur_step: int) -> None:
+            np_st = np.random.get_state()
+            safe_np_rng = (str(np_st[0]), np_st[1].tolist(), int(np_st[2]), int(np_st[3]), float(np_st[4]))
             payload = {
                 "step": cur_step,
                 "tokens_seen": tokens_seen,
@@ -1104,12 +1294,19 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "ingested_tokens_no_grad": ingested_tokens_no_grad,
                 "predictive_skipped_micros": predictive_skipped_micros,
                 "predictive_bwd_micros": predictive_bwd_micros,
+                "surp_ema": surp_ema,
+                "surp_var": surp_var,
+                "surp_count": surp_count,
                 "preset": args.preset,
                 "model_config": model_cfg,
-                "model_state_dict": model.state_dict(),
+                "model_state_dict": (
+                    {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                    if streaming_engine is not None
+                    else model.state_dict()
+                ),
                 "optimizer_state_dict": optimizer.state_dict(),
                 "py_rng": random.getstate(),
-                "np_rng": np.random.get_state(),
+                "np_rng": safe_np_rng,
                 "saved_at": _now_iso(),
             }
             _atomic_torch_save(payload, path)
@@ -1135,7 +1332,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             step_t0 = time.perf_counter()
             current_lr = _cosine_lr(step, args.total_steps, args.lr, args.warmup_steps)
             optimizer.set_lr(current_lr)
-            optimizer.zero_grad()
+            if streaming_engine is not None:
+                streaming_engine.zero_grad()
+            else:
+                optimizer.zero_grad()
 
             progress_frac = float(step) / max(1.0, float(args.total_steps))
             prog_diff = 1 if progress_frac < 0.25 else (2 if progress_frac < 0.55 else (3 if progress_frac < 0.80 else 4))
@@ -1182,7 +1382,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     if memory_cartridge is not None:
                         memory_cartridge.tokens_ingested += int(x.numel())
                     probe_surp = float(probe_out.mean_surprise)
-                    if probe_surp < float(args.predictive_surprise_threshold):
+                    eff_surp_thr = _effective_surprise_threshold()
+                    _update_surprise_stats(probe_surp)
+                    if probe_surp < eff_surp_thr:
                         p_ce = float(probe_out.lm_loss.detach().item()) if probe_out.lm_loss is not None else 0.0
                         p_jev = float(probe_out.jev_loss.detach().item()) if probe_out.jev_loss is not None else 0.0
                         if not (math.isfinite(p_ce) and math.isfinite(p_jev)):
@@ -1209,7 +1411,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             num_loops=num_loops,
                             adaptive_halt=False,
                             return_dict=True,
-                            update_stats=True,
+                            update_stats=(_micro == max(1, args.grad_accum_steps) - 1),
                             compute_jev_loss=True,
                             surprise_bonus=0.10 if use_prog else 0.0,
                             targets=y,
@@ -1238,6 +1440,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
                 if use_mem_bwd:
                     predictive_bwd_micros += 1
+                elif not use_prog:
+                    _update_surprise_stats(float(out.mean_surprise))
                 accum_ce += float(ce_loss.detach().item())
                 accum_jev += float(jev_loss.detach().item())
                 accum_surp += float(out.mean_surprise)
@@ -1247,19 +1451,28 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 step_tokens += int(x.numel())
 
             if aborted_nonfinite or (valid_micros == 0 and skipped_this_step == 0):
-                optimizer.zero_grad()
+                if streaming_engine is not None:
+                    streaming_engine.zero_grad()
+                else:
+                    optimizer.zero_grad()
                 logger.log(f"[WARN] Non-finite loss encountered at step {step}; skipped update.")
                 continue
 
             if valid_micros > 0:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
-                if not math.isfinite(grad_norm):
-                    optimizer.zero_grad()
-                    logger.log(f"[WARN] Non-finite grad_norm={grad_norm} at step {step}; skipped update.")
-                    continue
                 mean_surp = accum_surp / max(1, telemetry_micros)
-                optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
-                optimizer.step()
+                if streaming_engine is not None:
+                    optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
+                    streaming_engine.step_streaming_optimizer(optimizer, grad_clip=1.0)
+                    _trim_host_heap()
+                    grad_norm = 0.0
+                else:
+                    grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+                    if not math.isfinite(grad_norm):
+                        optimizer.zero_grad()
+                        logger.log(f"[WARN] Non-finite grad_norm={grad_norm} at step {step}; skipped update.")
+                        continue
+                    optimizer.set_surprise_level(min(1.0, max(0.0, mean_surp)))
+                    optimizer.step()
             else:
                 grad_norm = 0.0
                 mean_surp = accum_surp / max(1, telemetry_micros)
@@ -1317,25 +1530,28 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     )
 
             if args.sleep_every > 0 and step % args.sleep_every == 0:
-                if engram_memory is not None and training_mode == "predictive_ingestion":
-                    engram_memory.export_for_sleep_consolidation(replay_buffer, tokenizer=tokenizer, min_recalls=1)
-                run_sleep_cycle(
-                    step=step,
-                    model=model,
-                    optimizer=optimizer,
-                    replay_buffer=replay_buffer,
-                    fineweb_sampler=fineweb_sampler,
-                    prog_sampler=prog_sampler,
-                    tokenizer=tokenizer,
-                    device=device,
-                    vocab_size=vocab_size,
-                    current_lr=current_lr,
-                    total_steps=args.total_steps,
-                    sleep_steps=args.sleep_steps,
-                    sleep_batch_size=args.sleep_batch_size,
-                    logger=logger,
-                )
-                sleep_cycles += 1
+                if streaming_engine is not None:
+                    logger.log(f"[Sleep @ step {step}] Skipping inline sleep under LayerStreamingEngine (run offline sleep consolidation)")
+                else:
+                    if engram_memory is not None and training_mode == "predictive_ingestion":
+                        engram_memory.export_for_sleep_consolidation(replay_buffer, tokenizer=tokenizer, min_recalls=1)
+                    run_sleep_cycle(
+                        step=step,
+                        model=model,
+                        optimizer=optimizer,
+                        replay_buffer=replay_buffer,
+                        fineweb_sampler=fineweb_sampler,
+                        prog_sampler=prog_sampler,
+                        tokenizer=tokenizer,
+                        device=device,
+                        vocab_size=vocab_size,
+                        current_lr=current_lr,
+                        total_steps=args.total_steps,
+                        sleep_steps=args.sleep_steps,
+                        sleep_batch_size=args.sleep_batch_size,
+                        logger=logger,
+                    )
+                    sleep_cycles += 1
 
             if args.save_every > 0 and (step % args.save_every == 0 or step == args.total_steps):
                 _save_ckpt(latest_path, step)
@@ -1360,9 +1576,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 "episodic_count": int(mem_stats.get("num_episodic", 0)),
                 "predictive_skipped_micros": predictive_skipped_micros,
                 "predictive_bwd_micros": predictive_bwd_micros,
+                "surp_ema": surp_ema,
+                "surp_var": surp_var,
+                "surp_count": surp_count,
                 "lm_loss": round(mean_ce, 4),
                 "jev_loss": round(mean_jev, 4),
                 "mean_surprise": round(mean_surp, 5),
+                "eff_surprise_threshold": round(_effective_surprise_threshold(), 5),
                 "final_delta": round(mean_delta, 5),
                 "grad_norm": round(grad_norm, 4),
                 "lr": round(current_lr, 8),

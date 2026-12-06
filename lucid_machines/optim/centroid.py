@@ -17,7 +17,7 @@ except ImportError:
     AdamW8bit = None
 
 
-from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_, bf16_stochastic_round_update_batch_
+from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_batch_
 from lucid_machines.ops.centroid_steer import (
     batched_qr,
     polar_stiefel_retraction,
@@ -2400,7 +2400,18 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     f"Projection shape mismatch: saved {saved['projection'].shape}, expected {expected_shape}"
                 )
         if self.base_optimizer is not None and state_dict.get("base_optimizer") is not None:
-            self.base_optimizer.load_state_dict(state_dict["base_optimizer"])
+            saved_base = state_dict["base_optimizer"]
+            saved_states = saved_base.get("state", {}) if isinstance(saved_base, dict) else {}
+            first_st = next(iter(saved_states.values()), {}) if saved_states else {}
+            is_8bit_cur = type(self.base_optimizer).__name__.endswith("8bit")
+            has_8bit_saved = "state1" in first_st
+            has_fp_saved = "exp_avg" in first_st
+            if (is_8bit_cur and has_fp_saved and not has_8bit_saved) or (
+                not is_8bit_cur and has_8bit_saved and not has_fp_saved
+            ):
+                self.base_optimizer.state.clear()
+            else:
+                self.base_optimizer.load_state_dict(saved_base)
         if self.muon_optimizer is not None and state_dict.get("muon_optimizer") is not None:
             self.muon_optimizer.load_state_dict(state_dict["muon_optimizer"])
         self.step_count = state_dict.get("step_count", 0)

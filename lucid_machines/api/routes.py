@@ -704,9 +704,20 @@ if HAS_FASTAPI:
 
     def _infer_project_for_checkpoint(filename: str, size_mb: float, step: Optional[int]) -> str:
         """Intelligently map an unassigned checkpoint to a logical project cohort."""
+        low_fn = str(filename).replace("\\", "/").lower()
+        if "junkie_v2_1.5b" in low_fn:
+            return "Junkie-V2-1.5B · Upcycled Looped MoE"
+        if "junkie_v2_500m_evolved" in low_fn:
+            return "Junkie-V2-500M · Evolved + Calibrated"
+        if "junkie_v2_500m" in low_fn:
+            return "Junkie-V2-500M · Blackwell SM120"
+        if "/" in low_fn:
+            parent_dir = low_fn.split("/", 1)[0].strip()
+            if parent_dir:
+                return parent_dir.replace("_", "-").title()
         if filename.startswith("triune_step_"):
             return "Lucid Machines CLI Training Runs"
-        if "finetun" in filename.lower() or "adapter" in filename.lower():
+        if "finetun" in low_fn or "adapter" in low_fn:
             return "LoRA & Fine-Tuned Adapters"
         if step is not None:
             if step >= 29000 or size_mb >= 700:
@@ -998,10 +1009,14 @@ if HAS_FASTAPI:
                 return
 
             # Cross-check against latest checkpoint on disk
+            from lucid_machines.cli import iter_checkpoint_files
+
             ckpt_dir = Path("checkpoints")
-            if ckpt_dir.is_dir():
-                ckpts = sorted(ckpt_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True)
-                if ckpts and not self.active_checkpoint:
+            ckpts = iter_checkpoint_files(("checkpoints", "checkpoints_full"))
+            if ckpts and not self.active_checkpoint:
+                try:
+                    self.active_checkpoint = str(ckpts[0].relative_to(ckpt_dir)).replace("\\", "/")
+                except Exception:
                     self.active_checkpoint = ckpts[0].name
 
             self.total_tokens_trained = restored
@@ -1011,9 +1026,16 @@ if HAS_FASTAPI:
             # Auto-restore active checkpoint weights on startup (single-pass load without duplicate CPU copies)
             if HAS_TORCH and ckpt_dir.is_dir():
                 target_ckpt = None
-                if self.active_checkpoint and (ckpt_dir / self.active_checkpoint).is_file():
-                    target_ckpt = ckpt_dir / self.active_checkpoint
-                elif ckpts:
+                if self.active_checkpoint:
+                    for cand_p in (
+                        Path(self.active_checkpoint),
+                        ckpt_dir / self.active_checkpoint,
+                        Path("checkpoints_full") / self.active_checkpoint,
+                    ):
+                        if cand_p.is_file():
+                            target_ckpt = cand_p
+                            break
+                if target_ckpt is None and ckpts:
                     target_ckpt = ckpts[0]
 
                 if target_ckpt is not None:
@@ -1430,6 +1452,12 @@ if HAS_FASTAPI:
             if getattr(getattr(self, "tokenizer", None), "hf", None) is not None:
                 self.tokenizer = None
             self._detach_prev_streaming_engine()
+            from lucid_machines.inference import (
+                build_junkie_v2_from_checkpoint,
+                is_junkie_v2_checkpoint,
+                safe_torch_load,
+            )
+
             p = Path(checkpoint_path).resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
@@ -1438,9 +1466,62 @@ if HAS_FASTAPI:
 
                 checkpoint = load_file(str(p), device="cpu")
             else:
-                checkpoint = torch.load(p, map_location="cpu", weights_only=True)
+                checkpoint = safe_torch_load(p)
             if not isinstance(checkpoint, dict):
                 raise ValueError("Checkpoint contents must be a state dictionary or a checkpoint mapping.")
+
+            if is_junkie_v2_checkpoint(checkpoint):
+                self.model = build_junkie_v2_from_checkpoint(
+                    checkpoint,
+                    vocab_size_fallback=32000,
+                    device=self.device,
+                )
+                cfg_dict = dict(checkpoint.get("model_config") or {})
+                self.active_model_id = str(checkpoint.get("preset") or cfg_dict.get("model_name") or "junkie-v2")
+                self.architecture_spec = {
+                    **cfg_dict,
+                    "num_layers": int(cfg_dict.get("num_prelude_layers", 2))
+                    + int(cfg_dict.get("num_loop_layers", 5))
+                    + int(cfg_dict.get("num_coda_layers", 2)),
+                    "precision": "bf16" if self.device.type == "cuda" else "fp32",
+                    "name": str(cfg_dict.get("name") or self.active_model_id),
+                }
+                ckpt_root = Path("checkpoints").resolve()
+                try:
+                    self.active_checkpoint = str(p.relative_to(ckpt_root)).replace("\\", "/")
+                except Exception:
+                    self.active_checkpoint = p.name
+                self.weights_loaded = True
+                self.explicit_architecture_active = False
+                self.active_runtime = "pytorch"
+                self.ollama_model_tag = None
+                self.inference_warmup_status = "ready"
+                self.inference_warmup_error = None
+                self.step = int(checkpoint.get("step", 0) or 0)
+                self.total_tokens_trained = int(checkpoint.get("tokens_seen", 0) or 0)
+                self.tokens_trained = self.total_tokens_trained
+                self.optimizer = None
+                saved_loss = float(
+                    checkpoint.get("best_eval_loss") or checkpoint.get("eval_loss") or checkpoint.get("loss") or 0.0
+                )
+                self.history = []
+                self.last_loss = saved_loss if saved_loss > 0 else None
+                self.last_exit_usage = None
+                if persist:
+                    self._save_persisted_session_state()
+                return {
+                    "checkpoint": self.active_checkpoint,
+                    "step": self.step,
+                    "tokens_trained": self.total_tokens_trained,
+                    "loss": self.last_loss,
+                    "exit_usage": None,
+                    "target_exit_distribution": self._get_target_exit_distribution(),
+                    "throughput": 0,
+                    "architecture": self.architecture_spec,
+                    "active_model": self.active_model_id,
+                    "weights_loaded": True,
+                    "runtime": "pytorch",
+                }
 
             model_id, arch_overrides = _checkpoint_architecture(checkpoint, self.architecture_spec)
             arch_overrides.update(
@@ -1989,20 +2070,18 @@ if HAS_FASTAPI:
                 return
             active_candidates: List[Path] = []
             if self.active_checkpoint:
-                active_candidates.extend(
-                    Path(folder) / Path(self.active_checkpoint).name for folder in ("checkpoints", "checkpoints_full")
-                )
+                active_candidates.append(Path(self.active_checkpoint))
+                for folder in ("checkpoints", "checkpoints_full"):
+                    active_candidates.append(Path(folder) / self.active_checkpoint)
+                    active_candidates.append(Path(folder) / Path(self.active_checkpoint).name)
             active_path = next((path for path in active_candidates if path.is_file()), None)
             if active_path is not None:
                 checkpoint_path = active_path
             else:
-                candidates = [
-                    path
-                    for folder in ("checkpoints", "checkpoints_full")
-                    for path in Path(folder).iterdir()
-                    if path.is_file() and path.suffix.lower() in {".pt", ".safetensors"}
-                ]
-                checkpoint_path = max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
+                from lucid_machines.cli import iter_checkpoint_files
+
+                candidates = iter_checkpoint_files(("checkpoints", "checkpoints_full"))
+                checkpoint_path = candidates[0] if candidates else None
             if checkpoint_path is not None:
                 try:
                     restored = self.load_model_checkpoint(checkpoint_path)
@@ -2679,15 +2758,14 @@ if HAS_FASTAPI:
             self.lazy_init_model()
             if not self.weights_loaded and not getattr(self, "explicit_architecture_active", False):
                 # Auto-check if a compatible checkpoint exists in checkpoints/
-                ckpt_dir = Path("checkpoints")
-                if ckpt_dir.is_dir():
-                    ckpts = sorted(ckpt_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True)
-                    for c_path in ckpts:
-                        try:
-                            self.load_model_checkpoint(c_path, restore_optimizer=False)
-                            break
-                        except Exception:
-                            continue
+                from lucid_machines.cli import iter_checkpoint_files
+
+                for c_path in iter_checkpoint_files(("checkpoints", "checkpoints_full")):
+                    try:
+                        self.load_model_checkpoint(c_path, restore_optimizer=False)
+                        break
+                    except Exception:
+                        continue
             self.model.eval()
 
             self.load_tokenizer()
@@ -2705,6 +2783,7 @@ if HAS_FASTAPI:
                 pad_id = self.pad_token_id
 
             is_triune_model = bool(hasattr(self.model, "init_cache") or getattr(self.model, "_is_triune", False))
+            is_junkie_v2 = bool(getattr(self.model, "_is_junkie_v2", False))
             neuron_snapshot: Dict[str, Any] = {}
             scope = None
             if is_triune_model:
@@ -2721,7 +2800,9 @@ if HAS_FASTAPI:
             if gen_dev is None:
                 gen_dev = self.device
             autocast_ctx = (
-                self.model_autocast() if (gen_dev.type == "cuda" and is_triune_model) else contextlib.nullcontext()
+                self.model_autocast()
+                if (gen_dev.type == "cuda" and (is_triune_model or is_junkie_v2))
+                else contextlib.nullcontext()
             )
 
             if speculative and is_triune_model:
@@ -7093,72 +7174,75 @@ if HAS_FASTAPI:
         known_projects = {p.get("name") for p in reg.get("projects", []) if isinstance(p, dict) and p.get("name")}
         registry_dirty = False
 
-        for cdir in ("checkpoints", "checkpoints_full"):
-            p = Path(cdir)
-            if p.is_dir():
-                for f in p.glob("*.pt"):
-                    try:
-                        stat = f.stat()
-                        size_mb = round(stat.st_size / (1024 * 1024), 2)
-                        size_formatted = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
-                        mtime_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        from lucid_machines.cli import iter_checkpoint_files
 
-                        step_match = re.search(r"step_(\d+)", f.name)
-                        step_num = int(step_match.group(1)) if step_match else None
+        for f in iter_checkpoint_files(("checkpoints", "checkpoints_full")):
+            try:
+                f_str = str(f).replace("\\", "/")
+                cdir = "checkpoints_full" if f_str.startswith("checkpoints_full/") else "checkpoints"
+                rel_name = str(f.relative_to(Path(cdir))).replace("\\", "/")
+                stat = f.stat()
+                size_mb = round(stat.st_size / (1024 * 1024), 2)
+                size_formatted = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
+                mtime_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
 
-                        tokens_num = None
-                        tokens_formatted = "—"
-                        if step_num is not None:
-                            eff_tokens = (
-                                1024  # Standard Triune training invariant: 4 batch * 64 seq * 4 accum = 1024 tok/step
-                            )
-                            if pytorch_state.active_checkpoint == f.name and pytorch_state.total_tokens_trained > 0:
-                                tokens_num = pytorch_state.total_tokens_trained
-                            else:
-                                tokens_num = step_num * eff_tokens
+                step_match = re.search(r"step_(\d+)", f.name)
+                step_num = int(step_match.group(1)) if step_match else None
 
-                            if tokens_num >= 1_000_000_000:
-                                tokens_formatted = f"{tokens_num / 1_000_000_000:.2f}B tok"
-                            elif tokens_num >= 1_000_000:
-                                tokens_formatted = f"{tokens_num / 1_000_000:.2f}M tok"
-                            elif tokens_num >= 1_000:
-                                tokens_formatted = f"{tokens_num / 1_000:.1f}k tok"
-                            else:
-                                tokens_formatted = f"{tokens_num:,} tok"
+                tokens_num = None
+                tokens_formatted = "—"
+                if step_num is not None:
+                    eff_tokens = 8192 if "junkie_v2" in rel_name else 1024
+                    if pytorch_state.active_checkpoint in {rel_name, f.name} and pytorch_state.total_tokens_trained > 0:
+                        tokens_num = pytorch_state.total_tokens_trained
+                    else:
+                        tokens_num = step_num * eff_tokens
 
-                        is_active = bool(pytorch_state.weights_loaded and pytorch_state.active_checkpoint == f.name)
+                    if tokens_num >= 1_000_000_000:
+                        tokens_formatted = f"{tokens_num / 1_000_000_000:.2f}B tok"
+                    elif tokens_num >= 1_000_000:
+                        tokens_formatted = f"{tokens_num / 1_000_000:.2f}M tok"
+                    elif tokens_num >= 1_000:
+                        tokens_formatted = f"{tokens_num / 1_000:.1f}k tok"
+                    else:
+                        tokens_formatted = f"{tokens_num:,} tok"
 
-                        # Project clubbing
-                        proj_name = assignments.get(f.name)
-                        if not proj_name:
-                            proj_name = _infer_project_for_checkpoint(f.name, size_mb, step_num)
-                            assignments[f.name] = proj_name
-                            registry_dirty = True
-                        if proj_name not in known_projects:
-                            reg.setdefault("projects", []).append(
-                                {"name": proj_name, "description": "Auto-inferred cohort"}
-                            )
-                            known_projects.add(proj_name)
-                            registry_dirty = True
+                is_active = bool(
+                    pytorch_state.weights_loaded
+                    and pytorch_state.active_checkpoint in {rel_name, f.name, f_str}
+                )
 
-                        ckpts.append(
-                            {
-                                "id": f"{cdir}/{f.name}",
-                                "filename": f.name,
-                                "folder": cdir,
-                                "path": str(f).replace("\\", "/"),
-                                "size_mb": size_mb,
-                                "size_formatted": size_formatted,
-                                "step": step_num,
-                                "tokens": tokens_num,
-                                "tokens_formatted": tokens_formatted,
-                                "mtime": mtime_str,
-                                "is_active": is_active,
-                                "project": proj_name,
-                            }
-                        )
-                    except Exception:
-                        pass
+                # Project clubbing
+                proj_name = assignments.get(rel_name) or assignments.get(f.name)
+                if not proj_name or proj_name == "Triune-Base · Adaptive CentroidSteer":
+                    proj_name = _infer_project_for_checkpoint(rel_name, size_mb, step_num)
+                    assignments[rel_name] = proj_name
+                    registry_dirty = True
+                if proj_name not in known_projects:
+                    reg.setdefault("projects", []).append(
+                        {"name": proj_name, "description": "Auto-inferred cohort"}
+                    )
+                    known_projects.add(proj_name)
+                    registry_dirty = True
+
+                ckpts.append(
+                    {
+                        "id": f"{cdir}/{rel_name}",
+                        "filename": rel_name,
+                        "folder": cdir,
+                        "path": f_str,
+                        "size_mb": size_mb,
+                        "size_formatted": size_formatted,
+                        "step": step_num,
+                        "tokens": tokens_num,
+                        "tokens_formatted": tokens_formatted,
+                        "mtime": mtime_str,
+                        "is_active": is_active,
+                        "project": proj_name,
+                    }
+                )
+            except Exception:
+                pass
 
         if registry_dirty:
             _save_projects_registry(reg)

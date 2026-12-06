@@ -427,19 +427,39 @@
 }
 .world-one {
   opacity: 1;
-  transform: translate3d(calc(var(--mouse-x, 0px) * -0.9), calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9), 0) scale(1.045);
+  transform: translate3d(
+      calc(var(--mouse-x, 0px) * -0.9),
+      calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9),
+      0
+    )
+    scale(1.045);
 }
 .world-two {
   opacity: 0;
-  transform: translate3d(calc(var(--mouse-x, 0px) * -0.9), calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9), 0) scale(1.07);
+  transform: translate3d(
+      calc(var(--mouse-x, 0px) * -0.9),
+      calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9),
+      0
+    )
+    scale(1.07);
 }
 .is-refracted .world-one {
   opacity: 0;
-  transform: translate3d(calc(var(--mouse-x, 0px) * -0.9), calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9), 0) scale(1.06);
+  transform: translate3d(
+      calc(var(--mouse-x, 0px) * -0.9),
+      calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9),
+      0
+    )
+    scale(1.06);
 }
 .is-refracted .world-two {
   opacity: 1;
-  transform: translate3d(calc(var(--mouse-x, 0px) * -0.9), calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9), 0) scale(1.03);
+  transform: translate3d(
+      calc(var(--mouse-x, 0px) * -0.9),
+      calc(var(--hero-parallax, 0px) + var(--mouse-y, 0px) * -0.9),
+      0
+    )
+    scale(1.03);
 }
 .hero-gate-hotspot {
   position: absolute;
@@ -475,7 +495,9 @@
   letter-spacing: 0.01em;
   opacity: 0;
   transform: translateY(6px);
-  transition: opacity 320ms ease, transform 320ms var(--ease-editorial);
+  transition:
+    opacity 320ms ease,
+    transform 320ms var(--ease-editorial);
 }
 .hero-gate-hotspot:hover > span,
 .hero-gate-hotspot:focus-visible > span {
@@ -521,11 +543,17 @@
   box-shadow: 3px 5px 22px rgb(79 36 30 / 10%);
   transform: translate3d(calc(var(--mouse-x, 0px) * 0.35), calc(var(--mouse-y, 0px) * 0.35), 0)
     perspective(800px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(-2deg);
-  transition: transform 280ms var(--ease-editorial), box-shadow 420ms var(--ease-editorial);
+  transition:
+    transform 280ms var(--ease-editorial),
+    box-shadow 420ms var(--ease-editorial);
   pointer-events: auto;
 }
 .hero-introduction:hover {
-  transform: translate3d(calc(var(--mouse-x, 0px) * 0.35), calc(var(--mouse-y, 0px) * 0.35 - 4px), 0)
+  transform: translate3d(
+      calc(var(--mouse-x, 0px) * 0.35),
+      calc(var(--mouse-y, 0px) * 0.35 - 4px),
+      0
+    )
     perspective(800px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(-0.8deg);
   box-shadow: 6px 14px 30px rgb(53 22 18 / 15%);
 }
@@ -575,7 +603,9 @@
   font-family: var(--serif);
   font-size: 16.5px;
   font-style: italic;
-  transition: color 600ms ease, text-shadow 600ms ease;
+  transition:
+    color 600ms ease,
+    text-shadow 600ms ease;
 }
 .is-refracted .hero-art-caption {
   color: #2f202a;
@@ -879,7 +909,9 @@
   color: #3d2e30;
   transform: translate3d(0, var(--parallax-y, 0px), 0) perspective(900px)
     rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(3deg);
-  transition: transform 280ms var(--ease-editorial), box-shadow 420ms var(--ease-editorial);
+  transition:
+    transform 280ms var(--ease-editorial),
+    box-shadow 420ms var(--ease-editorial);
 }
 .model-visual:hover {
   transform: translate3d(0, calc(var(--parallax-y, 0px) - 4px), 0) perspective(900px)
@@ -1093,7 +1125,9 @@
   color: #6b3423;
   box-shadow: 7px 11px 0 rgb(71 44 43 / 6%);
   transform: rotate(1.5deg);
-  transition: transform 400ms var(--ease-editorial), box-shadow 400ms var(--ease-editorial);
+  transition:
+    transform 400ms var(--ease-editorial),
+    box-shadow 400ms var(--ease-editorial);
 }
 .system-panel:hover {
   transform: rotate(0.4deg) translateY(-3px);
@@ -1349,7 +1383,10 @@
   font-size: 10px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 180ms ease, color 180ms ease, border-color 180ms ease;
+  transition:
+    background 180ms ease,
+    color 180ms ease,
+    border-color 180ms ease;
 }
 .evidence-mode-btn:hover {
   border-color: #3a2822;
@@ -1371,7 +1408,9 @@
 }
 .evidence-seg {
   height: 100%;
-  transition: width 380ms var(--ease-editorial), background 240ms ease;
+  transition:
+    width 380ms var(--ease-editorial),
+    background 240ms ease;
 }
 .evidence-seg.seg-weights {
   background: #4f3723;
@@ -1485,11 +1524,16 @@
   background: #decac5;
   color: #4f332e;
   box-shadow: 9px 10px 0 #e5d9c7;
-  transform: perspective(900px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(-2deg);
-  transition: background 500ms ease, transform 280ms var(--ease-editorial), box-shadow 420ms var(--ease-editorial);
+  transform: perspective(900px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg))
+    rotate(-2deg);
+  transition:
+    background 500ms ease,
+    transform 280ms var(--ease-editorial),
+    box-shadow 420ms var(--ease-editorial);
 }
 .research-plate:hover {
-  transform: perspective(900px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(-0.6deg) translateY(-3px);
+  transform: perspective(900px) rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg))
+    rotate(-0.6deg) translateY(-3px);
   box-shadow: 12px 15px 0 #e5d9c7;
 }
 .research-plate-stage {
@@ -1688,7 +1732,9 @@
   box-shadow: -17px 15px 0 #bba4b5;
   transform: translate3d(0, var(--parallax-y, 0px), 0) perspective(900px)
     rotateX(var(--tilt-rx, 0deg)) rotateY(var(--tilt-ry, 0deg)) rotate(-4deg);
-  transition: transform 280ms var(--ease-editorial), box-shadow 450ms var(--ease-editorial);
+  transition:
+    transform 280ms var(--ease-editorial),
+    box-shadow 450ms var(--ease-editorial);
 }
 .company-portal:hover {
   transform: translate3d(0, calc(var(--parallax-y, 0px) - 4px), 0) perspective(900px)
@@ -3257,7 +3303,10 @@
   font-family: var(--mono);
   font-size: 10.5px;
   font-weight: 600;
-  transition: background 180ms ease, color 180ms ease, border-color 180ms ease;
+  transition:
+    background 180ms ease,
+    color 180ms ease,
+    border-color 180ms ease;
 }
 .copy-cmd-btn:hover,
 .copy-bibtex-btn:hover {
@@ -3292,7 +3341,9 @@
   border: 1px solid var(--line);
   background: var(--paper);
   min-width: 0;
-  transition: transform 220ms var(--ease-editorial), border-color 220ms ease;
+  transition:
+    transform 220ms var(--ease-editorial),
+    border-color 220ms ease;
 }
 .release-checksum-item:hover {
   transform: translateY(-2px);
@@ -3324,7 +3375,9 @@
   flex-direction: column;
   gap: 12px;
   min-width: 0;
-  transition: transform 280ms var(--ease-editorial), box-shadow 280ms var(--ease-editorial);
+  transition:
+    transform 280ms var(--ease-editorial),
+    box-shadow 280ms var(--ease-editorial);
 }
 .paper-card:hover {
   transform: translateY(-3px);

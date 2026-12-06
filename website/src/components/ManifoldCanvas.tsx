@@ -272,7 +272,8 @@ function drawTriuneLattice(
     .sort((a, b) => b.proj.z - a.proj.z);
 
   for (const n of projNodes) {
-    const isAct = n.expert === activeRoute || (n.layerIdx === 1 && n.expert === (activeRoute + 1) % 4);
+    const isAct =
+      n.expert === activeRoute || (n.layerIdx === 1 && n.expert === (activeRoute + 1) % 4);
     ctx.beginPath();
     ctx.arc(n.proj.x, n.proj.y, (isAct ? 4.2 : 2.8) * n.proj.scale, 0, Math.PI * 2);
     ctx.fillStyle = isAct ? VERMILION : PAPER;
@@ -334,7 +335,13 @@ function drawLayerStreamingPipeline(
   const prefetchIdx = (activeIdx + 1) % 10;
 
   // Draw 10 host RAM layer slabs on the left (bounded yaw prevents crossing GPU box)
-  const slabBoxes: { idx: number; z: number; corners: Projected[]; isAct: boolean; isPref: boolean }[] = [];
+  const slabBoxes: {
+    idx: number;
+    z: number;
+    corners: Projected[];
+    isAct: boolean;
+    isPref: boolean;
+  }[] = [];
   for (let i = 0; i < 10; i++) {
     const y = 1.12 - i * 0.245;
     const isAct = i === activeIdx;
@@ -402,7 +409,11 @@ function drawLayerStreamingPipeline(
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.font = MONO_FONT;
-  ctx.fillText(`LAYER ${String(activeIdx).padStart(2, "0")} · COMPUTE`, gx + boxW * 0.5, gy + 14 + (boxH - 38) * 0.26);
+  ctx.fillText(
+    `LAYER ${String(activeIdx).padStart(2, "0")} · COMPUTE`,
+    gx + boxW * 0.5,
+    gy + 14 + (boxH - 38) * 0.26,
+  );
 
   ctx.save();
   ctx.setLineDash([4, 3]);
@@ -410,10 +421,21 @@ function drawLayerStreamingPipeline(
   ctx.strokeRect(gx + 12, gy + 24 + (boxH - 38) * 0.52, boxW - 24, (boxH - 38) * 0.48);
   ctx.restore();
   ctx.fillStyle = INK;
-  ctx.fillText(`LAYER ${String(prefetchIdx).padStart(2, "0")} · PREFETCH`, gx + boxW * 0.5, gy + 24 + (boxH - 38) * 0.76);
+  ctx.fillText(
+    `LAYER ${String(prefetchIdx).padStart(2, "0")} · PREFETCH`,
+    gx + boxW * 0.5,
+    gy + 24 + (boxH - 38) * 0.76,
+  );
 
   // Streaming DMA pulse bus between active RAM slab & GPU compute slot
-  const busStart = rotProject({ x: -0.18, y: 1.12 - activeIdx * 0.245, z: 0 }, yaw, pitch * 0.7, cx, cy, scale);
+  const busStart = rotProject(
+    { x: -0.18, y: 1.12 - activeIdx * 0.245, z: 0 },
+    yaw,
+    pitch * 0.7,
+    cx,
+    cy,
+    scale,
+  );
   const busEndX = gx;
   const busEndY = gy + 14 + (boxH - 38) * 0.26;
 
@@ -486,7 +508,14 @@ function drawStiefelManifold(
     ctx.beginPath();
     for (let s = 0; s <= 40; s++) {
       const th = (s / 40) * Math.PI * 2;
-      const p = rotProject({ x: Math.cos(th) * r, y, z: Math.sin(th) * r }, yaw, pitch, cx, cy, scale);
+      const p = rotProject(
+        { x: Math.cos(th) * r, y, z: Math.sin(th) * r },
+        yaw,
+        pitch,
+        cx,
+        cy,
+        scale,
+      );
       if (s === 0) ctx.moveTo(p.x, p.y);
       else ctx.lineTo(p.x, p.y);
     }
@@ -785,9 +814,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     obs?.observe(canvas);
 
     const resizeObs =
-      typeof ResizeObserver !== "undefined"
-        ? new ResizeObserver(() => resize())
-        : null;
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => resize()) : null;
     resizeObs?.observe(canvas);
 
     canvas.addEventListener("pointerdown", onDown);

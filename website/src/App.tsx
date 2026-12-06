@@ -158,7 +158,11 @@ function Symbol({ className = "" }: { className?: string }) {
   return (
     <svg viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
       <g className="symbol-lid">
-        <path d="M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z" stroke="currentColor" strokeWidth="1.5" />
+        <path
+          d="M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z"
+          stroke="currentColor"
+          strokeWidth="1.5"
+        />
         <path
           d="m8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4"
           stroke="currentColor"
@@ -362,7 +366,17 @@ export default function App() {
       items.push({ el, mode: "tilt", tx: 0, ty: 0, cx: 0, cy: 0, sx: 50, sy: 50, active: false });
     });
     document.querySelectorAll<HTMLElement>("[data-magnetic]").forEach((el) => {
-      items.push({ el, mode: "magnetic", tx: 0, ty: 0, cx: 0, cy: 0, sx: 50, sy: 50, active: false });
+      items.push({
+        el,
+        mode: "magnetic",
+        tx: 0,
+        ty: 0,
+        cx: 0,
+        cy: 0,
+        sx: 50,
+        sy: 50,
+        active: false,
+      });
     });
 
     const tick = () => {
@@ -614,9 +628,7 @@ export default function App() {
         Skip to content
       </a>
 
-      <header
-        className={`site-header${headerScrolled ? " is-scrolled" : ""}`}
-      >
+      <header className={`site-header${headerScrolled ? " is-scrolled" : ""}`}>
         <div className="header-inner">
           <Brand />
           <nav className="desktop-nav" aria-label="Main navigation">
@@ -671,10 +683,7 @@ export default function App() {
       </header>
 
       <main id="main">
-        <section
-          id="top"
-          className="hero-section is-entered"
-        >
+        <section id="top" className="hero-section is-entered">
           <div className="hero-overline page-gutter">
             <p>
               <span className="status-dot" /> Independent artificial intelligence research
@@ -710,7 +719,11 @@ export default function App() {
             <button
               type="button"
               className={`hero-gate-hotspot${refracted ? " is-sky-arch" : ""}`}
-              aria-label={refracted ? "Return through the stone arch to the desert" : "Step through the desert portal"}
+              aria-label={
+                refracted
+                  ? "Return through the stone arch to the desert"
+                  : "Step through the desert portal"
+              }
               onClick={toggleWorld}
             >
               <span>{refracted ? "Return to the desert" : "Step through portal"}</span>
@@ -768,11 +781,7 @@ export default function App() {
             </button>
             <span className="hero-art-caption">
               Surreal studies, no. {refracted ? "02" : "01"}{" "}
-              <button
-                type="button"
-                className="hero-gate-inline-trigger"
-                onClick={toggleWorld}
-              >
+              <button type="button" className="hero-gate-inline-trigger" onClick={toggleWorld}>
                 &middot; {refracted ? "Return to desert" : "Step through portal"}
               </button>
             </span>
@@ -780,9 +789,9 @@ export default function App() {
 
           <a className="announcement page-gutter" href="#junkie">
             <span className="announcement-label">
-              <span className="status-dot" /> In development
+              <span className="status-dot" /> Live 1.57B phase
             </span>
-            <span>Introducing Junkie, our upcoming frontier model.</span>
+            <span>Junkie v2: 500M hit 28.23 PPL on RTX 5070 — now upcycled to 1.57B.</span>
             <span className="announcement-action">
               Meet Junkie <Arrow />
             </span>
@@ -793,7 +802,7 @@ export default function App() {
           <div className="model-top page-gutter">
             <SectionLabel number="01">The next model</SectionLabel>
             <span className="model-status">
-              <i /> Research & development
+              <i /> 500M Verified · 1.57B Active
             </span>
           </div>
           <div className="model-gallery page-gutter">
@@ -811,8 +820,11 @@ export default function App() {
               </div>
               <div className="model-description">
                 <p>
-                  A frontier model in development. Informed by our work in efficient architectures,
-                  adaptive computation, and the infrastructure beneath intelligence.
+                  Looped Split-Plasticity MoE trained end-to-end on a single 8 GB RTX 5070 (SM120):
+                  500M hit 28.23 PPL (up to 5,158 tok/s), reached 96.26% Conformal CALM+JEV exit
+                  agreement (2.5 loops saved), improved via zero-forgetting self-mutation
+                  (anchor_delta=0.0), and compressed 2.035x into 248,295 Hash Engrams before
+                  upcycling to 1.57B (397.28M active).
                 </p>
                 <button
                   ref={modalTrigger}
@@ -1020,9 +1032,9 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  Version 1.0.0 publishes a portable Windows bundle, not an installer. Extract it
-                  to a user-writable folder, use the included launcher, and verify the SHA-256
-                  digest below against{" "}
+                  Version 1.0.0 publishes a portable Windows bundle, not an installer. Extract it to
+                  a user-writable folder, use the included launcher, and verify the SHA-256 digest
+                  below against{" "}
                   <a
                     href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
@@ -1197,8 +1209,15 @@ export default function App() {
               <br />
               <strong>8 GB consumer GPU.</strong>
             </p>
-            <div className="evidence-meter" aria-label="Memory footprint comparison for 1.52B training">
-              <div className="evidence-meter-tabs" role="group" aria-label="Training optimizer mode">
+            <div
+              className="evidence-meter"
+              aria-label="Memory footprint comparison for 1.52B training"
+            >
+              <div
+                className="evidence-meter-tabs"
+                role="group"
+                aria-label="Training optimizer mode"
+              >
                 <button
                   type="button"
                   className={`evidence-mode-btn${evidenceMode === "triune" ? " is-active" : ""}`}
@@ -1219,9 +1238,21 @@ export default function App() {
               <div className="evidence-meter-track">
                 {evidenceMode === "triune" ? (
                   <>
-                    <div className="evidence-seg seg-weights" style={{ width: "21%" }} title="Weights 1.68 GiB" />
-                    <div className="evidence-seg seg-opt" style={{ width: "5.2%" }} title="CentroidSteer 0.42 GiB" />
-                    <div className="evidence-seg seg-act" style={{ width: "12.9%" }} title="Activations 1.03 GiB" />
+                    <div
+                      className="evidence-seg seg-weights"
+                      style={{ width: "21%" }}
+                      title="Weights 1.68 GiB"
+                    />
+                    <div
+                      className="evidence-seg seg-opt"
+                      style={{ width: "5.2%" }}
+                      title="CentroidSteer 0.42 GiB"
+                    />
+                    <div
+                      className="evidence-seg seg-act"
+                      style={{ width: "12.9%" }}
+                      title="Activations 1.03 GiB"
+                    />
                   </>
                 ) : (
                   <div className="evidence-seg seg-oom" style={{ width: "100%" }} />
@@ -1236,7 +1267,9 @@ export default function App() {
                 ) : (
                   <>
                     <span>OPTIMIZER STATE + UNSTREAMED LAYERS</span>
-                    <strong className="is-oom">24.4 / 8.0 GiB (OOM &middot; 3.05&times; LIMIT)</strong>
+                    <strong className="is-oom">
+                      24.4 / 8.0 GiB (OOM &middot; 3.05&times; LIMIT)
+                    </strong>
                   </>
                 )}
               </div>
@@ -1275,7 +1308,11 @@ export default function App() {
             </a>
           </div>
           <div className="research-layout" data-reveal="">
-            <div className={`research-plate plate-${activeProgram}`} aria-hidden="true" data-tilt="">
+            <div
+              className={`research-plate plate-${activeProgram}`}
+              aria-hidden="true"
+              data-tilt=""
+            >
               <div className="plate-meta">
                 <span>Studies in possibility</span>
                 <span>No. 0{activeProgram + 1}</span>
@@ -1324,7 +1361,12 @@ export default function App() {
                         <span className="eyebrow">{program.label}</span>
                         <p>{program.description}</p>
                         <span className="program-detail">{program.detail}</span>
-                        <a className="inline-link" href={program.link} target="_blank" rel="noreferrer">
+                        <a
+                          className="inline-link"
+                          href={program.link}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
                           {program.linkText}
                           <Arrow />
                         </a>
@@ -1471,7 +1513,13 @@ export default function App() {
               <em>what comes next.</em>
             </h2>
           </div>
-          <a className="footer-follow" data-magnetic="" href={repository} target="_blank" rel="noreferrer">
+          <a
+            className="footer-follow"
+            data-magnetic=""
+            href={repository}
+            target="_blank"
+            rel="noreferrer"
+          >
             Follow our research{" "}
             <span>
               <Arrow />
@@ -1540,27 +1588,32 @@ export default function App() {
               <span />
             </button>
           </div>
-          <p className="eyebrow">Frontier model / In development</p>
+          <p className="eyebrow">Frontier model / 500M Verified · 1.57B Active</p>
           <h2 id="model-dialog-title">
             Junkie<span>Model brief</span>
           </h2>
-          <p className="dialog-intro">The next model from Lucid Machines.</p>
+          <p className="dialog-intro">
+            Looped Split-Plasticity MoE trained on consumer Blackwell 8 GB VRAM.
+          </p>
           <p>
-            Junkie is our upcoming frontier AI model. Its development draws on our work in adaptive
-            computation, efficient sequence modeling, and hardware-aware learning.
+            Junkie v2 combines adaptive recurrence (T=2..4), Conformal CALM+JEV early exiting
+            (96.26% certified agreement, 2.5 loops saved), Sleep Consolidation, DynamicTokenizer
+            2.035x Hash-Engram memory ingestion (248,295 engrams), and zero-forgetting
+            SelfMutationEngine evolution before upcycling from 500M (28.23 PPL) to 1.57B (397.28M
+            active) via LayerStreamingEngine.
           </p>
           <dl>
             <div>
               <dt>Current stage</dt>
-              <dd>From-scratch training configs live (Mini · 1B · 3B · 7B)</dd>
+              <dd>500M 10k-step base complete (28.23 PPL) · 1.57B streaming phase active</dd>
             </div>
             <div>
               <dt>Technical foundation</dt>
-              <dd>Triune MoE · CentroidSteer · Polysom KCX (kcx)</dd>
+              <dd>Junkie v2 Looped MoE · CentroidSteer + Muon · DynamicTokenizer · Polysom KCX</dd>
             </div>
             <div>
               <dt>Release information</dt>
-              <dd>v1.0.0 training substrate open-source; weights in training</dd>
+              <dd>v1.0.0 training substrate open-source; 500M evolved &amp; 1.57B in training</dd>
             </div>
           </dl>
           <p className="dialog-note">

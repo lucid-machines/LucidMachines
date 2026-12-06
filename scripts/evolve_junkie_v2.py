@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import os
 import sys
@@ -19,9 +20,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lucid_machines.data import load_tokenizer
+from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.jev import ConformalCALMHaltingCalibrator
-from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+from lucid_machines.model.junkie_v2 import (
+    JunkieV2Config,
+    JunkieV2Transformer,
+    adapt_state_dict_for_model,
+)
 from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator, VerifiedReplayBuffer
 from lucid_machines.trainer.self_mutation import SelfMutationEngine
 
@@ -49,7 +55,7 @@ def load_model_from_checkpoint_or_preset(
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
     ckpt: dict[str, Any] | None = None
     if checkpoint_path is not None and checkpoint_path.is_file():
-        ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         raw_cfg = dict(ckpt.get("model_config") or {})
     else:
         cfg_file = REPO_ROOT / "models" / "configs" / f"{preset}.json"
@@ -63,6 +69,8 @@ def load_model_from_checkpoint_or_preset(
     cfg_kwargs = {k: v for k, v in raw_cfg.items() if k in valid_keys}
     cfg_kwargs["vocab_size"] = int(raw_cfg.get("vocab_size", vocab_size))
     cfg = JunkieV2Config(**cfg_kwargs)
+    if device.type == "cuda":
+        cfg.grad_checkpoint_mode = "moe"
 
     use_bf16 = device.type == "cuda"
     prev_dtype = torch.get_default_dtype()
@@ -78,7 +86,14 @@ def load_model_from_checkpoint_or_preset(
     if device.type != "cuda":
         model = model.to(device)
     if ckpt is not None and "model_state_dict" in ckpt:
-        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        adapted = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
+        model.load_state_dict(adapted, strict=True)
+        del adapted
+    if ckpt is not None:
+        del ckpt
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return model, cfg.__dict__
 
 
@@ -110,6 +125,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
+    if device.type == "cuda":
+        set_turbo_mode(True)
+    amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if device.type == "cuda" else contextlib.nullcontext
 
     tokenizer = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
     vocab_size = int(tokenizer.get_vocab_size()) if tokenizer is not None else 4096
@@ -143,13 +161,14 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     calib_dict: Optional[dict[str, Any]] = None
     if args.calibrate_calm_jev:
-        calib_res = ConformalCALMHaltingCalibrator.calibrate(
-            model,
-            [x for x, _ in anchor_batches],
-            ref_loops=args.ref_loops,
-            alpha=args.alpha,
-            min_loops=model.config.min_loops,
-        )
+        with amp_ctx():
+            calib_res = ConformalCALMHaltingCalibrator.calibrate(
+                model,
+                [x for x, _ in anchor_batches],
+                ref_loops=args.ref_loops,
+                alpha=args.alpha,
+                min_loops=model.config.min_loops,
+            )
         model.halting_gate.apply_calibration(calib_res)
         calib_dict = calib_res.__dict__
         _atomic_write_json(calib_dict, out_dir / "calm_jev_calibration.json")
@@ -203,9 +222,10 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         model.eval()
         try:
             losses: list[float] = []
-            for x, y in anchor_batches[:2]:
-                out = model(x, num_loops=2, adaptive_halt=False, return_dict=True, update_stats=False)
-                losses.append(float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1)).item()))
+            with amp_ctx():
+                for x, y in anchor_batches[:2]:
+                    out = model(x, num_loops=2, adaptive_halt=False, return_dict=True, update_stats=False)
+                    losses.append(float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1)).item()))
             return sum(losses) / max(1, len(losses))
         finally:
             model.train(was)
@@ -215,7 +235,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         was = model.training
         model.eval()
         try:
-            out = model(ver_x, num_loops=min(4, args.ref_loops), adaptive_halt=False, return_dict=True, update_stats=False)
+            with amp_ctx():
+                out = model(ver_x, num_loops=min(4, args.ref_loops), adaptive_halt=False, return_dict=True, update_stats=False)
             p_loss = float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), ver_y.reshape(-1), ignore_index=-100).item())
             # Exact next-token accuracy on supervised verifier target positions
             preds = out.logits.argmax(dim=-1)

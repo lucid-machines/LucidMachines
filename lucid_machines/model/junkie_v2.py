@@ -93,6 +93,8 @@ class JunkieV2Transformer(nn.Module):
         self.config = config
 
         self.vocab_size = int(config.vocab_size)
+        self._base_vocab_size: int = int(config.vocab_size)
+        self._composite_id_map: dict[int, int] = {}
         self.hidden_dim = int(config.hidden_dim)
         self.num_heads = int(config.num_heads)
         self.head_dim = int(config.head_dim)
@@ -218,6 +220,123 @@ class JunkieV2Transformer(nn.Module):
     def set_recurrent_gate_value(self, value: float) -> None:
         self.recurrent_gate.fill_(float(value))
 
+    def embed_compressed(
+        self,
+        input_ids: torch.Tensor,
+        tokenizer: Any,
+        mean_pool: bool = True,
+        compress_mode: Optional[str] = None,
+    ) -> torch.Tensor:
+        """Embed DynamicTokenizer IDs by expanding or order-pooling base embeddings."""
+        if compress_mode is not None:
+            if compress_mode not in ("mean_pool", "order_pool", "expand"):
+                raise ValueError(
+                    f"Unknown compress_mode={compress_mode!r}; expected 'mean_pool', 'order_pool', or 'expand'"
+                )
+            mode = compress_mode
+        else:
+            mode = "mean_pool" if bool(mean_pool) else "expand"
+
+        uniq, inverse = input_ids.unique(return_inverse=True)
+        expansions = [tokenizer.decompress_tokens([t]) for t in uniq.tolist()]
+        base_limit = getattr(self, "_base_vocab_size", self.vocab_size)
+        bad = [b for e in expansions for b in e if not 0 <= b < base_limit]
+        if bad:
+            raise ValueError(f"Expanded base id {bad[0]} outside model base vocab_size={base_limit}")
+        dev = input_ids.device
+        if mode in ("mean_pool", "order_pool"):
+            lens = torch.tensor([len(e) for e in expansions], device=dev)
+            emb = self.token_embed(torch.tensor([b for e in expansions for b in e], device=dev))
+            if mode == "order_pool":
+                starts = torch.cumsum(lens, dim=0) - lens
+                intra_pos = (torch.arange(emb.size(0), device=dev) - torch.repeat_interleave(starts, lens)).float()
+                pair_dim = (emb.size(-1) // 2) * 2
+                if pair_dim > 0 and bool((intra_pos > 0).any()):
+                    inv_freq = 1.0 / (
+                        10000.0 ** (torch.arange(0, pair_dim, 2, device=dev, dtype=torch.float32) / max(pair_dim, 2))
+                    )
+                    angles = intra_pos.unsqueeze(-1) * inv_freq.unsqueeze(0)
+                    cos_a = torch.cos(angles).to(emb.dtype)
+                    sin_a = torch.sin(angles).to(emb.dtype)
+                    emb_pairs = emb[:, :pair_dim]
+                    e0 = emb_pairs[:, 0::2]
+                    e1 = emb_pairs[:, 1::2]
+                    rot = torch.empty_like(emb_pairs)
+                    rot[:, 0::2] = e0 * cos_a - e1 * sin_a
+                    rot[:, 1::2] = e0 * sin_a + e1 * cos_a
+                    if pair_dim < emb.size(-1):
+                        emb = torch.cat([rot, emb[:, pair_dim:]], dim=-1)
+                    else:
+                        emb = rot
+            seg = torch.repeat_interleave(torch.arange(uniq.numel(), device=dev), lens)
+            pooled = emb.new_zeros(uniq.numel(), emb.size(-1)).index_add_(0, seg, emb)
+            return (pooled / lens.unsqueeze(-1).to(emb.dtype))[inverse]
+
+        by_id = dict(zip(uniq.tolist(), expansions))
+        rows = [[b for t in row for b in by_id[t]] for row in input_ids.tolist()]
+        if len({len(r) for r in rows}) != 1:
+            raise ValueError("compress_mode='expand' requires equal expanded length across batch rows")
+        return self.token_embed(torch.tensor(rows, device=dev))
+
+    def extend_vocabulary_for_tokenizer(self, tokenizer: Any) -> dict[int, int]:
+        """Extend token_embed and final_head to natively address DynamicTokenizer composite IDs."""
+        base_limit = getattr(self, "_base_vocab_size", self.vocab_size)
+        candidates = sorted(
+            tid
+            for tid in (
+                set(getattr(tokenizer, "expansion_cache", {}).keys())
+                | set(getattr(tokenizer, "decomp_rules", {}).keys())
+            )
+            if int(tid) >= base_limit and int(tid) not in self._composite_id_map
+        )
+        valid_pairs: list[tuple[int, list[int]]] = []
+        for tid in candidates:
+            base_ids = tokenizer.decompress_tokens([tid])
+            if base_ids and all(0 <= int(b) < base_limit for b in base_ids):
+                valid_pairs.append((int(tid), [int(b) for b in base_ids]))
+        if not valid_pairs:
+            return dict(self._composite_id_map)
+
+        old_vocab = self.vocab_size
+        new_vocab = old_vocab + len(valid_pairs)
+        dev = self.token_embed.weight.device
+        dtype = self.token_embed.weight.dtype
+
+        with torch.no_grad():
+            old_w = self.final_head.weight.detach()
+            new_head = nn.Linear(self.hidden_dim, new_vocab, bias=False, device=dev, dtype=dtype)
+            new_head.weight[:old_vocab].copy_(old_w)
+            for offset, (tid, base_ids) in enumerate(valid_pairs):
+                row_idx = old_vocab + offset
+                idx_t = torch.tensor(base_ids, device=dev, dtype=torch.long)
+                new_head.weight[row_idx].copy_(old_w.index_select(0, idx_t).mean(dim=0))
+                self._composite_id_map[tid] = row_idx
+
+            new_embed = nn.Embedding(new_vocab, self.hidden_dim, device=dev, dtype=dtype)
+            new_embed.weight = new_head.weight
+            self.final_head = new_head
+            self.token_embed = new_embed
+
+            for blk in (*self.prelude, *self.loop_core, *self.coda):
+                if getattr(blk, "exit_head", None) is not None:
+                    old_ex = blk.exit_head
+                    has_bias = old_ex.bias is not None
+                    new_ex = nn.Linear(self.hidden_dim, new_vocab, bias=has_bias, device=dev, dtype=old_ex.weight.dtype)
+                    new_ex.weight[:old_vocab].copy_(old_ex.weight.detach())
+                    if has_bias:
+                        new_ex.bias[:old_vocab].copy_(old_ex.bias.detach())
+                    for offset, (_, base_ids) in enumerate(valid_pairs):
+                        row_idx = old_vocab + offset
+                        idx_t = torch.tensor(base_ids, device=dev, dtype=torch.long)
+                        new_ex.weight[row_idx].copy_(old_ex.weight.detach().index_select(0, idx_t).mean(dim=0))
+                        if has_bias:
+                            new_ex.bias[row_idx].copy_(old_ex.bias.detach().index_select(0, idx_t).mean(dim=0))
+                    blk.exit_head = new_ex
+
+        self.vocab_size = new_vocab
+        self.config.vocab_size = new_vocab
+        return dict(self._composite_id_map)
+
     def enable_gradient_checkpointing(self, enabled: bool = True, mode: str = "moe") -> None:
         """Toggle selective activation checkpointing across Prelude, Loop Core, and Coda blocks."""
         eff_mode = "none" if (not enabled or str(mode).lower() == "none") else str(mode).lower()
@@ -334,10 +453,25 @@ class JunkieV2Transformer(nn.Module):
         memory_cartridge: Optional[Any] = None,
         update_cartridge: bool = False,
         memory_alpha: float = 0.15,
+        dynamic_tokenizer: Optional[Any] = None,
+        compress_mode: str = "order_pool",
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
-        x = self.token_embed(input_ids)
+        if dynamic_tokenizer is None:
+            x = self.token_embed(input_ids)
+        elif self._composite_id_map and bool((input_ids >= self._base_vocab_size).any()):
+            comp_mask = input_ids >= self._base_vocab_size
+            uniq_comp = torch.unique(input_ids[comp_mask]).tolist()
+            if all(int(t) in self._composite_id_map for t in uniq_comp):
+                mapped = input_ids.clone()
+                for t in uniq_comp:
+                    mapped[input_ids == int(t)] = int(self._composite_id_map[int(t)])
+                x = self.token_embed(mapped)
+            else:
+                x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
+        else:
+            x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
         for idx, blk in enumerate(self.prelude):
             blk_cache = (
                 {
@@ -710,14 +844,14 @@ class JunkieV2Transformer(nn.Module):
 
 
 def adapt_state_dict_for_model(
-    src_state: Mapping[str, torch.Tensor],
+    src_state: Mapping[str, Any],
     model: nn.Module,
-) -> dict[str, torch.Tensor]:
+) -> dict[str, Any]:
     """Adapt Junkie v2 state_dict keys and dtypes across Linear / FP8Linear / FP4Linear variants."""
     target_sd = model.state_dict()
-    adapted: dict[str, torch.Tensor] = {}
+    adapted: dict[str, Any] = {}
 
-    for raw_k, tensor in src_state.items():
+    for raw_k, value in src_state.items():
         k = raw_k.removeprefix("_orig_mod.")
         dst_key: Optional[str] = None
         if k in target_sd:
@@ -734,10 +868,19 @@ def adapt_state_dict_for_model(
 
         if dst_key is None:
             continue
-        target_t = target_sd[dst_key]
-        out_t = tensor.detach()
-        if out_t.dtype != target_t.dtype:
-            out_t = out_t.to(dtype=target_t.dtype)
-        adapted[dst_key] = out_t
+        target_v = target_sd[dst_key]
+        if isinstance(value, torch.Tensor) and isinstance(target_v, torch.Tensor):
+            out_t = value.detach()
+            if out_t.dtype != target_v.dtype:
+                out_t = out_t.to(dtype=target_v.dtype)
+            adapted[dst_key] = out_t
+        else:
+            adapted[dst_key] = value
+
+    # Preserve Transformer Engine scaling metadata buffers (`_extra_state`) when cross-loading
+    # from standard nn.Linear / FP8Linear checkpoints into te.Linear-backed FP4Linear models.
+    for target_k, target_v in target_sd.items():
+        if target_k not in adapted and target_k.endswith("._extra_state"):
+            adapted[target_k] = target_v
 
     return adapted

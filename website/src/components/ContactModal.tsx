@@ -14,10 +14,7 @@ interface ContactModalProps {
   returnFocusTo?: HTMLElement | null;
 }
 
-const CHANNEL_INFO: Record<
-  ContactChannel,
-  { title: string; email: string }
-> = {
+const CHANNEL_INFO: Record<ContactChannel, { title: string; email: string }> = {
   general: {
     title: "General & Support",
     email: "contact@lucidmachines.co",
@@ -141,9 +138,11 @@ export function ContactModal({ preset, onClose, returnFocusTo }: ContactModalPro
         }),
       });
 
-      const payload = (await response.json().catch(() => null)) as
-        | { ok?: boolean; recipient?: string; error?: string }
-        | null;
+      const payload = (await response.json().catch(() => null)) as {
+        ok?: boolean;
+        recipient?: string;
+        error?: string;
+      } | null;
 
       if (!response.ok || !payload?.ok) {
         setErrorMessage(

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +28,77 @@ _SUPPORTED_HF_CG_CLASSES = frozenset(
     }
 )
 _LUCID_STATIC_CACHE_CLS = None
+
+
+def safe_torch_load(path: str | Path, *, mmap: bool = False) -> Any:
+    """Load PyTorch checkpoints with ``weights_only=True``, allowlisting NumPy RNG globals if needed."""
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    except Exception:
+        allowed: list[Any] = []
+        try:
+            import numpy as np
+
+            allowed.extend([np.ndarray, np.dtype])
+            for mod_attr in ("_core", "core"):
+                sub = getattr(np, mod_attr, None)
+                ma = getattr(sub, "multiarray", None) if sub is not None else None
+                if ma is not None:
+                    for fn_name in ("_reconstruct", "scalar"):
+                        fn = getattr(ma, fn_name, None)
+                        if fn is not None:
+                            allowed.append(fn)
+            dtypes_mod = getattr(np, "dtypes", None)
+            if dtypes_mod is not None:
+                u32 = getattr(dtypes_mod, "UInt32DType", None)
+                if u32 is not None:
+                    allowed.append(u32)
+        except Exception:
+            pass
+        if not allowed or not hasattr(torch.serialization, "safe_globals"):
+            raise
+        with torch.serialization.safe_globals(allowed):
+            return torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+
+
+def is_junkie_v2_checkpoint(checkpoint: Mapping[str, Any]) -> bool:
+    """Return True if a checkpoint payload stores JunkieV2Transformer weights & model_config."""
+    cfg = checkpoint.get("model_config")
+    return "model_state_dict" in checkpoint and isinstance(cfg, Mapping) and "num_loop_layers" in cfg
+
+
+def build_junkie_v2_from_checkpoint(
+    checkpoint: Mapping[str, Any],
+    *,
+    vocab_size_fallback: int = 32000,
+    device: torch.device,
+) -> torch.nn.Module:
+    """Construct a JunkieV2Transformer and load weights from a Junkie v2 checkpoint dict."""
+    from .model.junkie_v2 import (
+        JunkieV2Config,
+        JunkieV2Transformer,
+        adapt_state_dict_for_model,
+    )
+
+    raw_cfg = dict(checkpoint.get("model_config") or {})
+    valid_fields = {f.name for f in dataclasses.fields(JunkieV2Config)}
+    filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+    filtered["vocab_size"] = int(raw_cfg.get("vocab_size", vocab_size_fallback))
+    if device.type != "cuda":
+        filtered["use_fp4"] = False
+        filtered["use_fp8"] = False
+    cfg = JunkieV2Config(**filtered)
+    model = JunkieV2Transformer(cfg)
+    adapted = adapt_state_dict_for_model(checkpoint["model_state_dict"], model)
+    model.load_state_dict(adapted, strict=True)
+    if device.type == "cuda" and torch.cuda.is_bf16_supported():
+        model = model.to(device=device, dtype=torch.bfloat16)
+    else:
+        model = model.to(device)
+    model.eval()
+    model._is_lucid = True
+    model._is_junkie_v2 = True
+    return model
 
 
 def optimize_hf_model_for_inference(model: torch.nn.Module) -> torch.nn.Module:
@@ -413,7 +485,20 @@ def load_checkpoint_model(
     if pad_token_id is None or eos_token_id is None:
         raise ValueError("Tokenizer must define [PAD] and [SEP] special tokens")
 
-    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    checkpoint = safe_torch_load(checkpoint_path)
+    if isinstance(checkpoint, dict) and is_junkie_v2_checkpoint(checkpoint):
+        model = build_junkie_v2_from_checkpoint(
+            checkpoint,
+            vocab_size_fallback=int(tokenizer.get_vocab_size()),
+            device=device,
+        )
+        if adapter_path is not None and Path(adapter_path).exists():
+            from lucid_machines.trainer.finetune import LoRAConfig, TriuneFineTuner
+
+            cfg_l = LoRAConfig.from_pretrained(adapter_path)
+            tuner = TriuneFineTuner(model, cfg_l)
+            tuner.load_adapter(adapter_path)
+        return model, tokenizer, checkpoint, device, pad_token_id, eos_token_id
     state_dict = checkpoint.get("model_state", checkpoint)
     if any(str(key).startswith("_orig_mod.") for key in state_dict):
         state_dict = {str(key).removeprefix("_orig_mod."): value for key, value in state_dict.items()}
@@ -782,7 +867,21 @@ def _confidence_margin(logits: torch.Tensor) -> float:
 
 
 def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: int | None):
-    """Execute one generation step transparently across TriuneTransformer and HF CausalLM models."""
+    """Execute one generation step transparently across TriuneTransformer, JunkieV2Transformer, and HF CausalLM models."""
+    if getattr(model, "_is_junkie_v2", False) or (
+        hasattr(model, "loop_core") and hasattr(model, "halting_gate")
+    ):
+        depth_to_loops = {0: 2, 1: 4, 2: min(6, int(model.config.max_loops))}
+        n_loops = depth_to_loops.get(force_depth, int(model.config.default_loops))
+        out = model(
+            ids_step,
+            num_loops=n_loops,
+            adaptive_halt=(force_depth is None),
+            return_dict=True,
+            update_stats=False,
+        )
+        return out.logits, None
+
     if hasattr(model, "init_cache") or getattr(model, "_is_lucid", False) or getattr(model, "_is_triune", False):
         return model(ids_step, cache=cache, force_depth=force_depth)
 
@@ -904,12 +1003,14 @@ def generate_response(
     if not token_ids:
         raise ValueError("The configured tokenizer returned no prompt tokens")
     vocab_size = tokenizer.get_vocab_size()
+    model_vocab = int(getattr(model, "vocab_size", vocab_size) or vocab_size)
+    track_vocab = max(vocab_size, model_vocab)
     if any(token_id < 0 or token_id >= vocab_size for token_id in token_ids):
         raise ValueError("Tokenizer prompt IDs exceed the active model vocabulary")
     ids = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
     generated: list[int] = []
-    seen = torch.zeros(vocab_size, dtype=torch.bool, device=device)
-    token_counts = torch.zeros(vocab_size, dtype=torch.float32, device=device)
+    seen = torch.zeros(track_vocab, dtype=torch.bool, device=device)
+    token_counts = torch.zeros(track_vocab, dtype=torch.float32, device=device)
     is_lucid_model = (
         hasattr(model, "init_cache")
         or getattr(model, "_is_lucid", False)
@@ -985,9 +1086,10 @@ def generate_response(
                 cancelled = True
                 break
             next_logits = logits[0, -1].float()
-            if next_logits.numel() > seen.numel():
-                # Guard against padded vocab difference
-                next_logits = next_logits[: seen.numel()]
+            logits_limit = vocab_size if not hasattr(tokenizer, "decomp_rules") else seen.numel()
+            if next_logits.numel() > logits_limit:
+                # Guard against unmapped dynamic composite IDs or padded vocab
+                next_logits = next_logits[:logits_limit]
             if temperature > 0:
                 next_logits = next_logits / temperature
             if repetition_penalty != 1.0:

@@ -7,6 +7,11 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
+try:
+    from transformer_engine.pytorch import checkpoint as _te_checkpoint
+except (ImportError, Exception):
+    _te_checkpoint = None
+
 from lucid_machines.kernels.fast_swiglu import FastGELU
 
 from .attention import HybridAttention
@@ -113,6 +118,8 @@ class TransformerBlock(nn.Module):
             self.exit_norm = None
             self.exit_head = None
         self.use_moe = use_moe
+        self._use_fp4 = bool(use_fp4)
+        self._use_te_checkpoint = bool(use_fp4 or use_fp8)
         self._use_gradient_checkpointing = False
         self._grad_ckpt_mode = "full"
 
@@ -139,9 +146,10 @@ class TransformerBlock(nn.Module):
 
         ckpt_attn = ckpt_active and (ckpt_mode != "moe")
         ckpt_ffn = ckpt_active and (ckpt_mode != "moe" or isinstance(self.ffn, MoE_FFN))
+        _ckpt = _te_checkpoint if (self._use_te_checkpoint and _te_checkpoint is not None) else torch.utils.checkpoint.checkpoint
 
         if ckpt_attn:
-            attn_out, new_cache = torch.utils.checkpoint.checkpoint(
+            attn_out, new_cache = _ckpt(
                 lambda n: self.attn(n, cache=cache),
                 self.norm1(x),
                 use_reentrant=False,
@@ -155,14 +163,14 @@ class TransformerBlock(nn.Module):
         if ckpt_ffn:
             norm2_x = self.norm2(x)
             if isinstance(self.ffn, MoE_FFN):
-                ffn_out = torch.utils.checkpoint.checkpoint(
+                ffn_out = _ckpt(
                     lambda n: self.ffn(n, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus),
                     norm2_x,
                     use_reentrant=False,
                     context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
                 )
             else:
-                ffn_out = torch.utils.checkpoint.checkpoint(
+                ffn_out = _ckpt(
                     self.ffn,
                     norm2_x,
                     use_reentrant=False,

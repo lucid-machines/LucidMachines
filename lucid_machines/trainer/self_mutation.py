@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import gc
 import json
 import math
 import time
@@ -90,14 +92,20 @@ class SelfMutationEngine:
         try:
             probe = self.probe_input_ids.to(self.device)
             loops = min(4, max(1, int(self.model.config.default_loops)))
-            out = self.model(
-                probe,
-                num_loops=loops,
-                adaptive_halt=False,
-                return_dict=True,
-                update_stats=False,
-                compute_jev_loss=True,
+            amp_ctx = (
+                torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                if self.device.type == "cuda"
+                else contextlib.nullcontext()
             )
+            with amp_ctx:
+                out = self.model(
+                    probe,
+                    num_loops=loops,
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    compute_jev_loss=True,
+                )
             if not torch.isfinite(out.logits).all():
                 return False, "nonfinite_logits", {"jev_loss": 999.0, "hidden_std": 0.0, "calm_entropy": 1.0}
 
@@ -178,7 +186,7 @@ class SelfMutationEngine:
 
     def _snapshot_loop_topology(self) -> tuple[Any, int, int, dict[str, Any]]:
         return (
-            copy.deepcopy(self.model.loop_core),
+            copy.deepcopy(self.model.loop_core).to("cpu"),
             int(self.model.num_experts),
             int(self.model.num_plastic_experts),
             dict(self.model.config.__dict__),
@@ -186,12 +194,14 @@ class SelfMutationEngine:
 
     def _restore_loop_topology(self, snap: tuple[Any, int, int, dict[str, Any]]) -> None:
         loop_core_snap, n_exp, n_plas, cfg_dict = snap
-        self.model.loop_core = loop_core_snap.to(self.device)
+        self.model.loop_core = copy.deepcopy(loop_core_snap).to(self.device)
         self.model.num_experts = int(n_exp)
         self.model.num_plastic_experts = int(n_plas)
         for k, v in cfg_dict.items():
             if hasattr(self.model.config, k):
                 setattr(self.model.config, k, v)
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def run_generation(
         self,
@@ -243,6 +253,8 @@ class SelfMutationEngine:
                     rank=min(32, max(4, self.model.hidden_dim // 4)),
                     steer_scale=sleep_steer,
                     surprise_orth_blend=True,
+                    use_triangular_core=(self.device.type == "cuda"),
+                    use_8bit_base=(self.device.type == "cuda"),
                 )
                 s_engine = SleepConsolidationEngine(
                     self.model,
@@ -261,6 +273,10 @@ class SelfMutationEngine:
                     device=self.device,
                 )
                 details = {"sleep_steps": s_res["steps_run"], "final_loss": s_res["final_loss"], "steer_scale": sleep_steer}
+                del opt, s_engine
+                gc.collect()
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
             else:
                 kind = "orthogonal_es"
                 scale = float(es_noise_scale) * (0.5 + 0.5 * idx)

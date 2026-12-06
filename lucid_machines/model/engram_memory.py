@@ -416,6 +416,8 @@ class HashEngramMemory:
         source: str = "stream",
         text_decoder: Optional[Callable[[list[int]], str]] = None,
         force_episodic: bool = False,
+        dynamic_tokenizer: Optional[Any] = None,
+        compress_mode: str = "order_pool",
     ) -> dict[str, Any]:
         """Ingest a token sequence in one no-grad forward pass across all three memory tiers."""
         if torch.is_tensor(token_ids):
@@ -454,16 +456,19 @@ class HashEngramMemory:
             for start in range(0, len(toks), eff_chunk):
                 chunk_toks = toks[start : start + eff_chunk]
                 inp = torch.tensor([chunk_toks], dtype=torch.long, device=device)
-                out = model(
-                    inp,
-                    num_loops=int(num_loops),
-                    adaptive_halt=False,
-                    return_dict=True,
-                    update_stats=False,
-                    collect_loop_hiddens=True,
-                    memory_cartridge=cartridge,
-                    update_cartridge=(cartridge is not None),
-                )
+                fwd_kwargs: dict[str, Any] = {
+                    "num_loops": int(num_loops),
+                    "adaptive_halt": False,
+                    "return_dict": True,
+                    "update_stats": False,
+                    "collect_loop_hiddens": True,
+                    "memory_cartridge": cartridge,
+                    "update_cartridge": (cartridge is not None),
+                }
+                if dynamic_tokenizer is not None:
+                    fwd_kwargs["dynamic_tokenizer"] = dynamic_tokenizer
+                    fwd_kwargs["compress_mode"] = str(compress_mode)
+                out = model(inp, **fwd_kwargs)
                 prelude_h = out.prelude_hidden[0] if out.prelude_hidden is not None else out.converged_hidden[0]
                 conv_h = out.converged_hidden[0]
                 surp = float(out.mean_surprise)
