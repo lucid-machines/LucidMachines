@@ -152,11 +152,6 @@ if [ -f "benchmarks/junkie_v2_1.5b_post_sleep_memory.json" ]; then
 else
     log "Stage 6: Final Post-Sleep + Memory Public Benchmarks"
     write_status "$CURRENT_STAGE" "running" "Evaluating ${SLEEP_DIR}/evolved_best.pt + memory_pack across 8 public benchmarks"
-    if [ -f "${CKPT_DIR}/dynamic_vocab_rules.json" ]; then
-        DYN_EVAL_ARGS=(--dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" --compress_mode order_pool)
-    else
-        DYN_EVAL_ARGS=()
-    fi
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${SLEEP_DIR}/evolved_best.pt" \
         --tokenizer triune_tokenizer.json \
@@ -164,7 +159,6 @@ else
         --nvfp4 \
         --memory_dir "${EVOLVE_DIR}/memory_pack" \
         --memory_alpha 0.12 \
-        "${DYN_EVAL_ARGS[@]}" \
         --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
         --modes "loops_2,loops_4,adaptive_calm" \
         --max_samples 150 \

@@ -529,6 +529,48 @@ class TestEngramMemoryCPU(unittest.TestCase):
             self.assertEqual(out_ext.logits.shape, (1, comp_t.size(1), model.vocab_size))
             self.assertTrue(bool(torch.isfinite(out_ext.logits).all().item()))
 
+    def test_reloaded_extended_vocab_uses_native_embeddings(self) -> None:
+        torch.manual_seed(101)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg()
+        dyn_tok = DynamicTokenizer(base_tokenizer=tok, dynamic_id_start=cfg.vocab_size)
+        model = JunkieV2Transformer(cfg)
+
+        text = "def __init__(self): return self.x + self.y    if __name__ == '__main__': return None"
+        enc = dyn_tok.encode(text, compress=True)
+        comp_t = torch.tensor([enc.ids[:16]], dtype=torch.long)
+
+        orig_vocab = model.vocab_size
+        id_map = model.extend_vocabulary_for_tokenizer(dyn_tok)
+        self.assertGreater(len(id_map), 0)
+        with torch.no_grad():
+            model.token_embed.weight[orig_vocab:].add_(1.5)
+
+        reloaded = JunkieV2Transformer(model.config)
+        reloaded.load_state_dict(model.state_dict())
+        reloaded.eval()
+        self.assertEqual(reloaded._composite_id_map, {})
+
+        with torch.no_grad():
+            out_with_dyn = reloaded(
+                comp_t,
+                num_loops=2,
+                adaptive_halt=False,
+                return_dict=True,
+                update_stats=False,
+                dynamic_tokenizer=dyn_tok,
+                compress_mode="order_pool",
+            )
+            out_no_dyn = reloaded(
+                comp_t,
+                num_loops=2,
+                adaptive_halt=False,
+                return_dict=True,
+                update_stats=False,
+                dynamic_tokenizer=None,
+            )
+            self.assertTrue(torch.allclose(out_with_dyn.logits, out_no_dyn.logits, atol=1e-5))
+
     def test_cli_local_memmap_with_dynamic_tokenizer(self) -> None:
         torch.manual_seed(99)
         tok = _TestTokenizer()

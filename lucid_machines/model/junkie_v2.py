@@ -541,16 +541,27 @@ class JunkieV2Transformer(nn.Module):
         B_seq, T_seq = input_ids.shape
         if dynamic_tokenizer is None:
             x = self.token_embed(input_ids)
-        elif self._composite_id_map and bool((input_ids >= self._base_vocab_size).any()):
+        elif self._composite_id_map:
             comp_mask = input_ids >= self._base_vocab_size
-            uniq_comp = torch.unique(input_ids[comp_mask]).tolist()
-            if all(int(t) in self._composite_id_map for t in uniq_comp):
-                mapped = input_ids.clone()
-                for t in uniq_comp:
-                    mapped[input_ids == int(t)] = int(self._composite_id_map[int(t)])
-                x = self.token_embed(mapped)
+            if not bool(comp_mask.any()):
+                x = self.token_embed(input_ids)
             else:
-                x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
+                uniq_comp = torch.unique(input_ids[comp_mask]).tolist()
+                if all(int(t) in self._composite_id_map for t in uniq_comp):
+                    mapped = input_ids.clone()
+                    for t in uniq_comp:
+                        mapped[input_ids == int(t)] = int(self._composite_id_map[int(t)])
+                    x = self.token_embed(mapped)
+                else:
+                    x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
+        elif (
+            compress_mode != "expand"
+            and input_ids.numel() > 0
+            and int(input_ids.min().item()) >= 0
+            and int(input_ids.max().item()) < self.vocab_size
+        ):
+            # Reloaded extended-vocab checkpoint already stores trained native embeddings for all IDs < vocab_size.
+            x = self.token_embed(input_ids)
         else:
             x = self.embed_compressed(input_ids, dynamic_tokenizer, compress_mode=compress_mode)
 

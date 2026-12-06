@@ -75,10 +75,31 @@ done
 # Stage 8: Zero-Loss Surgical Upgrade (CPU) -> 64x fine-grained experts + Dormant Recycling + FastSwiGLU + DeltaNet + Coda SDPA + Per-Token Halting
 CURRENT_STAGE="stage_8_surgical_upgrade"
 if [ ! -f "${V21_DIR}/surgery_init.pt" ]; then
-    log "Stage 8: Running Junkie v2 -> v2.1 Surgical Upgrade on CPU"
+    STAGE8_SRC_CKPT=$(python3 - "${EVOLVE_DIR}/evolved_best.pt" "${SLEEP_DIR}/evolved_best.pt" "benchmarks/junkie_v2_1.5b_post_evolve_memory.json" "benchmarks/junkie_v2_1.5b_post_sleep_memory.json" <<'PY'
+import json, pathlib, sys
+evolve_ckpt, sleep_ckpt, evolve_json, sleep_json = sys.argv[1:5]
+def score(path):
+    p = pathlib.Path(path)
+    if not p.is_file():
+        return (-1.0, -1.0)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    m = (data.get("modes") or {}).get("loops_2") or {}
+    return (float(m.get("macro_acc", -1.0)), float(m.get("macro_acc_norm", -1.0)))
+s_evolve = score(evolve_json)
+s_sleep = score(sleep_json)
+chosen = sleep_ckpt if (s_sleep >= s_evolve and pathlib.Path(sleep_ckpt).is_file()) else evolve_ckpt
+print(
+    f"Selected {chosen} (stage4 loops_2={s_evolve[0]:.4f}/{s_evolve[1]:.4f}, "
+    f"stage6 loops_2={s_sleep[0]:.4f}/{s_sleep[1]:.4f})",
+    file=sys.stderr,
+)
+print(chosen)
+PY
+    )
+    log "Stage 8: Running Junkie v2 -> v2.1 Surgical Upgrade on CPU (source=${STAGE8_SRC_CKPT})"
     write_status "$CURRENT_STAGE" "running" "Slicing 16->64 experts, recycling dormant neurons, enabling FastSwiGLU, DeltaNet, Coda SDPA & per-token halting"
     python3 -u scripts/upgrade_junkie_v2_1.py \
-        --checkpoint "${SLEEP_DIR}/evolved_best.pt" \
+        --checkpoint "$STAGE8_SRC_CKPT" \
         --output "${V21_DIR}/surgery_init.pt" \
         --split_factor 4 \
         --use_swiglu \
@@ -95,17 +116,12 @@ CURRENT_STAGE="stage_9_heal_and_grpo"
 if [ ! -f "${V21_DIR}/healed_best.pt" ]; then
     log "Stage 9: Healing Junkie v2.1 + Verifiable GRPO RL (BF16 SR + CentroidSteer + Muon + TriangularCore + NVFP4 frozen logic)"
     write_status "$CURRENT_STAGE" "running" "Annealing Coda SDPA alpha 0.25->1.00 and running verifiable GRPO RL"
-    DYN_ARGS=()
-    if [ -f "checkpoints/junkie_v2_1.5b/dynamic_vocab_rules.json" ]; then
-        DYN_ARGS=(--dynamic_vocab_rules "checkpoints/junkie_v2_1.5b/dynamic_vocab_rules.json" --compress_mode order_pool)
-    fi
     python3 -u scripts/heal_and_grpo_junkie_v2_1.py \
         --checkpoint "${V21_DIR}/surgery_init.pt" \
         --output_dir "$V21_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --memory_dir "${EVOLVE_DIR}/memory_pack" \
         --memory_alpha 0.12 \
-        "${DYN_ARGS[@]}" \
         --heal_steps 400 \
         --grpo_steps 12 \
         --grpo_group_size 4 \
@@ -121,10 +137,6 @@ CURRENT_STAGE="stage_10_v2_1_eval"
 if [ ! -f "benchmarks/junkie_v2_1_upgraded_memory.json" ]; then
     log "Stage 10: Evaluating healed Junkie v2.1 + Engram Memory across 8 public benchmarks"
     write_status "$CURRENT_STAGE" "running" "Evaluating ${V21_DIR}/healed_best.pt + memory_pack across 8 public benchmarks"
-    DYN_EVAL_ARGS=()
-    if [ -f "checkpoints/junkie_v2_1.5b/dynamic_vocab_rules.json" ]; then
-        DYN_EVAL_ARGS=(--dynamic_vocab_rules "checkpoints/junkie_v2_1.5b/dynamic_vocab_rules.json" --compress_mode order_pool)
-    fi
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V21_DIR}/healed_best.pt" \
         --tokenizer triune_tokenizer.json \
@@ -132,7 +144,6 @@ if [ ! -f "benchmarks/junkie_v2_1_upgraded_memory.json" ]; then
         --nvfp4 \
         --memory_dir "${EVOLVE_DIR}/memory_pack" \
         --memory_alpha 0.12 \
-        "${DYN_EVAL_ARGS[@]}" \
         --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
         --modes "loops_2,adaptive_calm" \
         --max_samples 150 \
