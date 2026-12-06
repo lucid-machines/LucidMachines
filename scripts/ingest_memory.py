@@ -282,6 +282,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--export_replay", type=Path, default=None, help="Optional VerifiedReplayBuffer SQLite path for sleep export")
     p.add_argument("--export_min_recalls", type=int, default=1)
     p.add_argument("--export_max_items", type=int, default=256, help="Max episodic items exported to sleep replay buffer")
+    p.add_argument(
+        "--cursor_file",
+        type=str,
+        default="ingest_cursor.json",
+        help="Resumable shard cursor filename inside --memory_dir (use distinct names when ingesting multiple shard directories into one memory_pack)",
+    )
     return p
 
 
@@ -570,7 +576,7 @@ def main(
 
         if args.fineweb_bin is not None:
             shards = _discover_memmap_shards(args.fineweb_bin)
-            cursor_path = mem_dir / "ingest_cursor.json"
+            cursor_path = mem_dir / str(args.cursor_file)
             completed_shards: list[str] = []
             if cursor_path.is_file():
                 try:

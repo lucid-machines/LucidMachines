@@ -73,6 +73,37 @@ while true; do
     sleep 30
 done
 
+CURRENT_STAGE="stage_4_5_elite_ingest"
+for preset_name in junkie_reasoning_2026 junkie_knowledge_2026; do
+    tier_dir="data/junkie_v2_shards/${preset_name}"
+    if [ -d "$tier_dir" ] && compgen -G "${tier_dir}/*.bin" >/dev/null 2>&1; then
+        log "Stage 4.5: Ingesting downloaded elite tier ${preset_name} (${tier_dir}) into ${EVOLVE_DIR}/memory_pack"
+        write_status "$CURRENT_STAGE" "running" "Ingesting ${preset_name} shards with cursor ingest_cursor_${preset_name}.json"
+        python3 -u scripts/ingest_memory.py \
+            --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
+            --preset junkie-v2-1.5b \
+            --device cuda \
+            --nvfp4 \
+            --batch_size 8 \
+            --chunk_size 512 \
+            --fineweb_bin "$tier_dir" \
+            --dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" \
+            --use_dynamic_tokenizer \
+            --compress_mode order_pool \
+            --max_memmap_tokens 0 \
+            --max_engrams 1000000 \
+            --max_episodic 50000 \
+            --save_every_shards 1 \
+            --cursor_file "ingest_cursor_${preset_name}.json" \
+            --memory_dir "${EVOLVE_DIR}/memory_pack" \
+            --export_replay "${EVOLVE_DIR}/replay_buffer.sqlite" \
+            --export_min_recalls 0 \
+            --export_max_items 256 2>&1 | tee -a "$LOG_FILE"
+    else
+        log "Stage 4.5: No shards found yet in ${tier_dir} — skipping ${preset_name}"
+    fi
+done
+
 CURRENT_STAGE="stage_5_post_ingest_sleep_mutation"
 if [ -f "${SLEEP_DIR}/evolved_best.pt" ]; then
     log "Stage 5: Found existing ${SLEEP_DIR}/evolved_best.pt — skipping Stage 5"

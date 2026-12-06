@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from lucid_machines.data.dataset import CURRICULUM_MIX_PRESETS, _extract_sample_text
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
@@ -1203,3 +1204,24 @@ class TestEngramMemoryCPU(unittest.TestCase):
             self.assertEqual(summary["replay_db"], str(replay_db))
             self.assertGreater(summary["replay_stats"]["total_entries"], exported)
             self.assertEqual(len(summary["generations"]), 1)
+
+    def test_extract_sample_text_frontier_2026_schemas(self) -> None:
+        self.assertIn("junkie_reasoning_2026", CURRICULUM_MIX_PRESETS)
+        self.assertIn("junkie_knowledge_2026", CURRICULUM_MIX_PRESETS)
+
+        s_math = _extract_sample_text({"problem": "2+2?", "generated_solution": "The sum is 4."})
+        self.assertIn("2+2?", s_math)
+        self.assertIn("The sum is 4.", s_math)
+
+        s_prism = _extract_sample_text({"problem": "Prove x=1", "solution": "By identity."})
+        self.assertIn("Prove x=1", s_prism)
+        self.assertIn("By identity.", s_prism)
+
+        s_cf = _extract_sample_text({"query": "Sort a list in Python", "answer": "sorted(xs)"})
+        self.assertIn("Sort a list in Python", s_cf)
+        self.assertIn("sorted(xs)", s_cf)
+
+        s_oc = _extract_sample_text({"input": "Solve DP", "reasoning": "Use memoization", "output": "def dp(): pass"})
+        self.assertIn("Solve DP", s_oc)
+        self.assertIn("<thought>", s_oc)
+        self.assertIn("def dp(): pass", s_oc)

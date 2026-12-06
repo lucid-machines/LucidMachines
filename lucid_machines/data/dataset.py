@@ -38,6 +38,21 @@ CURRICULUM_MIX_PRESETS: dict[str, list[tuple[str, str | None, float]]] = {
         ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
         ("HuggingFaceFW/fineweb-edu", "sample-10BT", 0.05),
     ],
+    "junkie_reasoning_2026": [
+        ("open-thoughts/OpenThoughts3-1.2M", None, 0.30),
+        ("nvidia/OpenCodeReasoning", "split_0", 0.20),
+        ("nvidia/OpenMathInstruct-2", None, 0.20),
+        ("nvidia/Nemotron-PrismMath", None, 0.15),
+        ("allenai/tulu-3-sft-mixture", None, 0.10),
+        ("m-a-p/CodeFeedback-Filtered-Instruction", None, 0.05),
+    ],
+    "junkie_knowledge_2026": [
+        ("HuggingFaceFW/finepdfs-edu", "eng_Latn", 0.35),
+        ("openbmb/Ultra-FineWeb", None, 0.25),
+        ("HuggingFaceTB/finemath", "infiwebmath-4plus", 0.15),
+        ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", 0.15),
+        ("wikimedia/wikipedia", "20231101.en", 0.10),
+    ],
 }
 
 
@@ -122,6 +137,21 @@ def _extract_sample_text(sample: object) -> str:
         return "\n".join(parts)
     if sample.get("question") and sample.get("answer"):
         return f"<user>\n{str(sample['question']).strip()}\n</user>\n<assistant>\n{str(sample['answer']).strip()}\n</assistant>"
+    if sample.get("problem") and (sample.get("generated_solution") or sample.get("solution")):
+        sol = str(sample.get("generated_solution") or sample.get("solution") or "").strip()
+        if sol:
+            return f"<user>\n{str(sample['problem']).strip()}\n</user>\n<assistant>\n{sol}\n</assistant>"
+    if sample.get("query") and sample.get("answer"):
+        ans = str(sample.get("answer") or "").strip()
+        if ans:
+            return f"<user>\n{str(sample['query']).strip()}\n</user>\n<assistant>\n{ans}\n</assistant>"
+    if isinstance(sample.get("input"), str) and isinstance(sample.get("output"), str):
+        inp_s = sample["input"].strip()
+        out_s = sample["output"].strip()
+        if inp_s and out_s:
+            reason_s = str(sample.get("reasoning") or "").strip()
+            body = f"<thought>\n{reason_s}\n</thought>\n{out_s}" if reason_s else out_s
+            return f"<user>\n{inp_s}\n</user>\n<assistant>\n{body}\n</assistant>"
     if sample.get("prompt"):
         p = str(sample.get("prompt", "")).strip()
         c = str(sample.get("completion") or sample.get("response") or "").strip()

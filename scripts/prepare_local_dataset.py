@@ -21,7 +21,7 @@ def _ensure_hf_env() -> str | None:
     """Ensure HF Hub timeouts and HF_TOKEN (env or .env) are loaded before opening streams."""
     os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "30")
-    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
     if token:
         return token
@@ -58,6 +58,8 @@ DEFAULT_PRESET_TOKENS: dict[str, int] = {
     "junkie_stage2": 2_000_000_000,
     "junkie_tool_sft": 500_000_000,
     "junkie_agentic": 1_000_000_000,
+    "junkie_reasoning_2026": 15_000_000_000,
+    "junkie_knowledge_2026": 55_000_000_000,
 }
 DEFAULT_SHARD_TOKENS: int = 100_000_000
 
@@ -110,15 +112,26 @@ def _default_stream_factory(repo: str, cfg: str | None) -> Iterator[dict]:
         return _local_iter()
 
     token = _ensure_hf_env()
-    ds = load_dataset(
-        repo,
-        name=cfg,
-        split="train",
-        streaming=True,
-        token=token,
-        download_config=DownloadConfig(max_retries=10, resume_download=True),
-    )
-    return iter(ds)
+    last_exc: Exception | None = None
+    for split_name in ("train", "en", "split_0"):
+        try:
+            ds = load_dataset(
+                repo,
+                name=cfg,
+                split=split_name,
+                streaming=True,
+                token=token,
+                download_config=DownloadConfig(max_retries=10, resume_download=True),
+            )
+            return iter(ds)
+        except ValueError as exc:
+            last_exc = exc
+            if "Bad split" in str(exc) or "Unknown split" in str(exc):
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError(f"Could not open dataset stream for {repo}/{cfg}")
 
 
 def _open_weighted_streams(
@@ -419,6 +432,7 @@ def prepare_dataset(
     max_new_shards: int | None = None,
     max_shards_on_disk: int | None = None,
     max_disk_gb: float | None = None,
+    min_free_gb: float | None = None,
     stream_factory: Callable[[str, str | None], Iterator[dict]] | None = None,
     tokenizer=None,
 ) -> dict:
@@ -581,6 +595,14 @@ def prepare_dataset(
                 break
             if not pool.has_pending() and not carry_buf:
                 break
+            if min_free_gb is not None and float(min_free_gb) > 0.0:
+                free_gb = shutil.disk_usage(shard_dir).free / float(1024**3)
+                if free_gb < float(min_free_gb):
+                    print(
+                        f"Stopping cleanly: free disk {free_gb:.1f} GB < min_free_gb={float(min_free_gb):.1f} GB",
+                        flush=True,
+                    )
+                    break
             written_s = _write_token_file(
                 s_path,
                 s_target,
@@ -694,6 +716,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--bootstrap_shards", type=int, default=None, help="Stop after writing at most K new shards")
     parser.add_argument("--max_shards_on_disk", type=int, default=None, help="Rotating window cap on resident .bin shards")
     parser.add_argument("--max_disk_gb", type=float, default=None, help="Rotating disk cap (GB) for resident .bin shards")
+    parser.add_argument(
+        "--min_free_gb",
+        type=float,
+        default=None,
+        help="Stop writing new shards cleanly when free disk drops below this many GB",
+    )
     parser.add_argument("--sharded", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--force", action="store_true")
     return parser
@@ -726,6 +754,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
             max_new_shards=args.bootstrap_shards,
             max_shards_on_disk=args.max_shards_on_disk,
             max_disk_gb=args.max_disk_gb,
+            min_free_gb=args.min_free_gb,
         )
         results.append(res)
     return results
