@@ -1267,3 +1267,50 @@ class TestEngramMemoryCPU(unittest.TestCase):
             delta2, hits2 = loaded.retrieve_engram_residual(inp, hidden, alpha=0.15)
             self.assertEqual(hits2, hits)
             self.assertLess((delta2 - delta).abs().max().item(), 1e-4)
+
+    def test_eval_downstream_batched_greedy_matches_single(self) -> None:
+        from scripts.eval_downstream import _generate_greedy_eval, _generate_greedy_eval_batch
+
+        torch.manual_seed(404)
+        tok = _TestTokenizer()
+        cfg = self._tiny_cfg(vocab_size=64, hidden_dim=32, rope_max_seq_len=64)
+        model = JunkieV2Transformer(cfg)
+        model.eval()
+        prompts = [
+            "Compute 2+2",
+            "Solve step by step: 14 * 3 + 9",
+            "Short",
+            "A slightly longer prompt to test mixed lengths in length-sorted batches",
+            "Another question: what is the remainder when 97 is divided by 5?",
+        ]
+        single_out = [
+            _generate_greedy_eval(
+                model,
+                tok,
+                p,
+                "loops_2",
+                max_new_tokens=8,
+                max_seq_len=64,
+                device=torch.device("cpu"),
+                calm_tau=0.20,
+                calm_entropy_beta=0.25,
+                calm_calib_entropy=3.5,
+                base_vocab_limit=64,
+            )
+            for p in prompts
+        ]
+        batch_out = _generate_greedy_eval_batch(
+            model,
+            tok,
+            prompts,
+            "loops_2",
+            batch_size=3,
+            max_new_tokens=8,
+            max_seq_len=64,
+            device=torch.device("cpu"),
+            calm_tau=0.20,
+            calm_entropy_beta=0.25,
+            calm_calib_entropy=3.5,
+            base_vocab_limit=64,
+        )
+        self.assertEqual(batch_out, single_out)

@@ -394,6 +394,111 @@ def _generate_greedy_eval(
 
 
 @torch.no_grad()
+def _generate_greedy_eval_batch(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    prompts: list[str],
+    mode: str,
+    *,
+    batch_size: int = 8,
+    max_new_tokens: int,
+    max_seq_len: int,
+    device: torch.device,
+    calm_tau: float,
+    calm_entropy_beta: float,
+    calm_calib_entropy: float,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
+    base_vocab_limit: Optional[int] = None,
+) -> list[tuple[str, int]]:
+    """Length-sorted right-padded exact causal batched greedy generation."""
+    if not prompts:
+        return []
+    if int(batch_size) <= 1 or len(prompts) <= 1:
+        return [
+            _generate_greedy_eval(
+                model,
+                tokenizer,
+                p,
+                mode,
+                max_new_tokens=max_new_tokens,
+                max_seq_len=max_seq_len,
+                device=device,
+                calm_tau=calm_tau,
+                calm_entropy_beta=calm_entropy_beta,
+                calm_calib_entropy=calm_calib_entropy,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                memory_alpha=memory_alpha,
+                base_vocab_limit=base_vocab_limit,
+            )
+            for p in prompts
+        ]
+
+    keep = max(8, int(max_seq_len) - int(max_new_tokens))
+    encoded: list[list[int]] = []
+    for p in prompts:
+        ids = list(tokenizer.encode(p).ids) or [1]
+        encoded.append(ids[-keep:])
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    order = sorted(range(len(prompts)), key=lambda idx: len(encoded[idx]))
+    results: list[tuple[str, int]] = [("", 0)] * len(prompts)
+    bs = max(1, int(batch_size))
+    n_steps = max(1, int(max_new_tokens))
+
+    for start in range(0, len(order), bs):
+        grp_idx = order[start : start + bs]
+        grp_len = len(grp_idx)
+        prompt_lens = [len(encoded[i]) for i in grp_idx]
+        max_p = max(prompt_lens)
+        seq = torch.zeros((grp_len, max_p + n_steps), dtype=torch.long, device=device)
+        for row_i, orig_i in enumerate(grp_idx):
+            ids = encoded[orig_i]
+            seq[row_i, : len(ids)] = torch.tensor(ids, dtype=torch.long, device=device)
+
+        cur_pos = list(prompt_lens)
+        done = [False] * grp_len
+        gen_ids: list[list[int]] = [[] for _ in range(grp_len)]
+        loops_acc = [0] * grp_len
+
+        for _step in range(n_steps):
+            active_rows = [r for r in range(grp_len) if not done[r]]
+            if not active_rows:
+                break
+            active_max = max(cur_pos[r] for r in active_rows)
+            logits, st = _forward_with_mode(
+                model,
+                seq[:, :active_max],
+                mode,
+                calm_tau=calm_tau,
+                calm_entropy_beta=calm_entropy_beta,
+                calm_calib_entropy=calm_calib_entropy,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                memory_alpha=memory_alpha,
+            )
+            used_l = int(st.get("loops_used", 0))
+            for r in active_rows:
+                next_logits = logits[r, cur_pos[r] - 1].float().clone()
+                if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
+                    next_logits[int(base_vocab_limit) :] = float("-inf")
+                next_tok = int(next_logits.argmax(dim=-1).item())
+                gen_ids[r].append(next_tok)
+                seq[r, cur_pos[r]] = next_tok
+                cur_pos[r] += 1
+                loops_acc[r] += used_l
+                if next_tok == 3 or (eos_id is not None and next_tok == int(eos_id)):
+                    done[r] = True
+
+        for r, orig_i in enumerate(grp_idx):
+            results[orig_i] = (tokenizer.decode(gen_ids[r]).strip(), loops_acc[r])
+
+    return results
+
+
+@torch.no_grad()
 def evaluate_model_on_tasks(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -410,6 +515,7 @@ def evaluate_model_on_tasks(
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
     memory_alpha: float = 0.12,
     gsm8k_max_new_tokens: int = 96,
+    eval_batch_size: int = 0,
 ) -> dict[str, Any]:
     """Run multiple-choice & generative evaluation and exit-compute accounting across modes."""
     dev = device or next(model.parameters()).device
@@ -449,70 +555,72 @@ def evaluate_model_on_tasks(
             correct = 0
             correct_norm = 0
             is_generative = bool(items and items[0].get("kind") == "generative")
-            for item in items:
-                if item.get("kind") == "generative":
-                    pred_txt, loops_sum = _generate_greedy_eval(
-                        model,
-                        tokenizer,
-                        item["context"],
-                        mode,
-                        max_new_tokens=gsm8k_max_new_tokens,
-                        max_seq_len=max_seq_len,
-                        device=dev,
-                        calm_tau=calm_tau,
-                        calm_entropy_beta=calm_entropy_beta,
-                        calm_calib_entropy=calm_calib_entropy,
-                        memory=memory,
-                        memory_cartridge=memory_cartridge,
-                        memory_alpha=memory_alpha,
-                        base_vocab_limit=base_vocab_sz,
-                    )
+            if is_generative:
+                eff_gen_bs = int(eval_batch_size) if int(eval_batch_size) > 0 else (8 if dev.type == "cuda" else 1)
+                gen_out = _generate_greedy_eval_batch(
+                    model,
+                    tokenizer,
+                    [str(it["context"]) for it in items],
+                    mode,
+                    batch_size=eff_gen_bs,
+                    max_new_tokens=gsm8k_max_new_tokens,
+                    max_seq_len=max_seq_len,
+                    device=dev,
+                    calm_tau=calm_tau,
+                    calm_entropy_beta=calm_entropy_beta,
+                    calm_calib_entropy=calm_calib_entropy,
+                    memory=memory,
+                    memory_cartridge=memory_cartridge,
+                    memory_alpha=memory_alpha,
+                    base_vocab_limit=base_vocab_sz,
+                )
+                for item, (pred_txt, loops_sum) in zip(items, gen_out):
                     if loops_sum > 0:
                         loops_vals.append(float(loops_sum) / max(1, gsm8k_max_new_tokens))
                     pred_num = _extract_numeric_answer(pred_txt)
                     if pred_num is not None and pred_num == str(item["gold_answer"]):
                         correct += 1
                         correct_norm += 1
-                    continue
+            else:
+                for item in items:
+                    raw_scores = []
+                    norm_scores = []
+                    for choice in item["choices"]:
+                        ids, ctx_len = _encode_pair(tokenizer, item["context"], choice, max_seq_len=max_seq_len)
+                        inp = torch.tensor([ids], dtype=torch.long, device=dev)
+                        logits, st = _forward_with_mode(
+                            model,
+                            inp,
+                            mode,
+                            calm_tau=calm_tau,
+                            calm_entropy_beta=calm_entropy_beta,
+                            calm_calib_entropy=calm_calib_entropy,
+                            memory=memory,
+                            memory_cartridge=memory_cartridge,
+                            memory_alpha=memory_alpha,
+                        )
+                        shift_logits = logits[:, ctx_len - 1 : -1, :].float()
+                        shift_targets = inp[:, ctx_len:]
+                        log_probs = F.log_softmax(shift_logits, dim=-1)
+                        tok_lp = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+                        ll = float(tok_lp.sum().item())
+                        raw_scores.append(ll)
+                        norm_scores.append(ll / max(1, len(choice.encode("utf-8"))))
+                        for k in range(3):
+                            mode_exit_counts[k] += st["exit_counts"][k]
+                        if st.get("loops_used"):
+                            loops_vals.append(float(st["loops_used"]))
+                        if st["effective_threshold"] is not None:
+                            eff_taus.append(float(st["effective_threshold"]))
+                        if st["reflex_entropy_mean"] is not None:
+                            entropies.append(float(st["reflex_entropy_mean"]))
 
-                raw_scores = []
-                norm_scores = []
-                for choice in item["choices"]:
-                    ids, ctx_len = _encode_pair(tokenizer, item["context"], choice, max_seq_len=max_seq_len)
-                    inp = torch.tensor([ids], dtype=torch.long, device=dev)
-                    logits, st = _forward_with_mode(
-                        model,
-                        inp,
-                        mode,
-                        calm_tau=calm_tau,
-                        calm_entropy_beta=calm_entropy_beta,
-                        calm_calib_entropy=calm_calib_entropy,
-                        memory=memory,
-                        memory_cartridge=memory_cartridge,
-                        memory_alpha=memory_alpha,
-                    )
-                    shift_logits = logits[:, ctx_len - 1 : -1, :].float()
-                    shift_targets = inp[:, ctx_len:]
-                    log_probs = F.log_softmax(shift_logits, dim=-1)
-                    tok_lp = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
-                    ll = float(tok_lp.sum().item())
-                    raw_scores.append(ll)
-                    norm_scores.append(ll / max(1, len(choice.encode("utf-8"))))
-                    for k in range(3):
-                        mode_exit_counts[k] += st["exit_counts"][k]
-                    if st.get("loops_used"):
-                        loops_vals.append(float(st["loops_used"]))
-                    if st["effective_threshold"] is not None:
-                        eff_taus.append(float(st["effective_threshold"]))
-                    if st["reflex_entropy_mean"] is not None:
-                        entropies.append(float(st["reflex_entropy_mean"]))
-
-                pred_raw = max(range(len(raw_scores)), key=lambda idx: raw_scores[idx])
-                pred_norm = max(range(len(norm_scores)), key=lambda idx: norm_scores[idx])
-                if pred_raw == int(item["label"]):
-                    correct += 1
-                if pred_norm == int(item["label"]):
-                    correct_norm += 1
+                    pred_raw = max(range(len(raw_scores)), key=lambda idx: raw_scores[idx])
+                    pred_norm = max(range(len(norm_scores)), key=lambda idx: norm_scores[idx])
+                    if pred_raw == int(item["label"]):
+                        correct += 1
+                    if pred_norm == int(item["label"]):
+                        correct_norm += 1
 
             n_i = max(1, len(items))
             mode_tasks[task_name] = {
@@ -707,6 +815,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
     p.add_argument("--memory_alpha", type=float, default=0.12)
     p.add_argument("--gsm8k_max_new_tokens", type=int, default=96)
+    p.add_argument(
+        "--eval_batch_size",
+        type=int,
+        default=0,
+        help="Batch size for generative eval tasks like GSM8K (0 = auto: 8 on CUDA, 1 on CPU)",
+    )
     p.add_argument("--output_json", type=str, default="benchmarks/downstream_eval_results.json")
     p.add_argument("--allow_untrained_fallback", action="store_true")
     p.add_argument("--use_lm_eval", action="store_true")
@@ -804,6 +918,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         memory_cartridge=mem_cartridge,
         memory_alpha=args.memory_alpha,
         gsm8k_max_new_tokens=args.gsm8k_max_new_tokens,
+        eval_batch_size=args.eval_batch_size,
     )
     payload = {
         "hardware": get_system_telemetry(),
