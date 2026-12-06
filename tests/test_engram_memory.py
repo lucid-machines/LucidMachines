@@ -864,3 +864,174 @@ class TestEngramMemoryCPU(unittest.TestCase):
             dynamic_tokenizer=dyn,
         )
         self.assertIsInstance(sample_txt, str)
+
+        masked_txt = greedy_generate(
+            model,
+            stub_tok,
+            "ab cd ef",
+            torch.device("cpu"),
+            max_new_tokens=6,
+            num_loops=2,
+            temperature=0.45,
+            top_p=0.85,
+            seed=42,
+            dynamic_tokenizer=dyn,
+            max_token_id=100,
+            compress_prompt=False,
+        )
+        self.assertIsInstance(masked_txt, str)
+
+    def test_eval_downstream_junkie_v2_synthetic_and_nvfp4_cpu(self) -> None:
+        from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
+        from scripts.eval_downstream import main as eval_main
+
+        cfg = JunkieV2Config(
+            vocab_size=32000,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=2,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            expert_hidden_multiplier=2,
+            default_loops=2,
+        )
+        model = JunkieV2Transformer(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_path = tmp_dir / "tiny_v2.pt"
+            out_json = tmp_dir / "eval_out.json"
+            torch.save(
+                {
+                    "preset": "junkie-v2-tiny-test",
+                    "step": 10,
+                    "model_config": cfg.__dict__,
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+            res = eval_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--device",
+                    "cpu",
+                    "--nvfp4",
+                    "--tasks",
+                    "synthetic_mc",
+                    "--modes",
+                    "loops_2,adaptive_calm",
+                    "--max_samples",
+                    "4",
+                    "--output_json",
+                    str(out_json),
+                ]
+            )
+            self.assertEqual(res["model_meta"]["architecture"], "JunkieV2Transformer")
+            self.assertTrue(res["model_meta"]["nvfp4"])
+            self.assertIn("loops_2", res["modes"])
+            self.assertIn("adaptive_calm", res["modes"])
+            self.assertEqual(res["modes"]["loops_2"]["by_task"]["synthetic_mc"]["samples"], 4)
+            self.assertTrue(out_json.is_file())
+
+    def test_ingest_memory_full_shards_and_cursor_resume(self) -> None:
+        from scripts.ingest_memory import main as ingest_main
+
+        class _SimpleTok:
+            def get_vocab_size(self) -> int:
+                return 256
+
+            def encode(self, txt: str):
+                encoded = [ord(c) % 256 for c in txt] or [1]
+
+                class _Enc:
+                    ids = encoded
+
+                return _Enc()
+
+            def decode(self, ids: list[int]) -> str:
+                return " ".join(str(i) for i in ids)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            cfg_path = tmp_dir / "tiny_v2.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "model_name": "tiny-v2-ingest-resume",
+                        "hidden_dim": 64,
+                        "num_heads": 4,
+                        "head_dim": 16,
+                        "num_prelude_layers": 1,
+                        "num_loop_layers": 2,
+                        "num_coda_layers": 1,
+                        "num_experts": 4,
+                        "num_plastic_experts": 1,
+                        "top_k_experts": 2,
+                        "expert_hidden_multiplier": 2,
+                        "default_loops": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            shard_dir = tmp_dir / "shards"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            rng = np.random.default_rng(7)
+            rng.integers(5, 250, size=180, dtype=np.uint16).tofile(shard_dir / "shard_0000.bin")
+            rng.integers(5, 250, size=180, dtype=np.uint16).tofile(shard_dir / "shard_0001.bin")
+            mem_dir = tmp_dir / "mem"
+
+            summary1 = ingest_main(
+                [
+                    "--preset",
+                    str(cfg_path),
+                    "--fineweb_bin",
+                    str(shard_dir),
+                    "--max_memmap_tokens",
+                    "0",
+                    "--save_every_shards",
+                    "1",
+                    "--chunk_size",
+                    "64",
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--device",
+                    "cpu",
+                ],
+                tokenizer=_SimpleTok(),
+            )
+            self.assertEqual(summary1["memmap_tokens_ingested"], 360)
+            cursor = json.loads((mem_dir / "ingest_cursor.json").read_text(encoding="utf-8"))
+            self.assertEqual(cursor["completed_shards"], ["shard_0000.bin", "shard_0001.bin"])
+
+            # Add shard_0002 and verify resume skips shards 0 and 1 cleanly
+            rng.integers(5, 250, size=180, dtype=np.uint16).tofile(shard_dir / "shard_0002.bin")
+            summary2 = ingest_main(
+                [
+                    "--preset",
+                    str(cfg_path),
+                    "--fineweb_bin",
+                    str(shard_dir),
+                    "--max_memmap_tokens",
+                    "0",
+                    "--save_every_shards",
+                    "1",
+                    "--chunk_size",
+                    "64",
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--device",
+                    "cpu",
+                ],
+                tokenizer=_SimpleTok(),
+            )
+            self.assertEqual(summary2["memmap_tokens_ingested"], 180)
+            cursor2 = json.loads((mem_dir / "ingest_cursor.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                cursor2["completed_shards"],
+                ["shard_0000.bin", "shard_0001.bin", "shard_0002.bin"],
+            )
+            self.assertEqual(cursor2["skipped_resumed_shards"], 2)

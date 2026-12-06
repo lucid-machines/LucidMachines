@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Offline & HuggingFace Multiple-Choice Downstream Evaluation Harness for TriuneTransformer.
+"""Offline & HuggingFace Public Downstream Benchmark Harness for TriuneTransformer & Junkie v2.
 
-Evaluates full Cortex, static Limbic/Reflex exits, static Conformal CALM, and
-entropy-guarded Conformal CALM across standard zero-shot tasks (ARC-Easy, ARC-Challenge,
-PIQA, HellaSwag, BoolQ, or offline synthetic_mc) and optional EleutherAI lm-eval.
+Evaluates TriuneTransformer (`cortex`, `limbic`, `reflex`, `calm`, `calm_entropy_guard`) and
+JunkieV2Transformer (`loops_2`, `loops_4`, `adaptive_calm`) with optional NVFP4 quantization
+and 3-tier HashEngram + DeltaNet memory across standard public benchmarks
+(ARC-Easy, ARC-Challenge, PIQA, HellaSwag, BoolQ, WinoGrande, MMLU, GSM8K, or synthetic_mc)
+plus an optional EleutherAI lm-eval LM adapter.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gc
 import json
 import math
 import random
+import re
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +32,14 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from lucid_machines.data.tokenizer import load_tokenizer
+from lucid_machines.inference import (
+    build_junkie_v2_from_checkpoint,
+    is_junkie_v2_checkpoint,
+    safe_torch_load,
+)
+from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
+from lucid_machines.model.fp4 import convert_to_nvfp4
+from lucid_machines.model.junkie_v2 import JunkieV2Transformer
 
 
 def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
@@ -114,7 +127,91 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
                 break
         return out
 
+    if t_key == "winogrande":
+        ds = load_dataset("allenai/winogrande", "winogrande_xl", split="validation")
+        out = []
+        for row in ds:
+            sent = str(row["sentence"])
+            opt1, opt2 = str(row["option1"]), str(row["option2"])
+            ans = str(row["answer"]).strip()
+            if ans not in ("1", "2"):
+                continue
+            if "_" in sent:
+                prefix, suffix = sent.split("_", 1)
+                ctx = prefix.rstrip()
+                choices = [f"{opt1}{suffix}", f"{opt2}{suffix}"]
+            else:
+                ctx = sent
+                choices = [opt1, opt2]
+            out.append({"context": ctx, "choices": choices, "label": int(ans) - 1})
+            if len(out) >= max_samples:
+                break
+        return out
+
+    if t_key == "mmlu":
+        try:
+            ds = load_dataset("cais/mmlu", "all", split="validation")
+        except Exception:
+            ds = load_dataset("cais/mmlu", "all", split="test")
+        out = []
+        for row in ds:
+            choices = [str(c) for c in row["choices"]]
+            lbl = int(row["answer"])
+            if len(choices) < 2 or not (0 <= lbl < len(choices)):
+                continue
+            out.append({"context": f"Question: {str(row['question']).strip()}\nAnswer:", "choices": choices, "label": lbl})
+            if len(out) >= max_samples:
+                break
+        return out
+
+    if t_key == "gsm8k":
+        ds = load_dataset("openai/gsm8k", "main", split="test")
+        out = []
+        for row in ds:
+            gold = _extract_numeric_answer(str(row["answer"]))
+            if gold is None:
+                continue
+            out.append(
+                {
+                    "kind": "generative",
+                    "context": f"Question: {str(row['question']).strip()}\nLet's solve step by step.\nAnswer:",
+                    "gold_answer": gold,
+                    "raw_answer": str(row["answer"]),
+                }
+            )
+            if len(out) >= max_samples:
+                break
+        return out
+
     raise ValueError(f"Unsupported task: {task!r}")
+
+
+_NUM_RE = re.compile(r"[-+]?\d[\d,]*(?:\.\d+)?")
+
+
+def _normalize_number_str(raw: str) -> str:
+    s = raw.strip().replace(",", "")
+    if s.startswith("+"):
+        s = s[1:]
+    try:
+        val = float(s)
+        if math.isfinite(val) and abs(val - round(val)) < 1e-9:
+            return str(int(round(val)))
+        return str(val)
+    except ValueError:
+        return s
+
+
+def _extract_numeric_answer(text: str) -> Optional[str]:
+    if "####" in text:
+        tail = text.split("####")[-1]
+        m = _NUM_RE.search(tail)
+        if m:
+            return _normalize_number_str(m.group(0))
+    matches = _NUM_RE.findall(text)
+    if matches:
+        return _normalize_number_str(matches[-1])
+    return None
 
 
 def _encode_pair(tokenizer: Any, context: str, choice: str, max_seq_len: int) -> tuple[list[int], int]:
@@ -141,9 +238,52 @@ def _forward_with_mode(
     calm_tau: float,
     calm_entropy_beta: float,
     calm_calib_entropy: float,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    stats: dict[str, Any] = {"exit_counts": [0, 0, 0], "effective_threshold": calm_tau, "reflex_entropy_mean": None}
     n_tok = int(input_ids.numel())
+    if isinstance(model, JunkieV2Transformer):
+        mode_map = {
+            "loops_2": (2, False, "jev"),
+            "limbic": (2, False, "jev"),
+            "loops_4": (4, False, "jev"),
+            "cortex": (4, False, "jev"),
+            "reflex": (1, False, "jev"),
+            "adaptive_calm": (4, True, "calm_jev"),
+            "calm": (4, True, "calm_jev"),
+            "calm_entropy_guard": (4, True, "calm_jev"),
+        }
+        if mode not in mode_map:
+            raise ValueError(f"Unknown JunkieV2 eval mode: {mode!r}")
+        num_loops, adapt, policy = mode_map[mode]
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if input_ids.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            out = model(
+                input_ids,
+                num_loops=num_loops,
+                adaptive_halt=adapt,
+                exit_policy=policy,
+                return_dict=True,
+                update_stats=False,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                update_cartridge=False,
+                memory_alpha=float(memory_alpha),
+            )
+        used = int(getattr(out, "loops_used", num_loops) or num_loops)
+        return out.logits, {
+            "exit_counts": [0, n_tok, 0] if used <= 2 else [0, 0, n_tok],
+            "effective_threshold": calm_tau,
+            "reflex_entropy_mean": None,
+            "loops_used": used,
+        }
+
+    stats: dict[str, Any] = {"exit_counts": [0, 0, 0], "effective_threshold": calm_tau, "reflex_entropy_mean": None}
     if mode == "cortex":
         out = model(input_ids, force_depth=2)
         logits = out[0] if isinstance(out, tuple) else out
@@ -186,6 +326,57 @@ def _forward_with_mode(
 
 
 @torch.no_grad()
+def _generate_greedy_eval(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    prompt: str,
+    mode: str,
+    *,
+    max_new_tokens: int,
+    max_seq_len: int,
+    device: torch.device,
+    calm_tau: float,
+    calm_entropy_beta: float,
+    calm_calib_entropy: float,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
+    base_vocab_limit: Optional[int] = None,
+) -> tuple[str, int]:
+    ids = list(tokenizer.encode(prompt).ids)
+    if not ids:
+        ids = [1]
+    keep = max(8, int(max_seq_len) - int(max_new_tokens))
+    ids = ids[-keep:]
+    seq = torch.tensor([ids], dtype=torch.long, device=device)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    gen_ids: list[int] = []
+    loops_acc = 0
+    for _ in range(max(1, int(max_new_tokens))):
+        logits, st = _forward_with_mode(
+            model,
+            seq,
+            mode,
+            calm_tau=calm_tau,
+            calm_entropy_beta=calm_entropy_beta,
+            calm_calib_entropy=calm_calib_entropy,
+            memory=memory,
+            memory_cartridge=memory_cartridge,
+            memory_alpha=memory_alpha,
+        )
+        loops_acc += int(st.get("loops_used", 0))
+        next_logits = logits[0, -1].float().clone()
+        if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
+            next_logits[int(base_vocab_limit) :] = float("-inf")
+        next_tok = int(next_logits.argmax(dim=-1).item())
+        gen_ids.append(next_tok)
+        seq = torch.cat([seq, torch.tensor([[next_tok]], dtype=torch.long, device=device)], dim=1)
+        if next_tok == 3 or (eos_id is not None and next_tok == int(eos_id)):
+            break
+    return tokenizer.decode(gen_ids).strip(), loops_acc
+
+
+@torch.no_grad()
 def evaluate_model_on_tasks(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -198,8 +389,12 @@ def evaluate_model_on_tasks(
     calm_calib_entropy: float = 3.5,
     max_seq_len: int = 512,
     device: torch.device | None = None,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
+    gsm8k_max_new_tokens: int = 96,
 ) -> dict[str, Any]:
-    """Run multiple-choice log-likelihood accuracy and exit-compute accounting across modes."""
+    """Run multiple-choice & generative evaluation and exit-compute accounting across modes."""
     dev = device or next(model.parameters()).device
     model.eval()
     num_layers = int(getattr(model, "num_layers", 8))
@@ -208,6 +403,7 @@ def evaluate_model_on_tasks(
         int(getattr(model, "limbic_exit_layer", max(1, (num_layers * 5) // 8))) + 1,
         num_layers,
     ]
+    base_vocab_sz = int(tokenizer.get_vocab_size()) if hasattr(tokenizer, "get_vocab_size") else None
 
     task_datasets = {t: _load_task_examples(t, max_samples=max_samples) for t in tasks}
     results: dict[str, Any] = {
@@ -216,6 +412,7 @@ def evaluate_model_on_tasks(
         "calm_tau": calm_tau,
         "calm_entropy_beta": calm_entropy_beta,
         "calm_calib_entropy": calm_calib_entropy,
+        "memory_enabled": bool(memory is not None or memory_cartridge is not None),
     }
 
     for mode in modes:
@@ -229,11 +426,38 @@ def evaluate_model_on_tasks(
         mode_exit_counts = [0, 0, 0]
         eff_taus: list[float] = []
         entropies: list[float] = []
+        loops_vals: list[float] = []
 
         for task_name, items in task_datasets.items():
             correct = 0
             correct_norm = 0
+            is_generative = bool(items and items[0].get("kind") == "generative")
             for item in items:
+                if item.get("kind") == "generative":
+                    pred_txt, loops_sum = _generate_greedy_eval(
+                        model,
+                        tokenizer,
+                        item["context"],
+                        mode,
+                        max_new_tokens=gsm8k_max_new_tokens,
+                        max_seq_len=max_seq_len,
+                        device=dev,
+                        calm_tau=calm_tau,
+                        calm_entropy_beta=calm_entropy_beta,
+                        calm_calib_entropy=calm_calib_entropy,
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        memory_alpha=memory_alpha,
+                        base_vocab_limit=base_vocab_sz,
+                    )
+                    if loops_sum > 0:
+                        loops_vals.append(float(loops_sum) / max(1, gsm8k_max_new_tokens))
+                    pred_num = _extract_numeric_answer(pred_txt)
+                    if pred_num is not None and pred_num == str(item["gold_answer"]):
+                        correct += 1
+                        correct_norm += 1
+                    continue
+
                 raw_scores = []
                 norm_scores = []
                 for choice in item["choices"]:
@@ -246,6 +470,9 @@ def evaluate_model_on_tasks(
                         calm_tau=calm_tau,
                         calm_entropy_beta=calm_entropy_beta,
                         calm_calib_entropy=calm_calib_entropy,
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        memory_alpha=memory_alpha,
                     )
                     shift_logits = logits[:, ctx_len - 1 : -1, :].float()
                     shift_targets = inp[:, ctx_len:]
@@ -256,6 +483,8 @@ def evaluate_model_on_tasks(
                     norm_scores.append(ll / max(1, len(choice.encode("utf-8"))))
                     for k in range(3):
                         mode_exit_counts[k] += st["exit_counts"][k]
+                    if st.get("loops_used"):
+                        loops_vals.append(float(st["loops_used"]))
                     if st["effective_threshold"] is not None:
                         eff_taus.append(float(st["effective_threshold"]))
                     if st["reflex_entropy_mean"] is not None:
@@ -273,6 +502,7 @@ def evaluate_model_on_tasks(
                 "samples": len(items),
                 "acc": round(correct / n_i, 4),
                 "acc_norm": round(correct_norm / n_i, 4),
+                **({"task_type": "generative"} if is_generative else {}),
             }
             total_acc_num += correct
             total_norm_num += correct_norm
@@ -292,6 +522,7 @@ def evaluate_model_on_tasks(
                 "cortex": round(mode_exit_counts[2] / tot_tok, 4),
             },
             "avg_layers": round(avg_layers, 3),
+            "avg_loops": round(sum(loops_vals) / len(loops_vals), 3) if loops_vals else None,
             "theoretical_flop_savings_pct": round(flop_savings_pct, 2),
             "mean_effective_tau": round(sum(eff_taus) / max(1, len(eff_taus)), 4),
             "mean_reflex_entropy": round(sum(entropies) / max(1, len(entropies)), 4) if entropies else None,
@@ -300,8 +531,147 @@ def evaluate_model_on_tasks(
     return results
 
 
+def build_lm_eval_adapter(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    device: torch.device,
+    *,
+    num_loops: int = 2,
+    adaptive_halt: bool = False,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
+    max_seq_len: int = 512,
+) -> Any:
+    """Create an EleutherAI ``lm_eval.api.model.LM`` adapter when ``lm_eval`` is installed."""
+    from lm_eval.api.model import LM  # type: ignore
+
+    class JunkieV2LMEvalAdapter(LM):
+        def __init__(self) -> None:
+            super().__init__()
+            self._device = device
+            self._base_vocab = int(tokenizer.get_vocab_size()) if hasattr(tokenizer, "get_vocab_size") else None
+
+        @property
+        def eot_token_id(self) -> int:
+            return int(getattr(tokenizer, "eos_token_id", None) or 3)
+
+        @property
+        def max_length(self) -> int:
+            return int(max_seq_len)
+
+        @property
+        def max_gen_toks(self) -> int:
+            return 128
+
+        @property
+        def batch_size(self) -> int:
+            return 1
+
+        @property
+        def device(self) -> torch.device:
+            return self._device
+
+        def tok_encode(self, string: str, **_kwargs: Any) -> list[int]:
+            return list(tokenizer.encode(string).ids)
+
+        def tok_decode(self, tokens: list[int], **_kwargs: Any) -> str:
+            return tokenizer.decode(tokens)
+
+        @torch.no_grad()
+        def _score_pair(self, ctx_ids: list[int], cont_ids: list[int]) -> tuple[float, bool]:
+            ids = (ctx_ids + cont_ids)[-max_seq_len:]
+            keep_cont = min(len(cont_ids), max(1, len(ids) - 1))
+            ctx_len = len(ids) - keep_cont
+            inp = torch.tensor([ids], dtype=torch.long, device=self._device)
+            mode = "adaptive_calm" if adaptive_halt else ("loops_4" if num_loops >= 4 else "loops_2")
+            logits, _ = _forward_with_mode(
+                model,
+                inp,
+                mode,
+                calm_tau=0.20,
+                calm_entropy_beta=0.25,
+                calm_calib_entropy=3.5,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                memory_alpha=memory_alpha,
+            )
+            shift_logits = logits[:, ctx_len - 1 : -1, :].float()
+            shift_targets = inp[:, ctx_len:]
+            log_probs = F.log_softmax(shift_logits, dim=-1)
+            tok_lp = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
+            ll = float(tok_lp.sum().item())
+            is_greedy = bool((shift_logits.argmax(dim=-1) == shift_targets).all().item())
+            return ll, is_greedy
+
+        def loglikelihood(self, requests: list[Any]) -> list[tuple[float, bool]]:
+            out = []
+            for req in requests:
+                ctx, cont = req.args
+                c_ids = self.tok_encode(ctx) or [self.eot_token_id]
+                k_ids = self.tok_encode(cont) or [self.eot_token_id]
+                out.append(self._score_pair(c_ids, k_ids))
+            return out
+
+        def loglikelihood_rolling(self, requests: list[Any]) -> list[float]:
+            out = []
+            for req in requests:
+                (text,) = req.args
+                t_ids = self.tok_encode(text) or [self.eot_token_id]
+                ll, _ = self._score_pair([t_ids[0]], t_ids[1:] or [self.eot_token_id])
+                out.append(ll)
+            return out
+
+        def generate_until(self, requests: list[Any]) -> list[str]:
+            out = []
+            mode = "adaptive_calm" if adaptive_halt else ("loops_4" if num_loops >= 4 else "loops_2")
+            for req in requests:
+                ctx, gen_kwargs = req.args
+                max_tok = int((gen_kwargs or {}).get("max_gen_toks", self.max_gen_toks))
+                txt, _ = _generate_greedy_eval(
+                    model,
+                    tokenizer,
+                    ctx,
+                    mode,
+                    max_new_tokens=max_tok,
+                    max_seq_len=max_seq_len,
+                    device=self._device,
+                    calm_tau=0.20,
+                    calm_entropy_beta=0.25,
+                    calm_calib_entropy=3.5,
+                    memory=memory,
+                    memory_cartridge=memory_cartridge,
+                    memory_alpha=memory_alpha,
+                    base_vocab_limit=self._base_vocab,
+                )
+                for stop in (gen_kwargs or {}).get("until", []) or []:
+                    if stop and stop in txt:
+                        txt = txt.split(stop, 1)[0]
+                out.append(txt)
+            return out
+
+    return JunkieV2LMEvalAdapter()
+
+
+def _pack_model_nvfp4_chunked(model: torch.nn.Module, device: torch.device, *, hadamard: bool = True) -> torch.nn.Module:
+    """Pack model blocks into NVFP4Linear on target device block-by-block to keep peak VRAM low."""
+    if isinstance(model, JunkieV2Transformer):
+        for group in (model.prelude, model.loop_core, model.coda):
+            for blk in group:
+                blk.to(device)
+                convert_to_nvfp4(blk, hadamard=hadamard, protect_sensitive=True)
+        model.to(device)
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return model
+    model.to(device)
+    convert_to_nvfp4(model, hadamard=hadamard, protect_sensitive=True)
+    return model
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Downstream evaluation harness for TriuneTransformer checkpoints.")
+    p = argparse.ArgumentParser(description="Downstream evaluation harness for TriuneTransformer & Junkie v2 checkpoints.")
     p.add_argument("--checkpoint", type=str, default="checkpoints/triune_studio_step_36500_rescued.pt")
     p.add_argument("--tokenizer", type=str, default="triune_tokenizer.json")
     p.add_argument("--tasks", type=str, default="arc_easy,piqa,hellaswag")
@@ -310,6 +680,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--calm_tau", type=float, default=0.20)
     p.add_argument("--calm_entropy_beta", type=float, default=0.25)
     p.add_argument("--calm_calib_entropy", type=float, default=3.5)
+    p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
+    p.add_argument("--nvfp4", action="store_true", help="Pack loaded weights into 4-bit NVFP4Linear for low-VRAM evaluation")
+    p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
+    p.add_argument("--memory_alpha", type=float, default=0.12)
+    p.add_argument("--gsm8k_max_new_tokens", type=int, default=96)
     p.add_argument("--output_json", type=str, default="benchmarks/downstream_eval_results.json")
     p.add_argument("--allow_untrained_fallback", action="store_true")
     p.add_argument("--use_lm_eval", action="store_true")
@@ -320,24 +695,78 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     args = _build_arg_parser().parse_args(argv)
     from benchmark_full_model_e2e import get_system_telemetry, load_trained_model
 
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-    model, model_meta = load_trained_model(
-        args.checkpoint,
-        device=device,
-        require_checkpoint=not args.allow_untrained_fallback,
-    )
+    if args.device == "auto":
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
     tok = load_tokenizer(Path(args.tokenizer))
+    base_vocab = int(tok.get_vocab_size())
+    ckpt_path = Path(args.checkpoint)
+    ckpt_obj = safe_torch_load(ckpt_path) if ckpt_path.is_file() else None
+    if ckpt_obj is not None and is_junkie_v2_checkpoint(ckpt_obj):
+        model = build_junkie_v2_from_checkpoint(ckpt_obj, vocab_size_fallback=base_vocab, device=torch.device("cpu"))
+        if device.type == "cuda" and torch.cuda.is_bf16_supported():
+            model = model.to(dtype=torch.bfloat16)
+        if args.nvfp4:
+            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        else:
+            model = model.to(device)
+        model_meta = {
+            "architecture": "JunkieV2Transformer",
+            "preset": ckpt_obj.get("preset"),
+            "step": ckpt_obj.get("step"),
+            "nvfp4": bool(args.nvfp4),
+        }
+        del ckpt_obj
+        gc.collect()
+    else:
+        del ckpt_obj
+        model, model_meta = load_trained_model(
+            args.checkpoint,
+            device=device,
+            require_checkpoint=not args.allow_untrained_fallback,
+        )
+        if args.nvfp4:
+            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+
+    engram_mem: Optional[HashEngramMemory] = None
+    mem_cartridge: Optional[DeltaNetMemoryCartridge] = None
+    if args.memory_dir is not None:
+        m_dir = Path(args.memory_dir)
+        if (m_dir / "memory_meta.json").is_file():
+            engram_mem = HashEngramMemory.load(m_dir)
+        if (m_dir / "cartridge.pt").is_file():
+            mem_cartridge = DeltaNetMemoryCartridge.load(m_dir / "cartridge.pt")
+
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
-    lm_eval_summary = None
+    lm_eval_summary: Any = None
     if args.use_lm_eval:
         try:
             import lm_eval  # type: ignore
 
-            lm_eval_summary = {"available": True, "version": getattr(lm_eval, "__version__", "unknown")}
+            adapter = build_lm_eval_adapter(
+                model,
+                tok,
+                device,
+                num_loops=4 if any(m in ("loops_4", "cortex") for m in modes) else 2,
+                adaptive_halt=any(m in ("adaptive_calm", "calm") for m in modes),
+                memory=engram_mem,
+                memory_cartridge=mem_cartridge,
+                memory_alpha=args.memory_alpha,
+            )
+            lm_res = lm_eval.simple_evaluate(model=adapter, tasks=tasks, limit=args.max_samples)
+            lm_eval_summary = {
+                "available": True,
+                "version": getattr(lm_eval, "__version__", "unknown"),
+                "results": lm_res.get("results"),
+            }
         except ImportError:
             lm_eval_summary = {"available": False, "fallback": "built_in_loglikelihood"}
+        except Exception as exc:
+            lm_eval_summary = {"available": True, "error": str(exc), "fallback": "built_in_loglikelihood"}
 
     eval_out = evaluate_model_on_tasks(
         model,
@@ -349,6 +778,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         calm_entropy_beta=args.calm_entropy_beta,
         calm_calib_entropy=args.calm_calib_entropy,
         device=device,
+        memory=engram_mem,
+        memory_cartridge=mem_cartridge,
+        memory_alpha=args.memory_alpha,
+        gsm8k_max_new_tokens=args.gsm8k_max_new_tokens,
     )
     payload = {
         "hardware": get_system_telemetry(),

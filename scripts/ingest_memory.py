@@ -14,8 +14,10 @@ import dataclasses
 import gc
 import json
 import math
+import os
 import random
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -32,6 +34,7 @@ from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
+from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
     JunkieV2Transformer,
@@ -89,6 +92,23 @@ def _resolve_precision(requested: str, device: torch.device):
     return caps, req, use_fp4, use_fp8, ctx_fn, desc
 
 
+def _pack_model_nvfp4_chunked(
+    model: JunkieV2Transformer,
+    device: torch.device,
+    *,
+    hadamard: bool = True,
+) -> None:
+    """Pack transformer blocks to NVFP4Linear block-by-block so 1.57B fits in ~1.1 GB VRAM."""
+    for group in (model.prelude, model.loop_core, model.coda):
+        for blk in group:
+            blk.to(device)
+            convert_to_nvfp4(blk, hadamard=hadamard, protect_sensitive=True)
+    model.to(device)
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+
 def _build_model_and_load(
     *,
     checkpoint: Optional[Path],
@@ -97,6 +117,7 @@ def _build_model_and_load(
     device: torch.device,
     use_fp4: bool,
     use_fp8: bool,
+    nvfp4_pack: bool = False,
 ) -> tuple[JunkieV2Transformer, str]:
     spec_dict: dict[str, Any] = {}
     ckpt_payload: Optional[dict[str, Any]] = None
@@ -128,7 +149,7 @@ def _build_model_and_load(
     if device.type == "cuda":
         torch.set_default_dtype(torch.bfloat16)
     try:
-        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_pack) else contextlib.nullcontext()
         with ctx:
             model = JunkieV2Transformer(cfg)
     finally:
@@ -141,7 +162,9 @@ def _build_model_and_load(
     if ckpt_payload is not None:
         del ckpt_payload
     gc.collect()
-    if device.type != "cuda":
+    if nvfp4_pack:
+        _pack_model_nvfp4_chunked(model, device, hadamard=True)
+    elif device.type != "cuda":
         model = model.to(device)
     model.eval()
     return model, eff_preset
@@ -202,7 +225,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Local uint16 .bin memmap file or directory of shard_*.bin files to ingest directly with zero network I/O",
     )
-    p.add_argument("--max_memmap_tokens", type=int, default=500_000, help="Maximum tokens to ingest from --fineweb_bin")
+    p.add_argument(
+        "--max_memmap_tokens",
+        type=int,
+        default=500_000,
+        help="Maximum tokens to ingest from --fineweb_bin (<= 0 ingests ALL tokens across every shard)",
+    )
+    p.add_argument(
+        "--save_every_shards",
+        type=int,
+        default=1,
+        help="Persist memory_pack, cartridge, and ingest_cursor.json every N memmap shards",
+    )
+    p.add_argument(
+        "--nvfp4",
+        action="store_true",
+        help="Pack weights into 4-bit NVFP4Linear block-by-block so 1.57B ingestion fits inside ~1.1 GB VRAM",
+    )
+    p.add_argument("--dynamic_vocab_rules", type=Path, default=None, help="Optional frozen DynamicTokenizer rules JSON")
     p.add_argument("--hf_preset", type=str, default=None, help="Optional HF mix preset or repo:cfg:weight to stream with zero raw disk files")
     p.add_argument("--max_stream_docs", type=int, default=200, help="Maximum documents to ingest from --hf_preset")
     p.add_argument("--max_stream_tokens", type=int, default=50_000, help="Maximum tokens to ingest from --hf_preset")
@@ -302,13 +342,7 @@ def _run_ab_query(
     }
 
 
-def _iter_memmap_token_chunks(
-    path: Path,
-    *,
-    max_tokens: int,
-    doc_tokens: int = 2048,
-) -> Iterator[tuple[str, list[int]]]:
-    """Yield (source_label, token_ids) windows from a local uint16 .bin file or shard directory."""
+def _discover_memmap_shards(path: Path) -> list[Path]:
     target = Path(path)
     if target.is_dir():
         shards = sorted(target.glob("shard_*.bin")) or sorted(target.glob("*.bin"))
@@ -316,36 +350,66 @@ def _iter_memmap_token_chunks(
         shards = [target]
     else:
         raise FileNotFoundError(f"--fineweb_bin path not found: {target}")
-    if not shards or int(max_tokens) <= 0:
+    return shards
+
+
+def _iter_shard_token_windows(
+    shard: Path,
+    *,
+    shard_budget: int,
+    doc_tokens: int = 2048,
+) -> Iterator[list[int]]:
+    mm = np.memmap(shard, dtype=np.uint16, mode="r")
+    n_tok = int(mm.shape[0])
+    if n_tok <= 0 or shard_budget == 0:
+        return
+    eff_budget = n_tok if shard_budget < 0 else min(int(shard_budget), n_tok)
+    chunk_len = max(64, int(doc_tokens))
+    full_sweep = eff_budget >= n_tok
+    num_windows = max(1, math.ceil(eff_budget / chunk_len))
+    stride = chunk_len if full_sweep else max(1, (n_tok - min(n_tok, chunk_len)) // max(1, num_windows))
+    shard_taken = 0
+    pos = 0
+    while shard_taken < eff_budget and pos < n_tok:
+        take = min(chunk_len, eff_budget - shard_taken, n_tok - pos)
+        if take <= 0:
+            break
+        yield [int(t) for t in np.asarray(mm[pos : pos + take], dtype=np.int64).tolist()]
+        shard_taken += take
+        pos = pos + (take if full_sweep else (max(take, stride) if num_windows > 1 else take))
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _iter_memmap_token_chunks(
+    path: Path,
+    *,
+    max_tokens: int,
+    doc_tokens: int = 2048,
+) -> Iterator[tuple[str, list[int]]]:
+    """Yield (source_label, token_ids) windows from a local uint16 .bin file or shard directory."""
+    shards = _discover_memmap_shards(path)
+    if not shards:
         return
 
-    budget = int(max_tokens)
+    full_mode = int(max_tokens) <= 0
+    budget = -1 if full_mode else int(max_tokens)
     chunk_len = max(64, int(doc_tokens))
-    per_shard_cap = max(chunk_len, math.ceil(budget / len(shards)))
+    per_shard_cap = -1 if full_mode else max(chunk_len, math.ceil(budget / len(shards)))
     yielded_total = 0
 
     for shard in shards:
-        if yielded_total >= budget:
+        if not full_mode and yielded_total >= budget:
             break
-        mm = np.memmap(shard, dtype=np.uint16, mode="r")
-        n_tok = int(mm.shape[0])
-        if n_tok <= 0:
-            continue
-        shard_budget = min(budget - yielded_total, per_shard_cap, n_tok)
-        # Evenly sample across the shard when its size exceeds shard_budget
-        num_windows = max(1, math.ceil(shard_budget / chunk_len))
-        stride = max(1, (n_tok - min(n_tok, chunk_len)) // max(1, num_windows))
-        shard_taken = 0
-        pos = 0
-        while shard_taken < shard_budget and pos < n_tok:
-            take = min(chunk_len, shard_budget - shard_taken, n_tok - pos)
-            if take <= 0:
-                break
-            ids = [int(t) for t in np.asarray(mm[pos : pos + take], dtype=np.int64).tolist()]
+        s_budget = -1 if full_mode else min(budget - yielded_total, per_shard_cap)
+        for ids in _iter_shard_token_windows(shard, shard_budget=s_budget, doc_tokens=chunk_len):
             yield f"memmap://{shard.name}", ids
-            shard_taken += len(ids)
             yielded_total += len(ids)
-            pos = pos + (max(take, stride) if num_windows > 1 else take)
 
 
 def _iter_stream_documents(
@@ -405,6 +469,7 @@ def main(
         device=device,
         use_fp4=use_fp4,
         use_fp8=use_fp8,
+        nvfp4_pack=bool(args.nvfp4),
     )
 
     mem_dir = Path(args.memory_dir)
@@ -433,9 +498,13 @@ def main(
             use_delta_rule=bool(args.use_delta_rule),
         )
 
-    dyn_tok: Optional[DynamicTokenizer] = (
-        DynamicTokenizer(base_tokenizer=tok) if bool(args.use_dynamic_tokenizer) else None
-    )
+    if bool(args.use_dynamic_tokenizer):
+        if args.dynamic_vocab_rules is not None:
+            dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tok)
+        else:
+            dyn_tok = DynamicTokenizer(base_tokenizer=tok)
+    else:
+        dyn_tok = None
     eff_decoder = dyn_tok.decode if dyn_tok is not None else getattr(tok, "decode", None)
 
     files = _collect_input_files([Path(p) for p in args.input])
@@ -482,31 +551,104 @@ def main(
                 total_episodic_added += int(res["episodic_written"])
 
         if args.fineweb_bin is not None:
-            for src_label, ids in _iter_memmap_token_chunks(
-                args.fineweb_bin,
-                max_tokens=int(args.max_memmap_tokens),
-                doc_tokens=max(256, int(args.chunk_size) * 4),
-            ):
-                uncompressed_tokens += len(ids)
-                ingest_ids = dyn_tok.compress_tokens(ids) if dyn_tok is not None else ids
-                compressed_tokens += len(ingest_ids)
-                res = memory.ingest_tokens(
-                    model,
-                    ingest_ids,
-                    chunk_size=int(args.chunk_size),
-                    num_loops=int(args.num_loops),
-                    cartridge=cartridge,
-                    use_delta_rule=bool(args.use_delta_rule),
-                    source=src_label,
-                    force_episodic=bool(args.force_episodic),
-                    text_decoder=eff_decoder,
-                    dynamic_tokenizer=dyn_tok,
-                    compress_mode=str(args.compress_mode),
+            shards = _discover_memmap_shards(args.fineweb_bin)
+            cursor_path = mem_dir / "ingest_cursor.json"
+            completed_shards: list[str] = []
+            if cursor_path.is_file():
+                try:
+                    c_obj = json.loads(cursor_path.read_text(encoding="utf-8"))
+                    if isinstance(c_obj, dict) and isinstance(c_obj.get("completed_shards"), list):
+                        completed_shards = [str(s) for s in c_obj["completed_shards"]]
+                except Exception:
+                    completed_shards = []
+            completed_set = set(completed_shards)
+
+            full_mode = int(args.max_memmap_tokens) <= 0
+            budget = -1 if full_mode else int(args.max_memmap_tokens)
+            doc_tok = max(256, int(args.chunk_size) * 4)
+            per_shard_cap = -1 if full_mode else max(doc_tok, math.ceil(budget / max(1, len(shards))))
+            save_every = max(1, int(args.save_every_shards))
+            t_ing0 = time.perf_counter()
+            shards_since_save = 0
+            skipped_shards = 0
+
+            for s_idx, shard in enumerate(shards, start=1):
+                if full_mode and shard.name in completed_set:
+                    skipped_shards += 1
+                    continue
+                if not full_mode and memmap_tokens >= budget:
+                    break
+                mm_len = int(np.memmap(shard, dtype=np.uint16, mode="r").shape[0])
+                s_budget = mm_len if full_mode else min(budget - memmap_tokens, per_shard_cap, mm_len)
+                if s_budget <= 0:
+                    continue
+                shard_tok = 0
+                for ids in _iter_shard_token_windows(shard, shard_budget=s_budget, doc_tokens=doc_tok):
+                    uncompressed_tokens += len(ids)
+                    ingest_ids = (
+                        dyn_tok.compress_tokens(ids, allow_new_merges=(args.dynamic_vocab_rules is None))
+                        if dyn_tok is not None
+                        else ids
+                    )
+                    compressed_tokens += len(ingest_ids)
+                    res = memory.ingest_tokens(
+                        model,
+                        ingest_ids,
+                        chunk_size=int(args.chunk_size),
+                        num_loops=int(args.num_loops),
+                        cartridge=cartridge,
+                        use_delta_rule=bool(args.use_delta_rule),
+                        source=f"memmap://{shard.name}",
+                        force_episodic=bool(args.force_episodic),
+                        text_decoder=eff_decoder,
+                        dynamic_tokenizer=dyn_tok,
+                        compress_mode=str(args.compress_mode),
+                    )
+                    shard_tok += len(ids)
+                    memmap_tokens += len(ids)
+                    total_tokens += int(res["tokens_ingested"])
+                    total_engrams_added += int(res["engrams_written"])
+                    total_episodic_added += int(res["episodic_written"])
+
+                if shard_tok >= mm_len and shard.name not in completed_set:
+                    completed_shards.append(shard.name)
+                    completed_set.add(shard.name)
+                shards_since_save += 1
+
+                dt_ing = max(1e-3, time.perf_counter() - t_ing0)
+                tok_s = float(memmap_tokens) / dt_ing
+                rem_shards = max(0, len(shards) - s_idx)
+                eta_h = (rem_shards * mm_len / max(1.0, tok_s)) / 3600.0 if full_mode else 0.0
+                print(
+                    f"[Ingest shard {s_idx}/{len(shards)}] shard={shard.name} shard_tokens={shard_tok:,} "
+                    f"tokens_total={memmap_tokens:,} engrams={len(memory._engram_vecs):,} "
+                    f"tok/s={tok_s:.0f} eta={eta_h:.2f}h",
+                    flush=True,
                 )
-                memmap_tokens += len(ids)
-                total_tokens += int(res["tokens_ingested"])
-                total_engrams_added += int(res["engrams_written"])
-                total_episodic_added += int(res["episodic_written"])
+                if shards_since_save >= save_every:
+                    memory.save(mem_dir)
+                    cartridge.save(cart_path)
+                    _atomic_write_json(
+                        cursor_path,
+                        {
+                            "completed_shards": completed_shards,
+                            "total_shards": len(shards),
+                            "memmap_tokens_ingested": memmap_tokens,
+                            "skipped_resumed_shards": skipped_shards,
+                        },
+                    )
+                    shards_since_save = 0
+
+            if full_mode or shards_since_save > 0:
+                _atomic_write_json(
+                    cursor_path,
+                    {
+                        "completed_shards": completed_shards,
+                        "total_shards": len(shards),
+                        "memmap_tokens_ingested": memmap_tokens,
+                        "skipped_resumed_shards": skipped_shards,
+                    },
+                )
 
         if args.hf_preset:
             for src_label, doc in _iter_stream_documents(

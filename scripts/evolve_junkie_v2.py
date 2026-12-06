@@ -21,13 +21,16 @@ if str(REPO_ROOT) not in sys.path:
 
 from lucid_machines.data import load_tokenizer
 from lucid_machines.kernels.dispatcher import set_turbo_mode
+from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
 from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.jev import ConformalCALMHaltingCalibrator
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
     JunkieV2Transformer,
     adapt_state_dict_for_model,
 )
+from lucid_machines.model.moe import MoE_FFN
 from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator, VerifiedReplayBuffer
 from lucid_machines.trainer.self_mutation import SelfMutationEngine
 
@@ -46,12 +49,52 @@ def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     os.replace(tmp, path)
 
 
+def _pack_logic_experts_nvfp4(
+    model: JunkieV2Transformer,
+    device: torch.device,
+    *,
+    hadamard: bool = True,
+) -> dict[str, int]:
+    """Pack frozen logic experts in loop_core into 4-bit NVFP4Linear on target device."""
+    packed_experts = 0
+    for blk in model.loop_core:
+        ffn = getattr(blk, "ffn", None)
+        if not isinstance(ffn, MoE_FFN):
+            continue
+        n_logic = max(0, int(ffn.num_experts) - int(getattr(ffn, "num_plastic_experts", 0)))
+        for e_idx in range(n_logic):
+            expert = ffn.experts[e_idx]
+            expert.to(device)
+            convert_to_nvfp4(expert, hadamard=hadamard, protect_sensitive=False)
+            packed_experts += 1
+    return {"packed_experts": packed_experts}
+
+
+@torch.no_grad()
+def _export_standard_state_dict(model: JunkieV2Transformer) -> dict[str, torch.Tensor]:
+    """Export a CPU BF16 state_dict, dequantizing NVFP4Linear experts back to .weight."""
+    nv_modules = {name: mod for name, mod in model.named_modules() if isinstance(mod, NVFP4Linear)}
+    skip_prefixes = tuple(f"{name}." for name in nv_modules)
+    out: dict[str, torch.Tensor] = {}
+    for k, v in model.state_dict().items():
+        if skip_prefixes and k.startswith(skip_prefixes):
+            continue
+        out[k] = v.detach().cpu() if torch.is_tensor(v) else v
+    for name, mod in nv_modules.items():
+        out[f"{name}.weight"] = mod.weight.detach().to(dtype=torch.bfloat16, device="cpu")
+        if mod.bias is not None:
+            out[f"{name}.bias"] = mod.bias.detach().to(dtype=torch.bfloat16, device="cpu")
+    return out
+
+
 def load_model_from_checkpoint_or_preset(
     *,
     checkpoint_path: Optional[Path],
     preset: str,
     vocab_size: int,
     device: torch.device,
+    nvfp4_frozen_logic_experts: bool = False,
+    nvfp4_hadamard: bool = True,
 ) -> tuple[JunkieV2Transformer, dict[str, Any]]:
     ckpt: dict[str, Any] | None = None
     if checkpoint_path is not None and checkpoint_path.is_file():
@@ -77,14 +120,12 @@ def load_model_from_checkpoint_or_preset(
     if use_bf16:
         torch.set_default_dtype(torch.bfloat16)
     try:
-        ctx = torch.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        ctx = torch.device(device) if (device.type == "cuda" and not nvfp4_frozen_logic_experts) else contextlib.nullcontext()
         with ctx:
             model = JunkieV2Transformer(cfg)
     finally:
         torch.set_default_dtype(prev_dtype)
 
-    if device.type != "cuda":
-        model = model.to(device)
     if ckpt is not None and "model_state_dict" in ckpt:
         adapted = adapt_state_dict_for_model(ckpt["model_state_dict"], model)
         model.load_state_dict(adapted, strict=True)
@@ -92,6 +133,11 @@ def load_model_from_checkpoint_or_preset(
     if ckpt is not None:
         del ckpt
     gc.collect()
+    if nvfp4_frozen_logic_experts:
+        _pack_logic_experts_nvfp4(model, device, hadamard=bool(nvfp4_hadamard))
+        model.to(device)
+    elif device.type != "cuda":
+        model = model.to(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return model, cfg.__dict__
@@ -115,6 +161,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_mitosis", action="store_true")
     p.add_argument("--enable_promotion", action="store_true")
     p.add_argument("--max_forgetting_tol", type=float, default=0.05)
+    p.add_argument(
+        "--nvfp4_frozen_logic_experts",
+        action="store_true",
+        help="Pack frozen logic experts in NVFP4Linear (0.625 B/param) for 8 GB evolution of 1.57B models",
+    )
+    p.add_argument("--nvfp4_hadamard", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--device", type=str, default="cpu", choices=("auto", "cuda", "cpu"))
     p.add_argument("--seed", type=int, default=42)
     return p
@@ -136,14 +188,24 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         preset=args.preset,
         vocab_size=vocab_size,
         device=device,
+        nvfp4_frozen_logic_experts=bool(args.nvfp4_frozen_logic_experts),
+        nvfp4_hadamard=bool(args.nvfp4_hadamard),
     )
     vocab_size = int(model.vocab_size)
     seq_len = max(16, int(args.seq_len))
 
     # Build holdout anchor batches (memmap holdout tail or deterministic synthetic fallback)
     anchor_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
-    if args.fineweb_bin is not None and args.fineweb_bin.is_file():
-        mm = np.memmap(args.fineweb_bin, dtype=np.uint16, mode="r")
+    anchor_bin: Optional[Path] = None
+    if args.fineweb_bin is not None:
+        if args.fineweb_bin.is_file():
+            anchor_bin = args.fineweb_bin
+        elif args.fineweb_bin.is_dir():
+            shards = sorted(args.fineweb_bin.glob("shard_*.bin")) or sorted(args.fineweb_bin.glob("*.bin"))
+            if shards:
+                anchor_bin = shards[-1]
+    if anchor_bin is not None:
+        mm = np.memmap(anchor_bin, dtype=np.uint16, mode="r")
         total = int(mm.shape[0])
         if total >= seq_len + 2:
             start_tail = max(0, total - (max(4, args.calib_batches) * seq_len + 16))
@@ -274,7 +336,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         {
             "preset": args.preset,
             "model_config": evolved_cfg,
-            "model_state_dict": model.state_dict(),
+            "model_state_dict": (
+                _export_standard_state_dict(model) if args.nvfp4_frozen_logic_experts else model.state_dict()
+            ),
             "calibration": calib_dict,
             "generations": len(reports),
         },

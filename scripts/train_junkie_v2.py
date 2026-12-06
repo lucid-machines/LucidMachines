@@ -733,11 +733,13 @@ def greedy_generate(
     top_p: float = 0.9,
     seed: Optional[int] = None,
     dynamic_tokenizer: Optional[DynamicTokenizer] = None,
+    max_token_id: Optional[int] = None,
+    compress_prompt: bool = False,
 ) -> str:
     was_training = model.training
     model.eval()
     ids = list(tokenizer.encode(prompt).ids)
-    if dynamic_tokenizer is not None and ids:
+    if dynamic_tokenizer is not None and compress_prompt and ids:
         ids = dynamic_tokenizer.compress_tokens(ids, allow_new_merges=False)
     ids = ids[: max(8, model.config.rope_max_seq_len - max_new_tokens)]
     if not ids:
@@ -773,6 +775,8 @@ def greedy_generate(
                 valid_banned = [b for b in banned if 0 <= b < logits.size(0)]
                 if valid_banned and len(valid_banned) < logits.size(0):
                     logits[valid_banned] = float("-inf")
+            if max_token_id is not None and 0 < int(max_token_id) < logits.size(0):
+                logits[int(max_token_id) :] = float("-inf")
             if temp > 0.0:
                 scaled = logits / max(1e-4, temp)
                 if 0.0 < top_p_val < 1.0:
@@ -1656,10 +1660,12 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     num_loops=2,
                     repetition_penalty=1.18,
                     no_repeat_ngram_size=3,
-                    temperature=0.7,
-                    top_p=0.9,
+                    temperature=0.45,
+                    top_p=0.85,
                     seed=args.seed + step,
                     dynamic_tokenizer=dyn_tok,
+                    max_token_id=tokenizer.get_vocab_size(),
+                    compress_prompt=False,
                 )
                 logger.log(
                     f"[Eval @ step {step}] eval_loss={last_eval['eval_loss']:.4f} "
