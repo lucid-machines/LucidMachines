@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+source /home/yasho4867/venvs/triune/bin/activate
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export MALLOC_MMAP_THRESHOLD_="131072"
+export HF_HUB_DISABLE_XET="1"
+
+if [ -z "${HF_TOKEN:-}" ] && [ -f ".env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env
+    set +a
+fi
+
+CKPT_DIR="checkpoints/junkie_v2_1.5b"
+EVOLVE_DIR="checkpoints/junkie_v2_1.5b_evolved"
+SLEEP_DIR="checkpoints/junkie_v2_1.5b_sleep_mutated"
+STATUS_JSON="${CKPT_DIR}/post_ingest_sleep_status.json"
+LOG_FILE="${CKPT_DIR}/post_ingest_sleep.log"
+CURRENT_STAGE="init"
+mkdir -p "$CKPT_DIR" "$EVOLVE_DIR" "$SLEEP_DIR" benchmarks
+
+log() {
+    printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" | tee -a "$LOG_FILE"
+}
+
+write_status() {
+    local stage="$1"
+    local state="$2"
+    local detail="${3:-}"
+    python3 - "$STATUS_JSON" "$stage" "$state" "$detail" <<'PY'
+import json, os, sys, time
+path, stage, state, detail = sys.argv[1:5]
+payload = {
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "stage": stage,
+    "state": state,
+    "detail": detail,
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fp:
+    json.dump(payload, fp, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+on_err() {
+    local rc=$?
+    local line=${1:-unknown}
+    write_status "$CURRENT_STAGE" "failed" "Failed at line ${line} (exit code ${rc})"
+    log "Post-ingest sleep chain FAILED during ${CURRENT_STAGE} at line ${line} (exit code ${rc})"
+    exit "$rc"
+}
+trap 'on_err $LINENO' ERR
+
+CURRENT_STAGE="waiting_for_stage_4"
+write_status "$CURRENT_STAGE" "waiting" "Waiting for Stages 1-4 (benchmarks/junkie_v2_1.5b_post_evolve_memory.json) to finish"
+log "Armed Stage 5-6 post-ingestion sleep & mutation watcher"
+
+while true; do
+    if [ -f "benchmarks/junkie_v2_1.5b_post_evolve_memory.json" ] \
+        && [ -f "${EVOLVE_DIR}/evolved_best.pt" ] \
+        && [ -f "${EVOLVE_DIR}/memory_pack/memory_meta.json" ] \
+        && ! pgrep -f '[c]hain_post_2k_1.5b.sh' >/dev/null 2>&1 \
+        && ! pgrep -f '[i]ngest_memory.py' >/dev/null 2>&1 \
+        && ! pgrep -f '[e]val_downstream.py' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 30
+done
+
+CURRENT_STAGE="stage_5_post_ingest_sleep_mutation"
+if [ -f "${SLEEP_DIR}/evolved_best.pt" ]; then
+    log "Stage 5: Found existing ${SLEEP_DIR}/evolved_best.pt — skipping Stage 5"
+else
+    log "Stage 5: Post-Ingestion Memory-Backed Sleep Consolidation & Evolutionary Mutation"
+    write_status "$CURRENT_STAGE" "running" "Running evolve_junkie_v2.py on evolved_best.pt with full memory_pack + replay_buffer.sqlite"
+    python3 -u scripts/evolve_junkie_v2.py \
+        --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
+        --preset junkie-v2-1.5b \
+        --nvfp4_frozen_logic_experts \
+        --device cuda \
+        --output_dir "$SLEEP_DIR" \
+        --fineweb_bin data/junkie_v2_shards/junkie_stage1 \
+        --memory_dir "${EVOLVE_DIR}/memory_pack" \
+        --memory_alpha 0.12 \
+        --replay_db "${EVOLVE_DIR}/replay_buffer.sqlite" \
+        --seq_len 256 \
+        --calibrate_calm_jev \
+        --ref_loops 4 \
+        --alpha 0.05 \
+        --calib_batches 4 \
+        --generations 3 \
+        --population_size 4 \
+        --top_k_verify 2 \
+        --sleep_steps 4 2>&1 | tee -a "$LOG_FILE"
+fi
+
+CURRENT_STAGE="stage_6_post_sleep_eval"
+log "Stage 6: Final Post-Sleep + Memory Public Benchmarks"
+write_status "$CURRENT_STAGE" "running" "Evaluating ${SLEEP_DIR}/evolved_best.pt + memory_pack across 8 public benchmarks"
+python3 -u scripts/eval_downstream.py \
+    --checkpoint "${SLEEP_DIR}/evolved_best.pt" \
+    --tokenizer triune_tokenizer.json \
+    --device cuda \
+    --nvfp4 \
+    --memory_dir "${EVOLVE_DIR}/memory_pack" \
+    --memory_alpha 0.12 \
+    --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+    --modes "loops_2,loops_4,adaptive_calm" \
+    --max_samples 150 \
+    --output_json benchmarks/junkie_v2_1.5b_post_sleep_memory.json 2>&1 | tee -a "$LOG_FILE"
+
+CURRENT_STAGE="completed"
+log "Post-ingestion sleep & mutation chain (Stages 5-6) completed cleanly!"
+write_status "completed" "completed" "Stages 5-6 finished cleanly -> benchmarks/junkie_v2_1.5b_post_sleep_memory.json"

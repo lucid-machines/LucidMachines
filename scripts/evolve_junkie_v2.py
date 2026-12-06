@@ -295,6 +295,13 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     replay_db = Path(args.replay_db) if args.replay_db is not None else (out_dir / "evolve_replay.sqlite")
     replay = VerifiedReplayBuffer(replay_db, surprise_threshold=0.0)
+    if engram_mem is not None and len(engram_mem._episodic) > 0:
+        engram_mem.export_for_sleep_consolidation(
+            replay,
+            tokenizer=tokenizer,
+            min_recalls=0,
+            max_items=256,
+        )
     for s in ver_samples:
         replay.record(
             s.prompt,

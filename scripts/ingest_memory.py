@@ -706,12 +706,20 @@ def main(
     exported_count = 0
     if args.export_replay is not None:
         buf = VerifiedReplayBuffer(args.export_replay)
+        sleep_tok = dyn_tok if dyn_tok is not None else tok
         exported_count = memory.export_for_sleep_consolidation(
             buf,
-            tokenizer=(dyn_tok if dyn_tok is not None else tok),
+            tokenizer=sleep_tok,
             min_recalls=int(args.export_min_recalls),
             max_items=int(args.export_max_items),
         )
+        if exported_count == 0 and int(args.export_min_recalls) > 0 and len(memory._episodic) > 0:
+            exported_count = memory.export_for_sleep_consolidation(
+                buf,
+                tokenizer=sleep_tok,
+                min_recalls=0,
+                max_items=int(args.export_max_items),
+            )
 
     summary = {
         "preset": eff_preset,
