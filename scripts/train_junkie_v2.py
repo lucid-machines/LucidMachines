@@ -1022,11 +1022,6 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
         eff_ckpt_mode = _resolve_grad_checkpoint_mode(args.grad_checkpoint_mode, args.no_grad_checkpoint, device)
         stage_on_cpu = bool(args.streaming and device.type == "cuda")
-        if stage_on_cpu and eff_ckpt_mode != "none":
-            eff_ckpt_mode = "none"
-            logger.log(
-                "[Streaming] Forcing grad_checkpoint_mode=none (LayerStreamingEngine virtualizes activations; PyTorch checkpoint.unpack_hook conflicts with streaming bwd_pre_hook)."
-            )
         _caps, eff_prec, use_fp4, use_fp8, precision_ctx_fn, prec_desc = _resolve_precision_and_context(
             args.precision, device, logger
         )
@@ -1094,6 +1089,19 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             use_fp8=use_fp8,
             init_on_cpu=stage_on_cpu,
         )
+        if stage_on_cpu:
+            n_res = max(0, min(len(model.loop_core), int(args.streaming_resident_layers)))
+            if n_res < len(model.loop_core) and eff_ckpt_mode != "none":
+                for blk in model.loop_core[n_res:]:
+                    blk._use_gradient_checkpointing = False
+                    blk._grad_ckpt_mode = "none"
+                logger.log(
+                    f"[Streaming] Kept grad_checkpoint_mode={eff_ckpt_mode} on prelude/coda + {n_res} GPU-resident loop layers; disabled inner checkpointing on {len(model.loop_core) - n_res} CPU-streamed layers."
+                )
+            elif n_res >= len(model.loop_core):
+                logger.log(
+                    f"[Streaming] All {len(model.loop_core)} loop_core layers GPU-resident (grad/optimizer CPU-offload mode); keeping grad_checkpoint_mode={eff_ckpt_mode}."
+                )
 
         if resume_ckpt is not None:
             adapted_sd = adapt_state_dict_for_model(resume_ckpt["model_state_dict"], model)
@@ -1210,6 +1218,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 optimizer=optimizer,
                 layers_path="loop_core",
             )
+            gc.collect()
+            _trim_host_heap()
 
         mem_dir = Path(args.predictive_memory_dir) if args.predictive_memory_dir is not None else (ckpt_dir / "memory_pack")
         engram_memory: Optional[HashEngramMemory] = None
