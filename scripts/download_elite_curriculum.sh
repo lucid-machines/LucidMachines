@@ -77,7 +77,7 @@ download_tier() {
         --min_free_gb "$MIN_FREE_GB" \
         --output_dir "$OUT_ROOT" \
         --tokenizer_path triune_tokenizer.json \
-        --batch_docs 512 2>&1 | tee -a "$LOG_FILE"
+        --batch_docs 64 2>&1 | tee -a "$LOG_FILE"
 }
 
 download_tier "junkie_reasoning_2026" "15000000000"
