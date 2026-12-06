@@ -201,8 +201,17 @@ class SelfMutationEngine:
                     w2.data.add_((delta2 * float(noise_scale)).to(dtype=w2.dtype))
 
     def _snapshot_loop_topology(self) -> tuple[Any, int, int, dict[str, Any]]:
+        if self.device.type == "cuda":
+            self.model.loop_core.to("cpu")
+            torch.cuda.empty_cache()
+            try:
+                snap_cpu = copy.deepcopy(self.model.loop_core)
+            finally:
+                self.model.loop_core.to(self.device)
+        else:
+            snap_cpu = copy.deepcopy(self.model.loop_core)
         return (
-            copy.deepcopy(self.model.loop_core).to("cpu"),
+            snap_cpu,
             int(self.model.num_experts),
             int(self.model.num_plastic_experts),
             dict(self.model.config.__dict__),
@@ -210,7 +219,14 @@ class SelfMutationEngine:
 
     def _restore_loop_topology(self, snap: tuple[Any, int, int, dict[str, Any]]) -> None:
         loop_core_snap, n_exp, n_plas, cfg_dict = snap
-        self.model.loop_core = copy.deepcopy(loop_core_snap).to(self.device)
+        restored = copy.deepcopy(loop_core_snap)
+        if self.device.type == "cuda":
+            self.model.loop_core = None  # type: ignore[assignment]
+            gc.collect()
+            torch.cuda.empty_cache()
+            self.model.loop_core = restored.to(self.device)
+        else:
+            self.model.loop_core = restored
         self.model.num_experts = int(n_exp)
         self.model.num_plastic_experts = int(n_plas)
         for k, v in cfg_dict.items():
