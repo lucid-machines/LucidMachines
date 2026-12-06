@@ -508,6 +508,9 @@ class SleepConsolidationEngine:
 
                 self.optimizer.zero_grad()
                 use_jev = float(jev_weight) > 0.0
+                jev_val = 0.0
+                comp_val = 0.0
+                primary_val = 0.0
                 with amp_ctx():
                     out = self.model(
                         input_ids,
@@ -536,19 +539,22 @@ class SleepConsolidationEngine:
                             ignore_index=-100,
                         )
 
-                    total_loss = ce_loss
-                    jev_val = 0.0
+                    primary_loss = ce_loss
                     if use_jev and getattr(out, "jev_loss", None) is not None:
-                        total_loss = total_loss + float(jev_weight) * out.jev_loss
+                        primary_loss = primary_loss + float(jev_weight) * out.jev_loss
                         jev_val = float(out.jev_loss.detach().item())
+                    primary_val = float(primary_loss.detach().item())
 
-                    comp_val = 0.0
-                    has_high_loop = any(int(it.get("loop_count_t", 1)) >= compile_to_loops + 1 for it in batch_items)
-                    if (
-                        (has_high_loop or memory is not None or memory_cartridge is not None)
-                        and compile_weight > 0
-                        and hasattr(self.model, "compute_skill_compilation_loss")
-                    ):
+                primary_loss.backward()
+                del out, ce_loss, primary_loss
+
+                has_high_loop = any(int(it.get("loop_count_t", 1)) >= compile_to_loops + 1 for it in batch_items)
+                if (
+                    (has_high_loop or memory is not None or memory_cartridge is not None)
+                    and compile_weight > 0
+                    and hasattr(self.model, "compute_skill_compilation_loss")
+                ):
+                    with amp_ctx():
                         comp_res = self.model.compute_skill_compilation_loss(
                             input_ids,
                             teacher_loops=compile_from_loops,
@@ -560,20 +566,23 @@ class SleepConsolidationEngine:
                             dynamic_tokenizer=dynamic_tokenizer,
                             compress_mode=str(compress_mode),
                         )
-                        total_loss = total_loss + float(compile_weight) * comp_res["total_loss"]
+                        scaled_comp = float(compile_weight) * comp_res["total_loss"]
                         comp_val = float(comp_res["total_loss"].detach().item())
+                    scaled_comp.backward()
+                    del comp_res, scaled_comp
 
-                total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.plastic_parameters(), 1.0)
                 self.optimizer.step()
 
-                losses.append(float(total_loss.detach().item()))
+                losses.append(primary_val + float(compile_weight) * comp_val)
                 compile_losses.append(comp_val)
                 jev_losses.append(jev_val)
                 steps_run += 1
         finally:
             self.model.exit_plasticity_mode()
             self.model.train(was_training)
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
 
         post_anchor_metric = float(anchor_eval_fn()) if anchor_eval_fn is not None else None
         forgetting_delta = 0.0

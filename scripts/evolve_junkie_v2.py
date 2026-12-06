@@ -271,6 +271,11 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     )
     vocab_size = int(model.vocab_size)
     seq_len = max(16, int(args.seq_len))
+    if device.type == "cuda" and hasattr(model, "enable_gradient_checkpointing"):
+        vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / float(1024**3)
+        ckpt_mode = "full" if vram_gb < 12.0 else "moe"
+        model.enable_gradient_checkpointing(True, mode=ckpt_mode)
+        print(f"[Evolution Stack] GradientCheckpointing={ckpt_mode} (vram={vram_gb:.2f}GB)", flush=True)
 
     engram_mem: Optional[HashEngramMemory] = None
     mem_cartridge: Optional[DeltaNetMemoryCartridge] = None

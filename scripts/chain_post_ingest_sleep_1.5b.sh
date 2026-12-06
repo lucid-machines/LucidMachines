@@ -143,7 +143,7 @@ else
         --top_k_verify 2 \
         --enable_promotion \
         --sleep_steps 48 \
-        --sleep_batch_size 2 2>&1 | tee -a "$LOG_FILE"
+        --sleep_batch_size 1 2>&1 | tee -a "$LOG_FILE"
 fi
 
 CURRENT_STAGE="stage_6_post_sleep_eval"
