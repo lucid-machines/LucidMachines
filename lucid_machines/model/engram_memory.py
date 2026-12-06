@@ -23,6 +23,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lucid_machines.kernels.fast_engram_hash import fast_engram_ingest_chunk, fast_engram_lookup_batch
+
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -243,6 +245,7 @@ class HashEngramMemory:
         ngram_sizes: tuple[int, ...] = (2, 3),
         max_engrams: int = 250_000,
         max_episodic: int = 50_000,
+        flat_table_size: int = 0,
         write_surprise_threshold: float = 0.10,
         recall_surprise_threshold: float = 0.08,
         seed: int = 2026,
@@ -252,6 +255,7 @@ class HashEngramMemory:
         self.ngram_sizes = tuple(sorted({max(1, int(n)) for n in ngram_sizes}))
         self.max_engrams = max(64, int(max_engrams))
         self.max_episodic = max(16, int(max_episodic))
+        self.flat_table_size = max(0, int(flat_table_size))
         self.write_surprise_threshold = float(write_surprise_threshold)
         self.recall_surprise_threshold = float(recall_surprise_threshold)
         self.seed = int(seed)
@@ -267,6 +271,20 @@ class HashEngramMemory:
         self._engram_surprise: dict[int, float] = {}
         self._engram_next_tok: dict[int, int] = {}
 
+        # Tier 1 (Fast GPU Flat Open-Addressed Hash Table via Triton)
+        self._flat_keys: Optional[np.ndarray] = None
+        self._flat_vecs: Optional[np.ndarray] = None
+        self._flat_counts: Optional[np.ndarray] = None
+        self._flat_next_tok: Optional[np.ndarray] = None
+        if self.flat_table_size > 0:
+            self._init_flat_table(self.flat_table_size)
+
+        # Lazy GPU inference cache for zero-copy Tier 1 lookup
+        self._gpu_device: Optional[torch.device] = None
+        self._gpu_flat_keys: Optional[torch.Tensor] = None
+        self._gpu_flat_vecs: Optional[torch.Tensor] = None
+        self._gpu_basis: Optional[torch.Tensor] = None
+
         # Tier 3: JEV Surprise-Gated Episodic Bank
         self._episodic: list[EpisodicRecord] = []
         self._ep_keys_buf: Optional[np.ndarray] = None  # [cap, R] float32
@@ -276,6 +294,31 @@ class HashEngramMemory:
         self._ep_vals: Optional[np.ndarray] = None  # [N, R] float16
         self._ep_hash_to_idx: dict[str, int] = {}
         self._next_entry_id: int = 1
+
+    @staticmethod
+    def _next_pow2(n: int) -> int:
+        val = 1
+        target = max(1, int(n))
+        while val < target:
+            val <<= 1
+        return val
+
+    def _invalidate_gpu_cache(self) -> None:
+        self._gpu_device = None
+        self._gpu_flat_keys = None
+        self._gpu_flat_vecs = None
+        self._gpu_basis = None
+
+    def _init_flat_table(self, table_size: int) -> int:
+        pow2_sz = self._next_pow2(table_size)
+        if self._flat_keys is None or int(self._flat_keys.shape[0]) != pow2_sz:
+            self._flat_keys = np.zeros((pow2_sz,), dtype=np.int64)
+            self._flat_vecs = np.zeros((pow2_sz, self.rank), dtype=np.float16)
+            self._flat_counts = np.zeros((pow2_sz,), dtype=np.int32)
+            self._flat_next_tok = np.full((pow2_sz,), -1, dtype=np.int32)
+            self.flat_table_size = pow2_sz
+            self._invalidate_gpu_cache()
+        return pow2_sz
 
     @staticmethod
     def _hash_ngram(tokens: Sequence[int], n: int) -> int:
@@ -722,6 +765,105 @@ class HashEngramMemory:
             "total_episodic": len(self._episodic),
         }
 
+    @staticmethod
+    def _gate_and_clamp_engram(
+        h_sel: torch.Tensor,
+        decompressed: torch.Tensor,
+        *,
+        alpha: float,
+        min_cosine: float,
+        gate: Optional[MemoryResidualGate],
+    ) -> torch.Tensor:
+        if gate is not None:
+            upd = gate(h_sel, decompressed)
+        else:
+            cos = F.cosine_similarity(h_sel.float(), decompressed.float(), dim=-1, eps=1e-6)
+            weight = torch.clamp(cos, min=float(min_cosine), max=1.0).unsqueeze(-1)
+            upd = float(alpha) * weight.to(dtype=h_sel.dtype) * decompressed
+        return _clamp_delta(upd, h_sel, max_rel_norm=float(alpha))
+
+    @torch.no_grad()
+    def ingest_tokens_fast_engram(
+        self,
+        model: Any,
+        token_ids_or_memmap: Sequence[int] | torch.Tensor | np.ndarray,
+        *,
+        table_size: int = 2_097_152,
+        chunk_tokens: int = 4_194_304,
+        max_count: int = 4096,
+        device: Optional[torch.device] = None,
+    ) -> dict[str, Any]:
+        """Index massive token streams into the Triton GPU flat hash table using projected token embeddings."""
+        dev = device or next(model.parameters()).device
+        pow2_sz = self._init_flat_table(table_size if self._flat_keys is None else max(int(self._flat_keys.shape[0]), int(table_size)))
+        assert self._flat_keys is not None and self._flat_vecs is not None and self._flat_counts is not None and self._flat_next_tok is not None
+
+        tok_emb_w = model.token_embed.weight.detach().float().to(dev)
+        basis_dev = self.basis.to(device=dev, dtype=torch.float32)
+        e_proj = torch.matmul(tok_emb_w, basis_dev).contiguous()  # [V, R] float32
+
+        fk_gpu = torch.from_numpy(self._flat_keys).to(dev)
+        fc_gpu = torch.from_numpy(self._flat_counts).to(dev)
+        fnt_gpu = torch.from_numpy(self._flat_next_tok).to(dev)
+        fvs_gpu = (
+            torch.from_numpy(self._flat_vecs).to(dev, dtype=torch.float32)
+            * fc_gpu.clamp(min=0, max=int(max_count)).unsqueeze(-1).float()
+        ).contiguous()
+
+        is_t = torch.is_tensor(token_ids_or_memmap)
+        is_np = isinstance(token_ids_or_memmap, np.ndarray)
+        total_len = int(token_ids_or_memmap.numel()) if is_t else int(len(token_ids_or_memmap))
+        step = max(256, int(chunk_tokens))
+        overlap = max(self.ngram_sizes) if self.ngram_sizes else 3
+        backend_used = "pytorch_vectorized"
+        t0 = time.perf_counter()
+
+        pos = 0
+        while pos < total_len:
+            end = min(total_len, pos + step)
+            # Keep minimal boundary overlap across chunks so boundary n-grams are still indexed
+            slice_start = max(0, pos - overlap) if pos > 0 else 0
+            if is_t:
+                chunk_dev = token_ids_or_memmap.reshape(-1)[slice_start:end].to(device=dev, dtype=torch.int32)
+            elif is_np:
+                chunk_np = np.asarray(token_ids_or_memmap[slice_start:end], dtype=np.int32)
+                chunk_dev = torch.from_numpy(chunk_np).to(dev)
+            else:
+                chunk_np = np.asarray(token_ids_or_memmap[slice_start:end], dtype=np.int32)
+                chunk_dev = torch.from_numpy(chunk_np).to(dev)
+
+            res = fast_engram_ingest_chunk(
+                chunk_dev,
+                e_proj,
+                fk_gpu,
+                fvs_gpu,
+                fc_gpu,
+                fnt_gpu,
+                ngram_sizes=self.ngram_sizes,
+                max_count=max_count,
+            )
+            backend_used = str(res.get("backend", backend_used))
+            pos = end
+
+        flat_vecs_cpu = (
+            fvs_gpu / fc_gpu.clamp(min=1, max=int(max_count)).unsqueeze(-1).float()
+        ).to(torch.float16).cpu().numpy()
+        self._flat_keys = fk_gpu.cpu().numpy()
+        self._flat_vecs = flat_vecs_cpu
+        self._flat_counts = fc_gpu.cpu().numpy()
+        self._flat_next_tok = fnt_gpu.cpu().numpy()
+        self._invalidate_gpu_cache()
+
+        active_slots = int((self._flat_keys != 0).sum())
+        elapsed_s = max(1e-6, time.perf_counter() - t0)
+        return {
+            "tokens_ingested": total_len,
+            "active_slots": active_slots,
+            "table_size": pow2_sz,
+            "backend": backend_used,
+            "tok_per_s": round(total_len / elapsed_s, 1),
+        }
+
     def retrieve_engram_residual(
         self,
         input_ids: torch.Tensor,
@@ -732,8 +874,50 @@ class HashEngramMemory:
         gate: Optional[MemoryResidualGate] = None,
     ) -> tuple[torch.Tensor, int]:
         """Lookup O(1) n-gram engrams across the batch and return norm-bounded residual delta."""
-        if not self._engram_vecs:
+        has_flat = self._flat_keys is not None and self._flat_vecs is not None
+        if not has_flat and not self._engram_vecs:
             return torch.zeros_like(current_hidden), 0
+
+        delta = torch.zeros_like(current_hidden)
+        total_hits = 0
+
+        if has_flat:
+            assert self._flat_keys is not None and self._flat_vecs is not None
+            dev = current_hidden.device
+            if (
+                self._gpu_device != dev
+                or self._gpu_flat_keys is None
+                or self._gpu_flat_vecs is None
+                or self._gpu_basis is None
+            ):
+                self._gpu_flat_keys = torch.from_numpy(self._flat_keys).to(dev)
+                self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
+                self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
+                self._gpu_device = dev
+            avg_vecs, hit_mask = fast_engram_lookup_batch(
+                input_ids,
+                self._gpu_flat_keys,
+                self._gpu_flat_vecs,
+                ngram_sizes=self.ngram_sizes,
+            )
+            n_flat_hits = int(hit_mask.sum().item())
+            if n_flat_hits > 0:
+                b_idx, t_idx = hit_mask.nonzero(as_tuple=True)
+                decompressed = torch.matmul(avg_vecs[b_idx, t_idx], self._gpu_basis.t()).to(
+                    dtype=current_hidden.dtype
+                )
+                upd = self._gate_and_clamp_engram(
+                    current_hidden[b_idx, t_idx],
+                    decompressed,
+                    alpha=alpha,
+                    min_cosine=min_cosine,
+                    gate=gate,
+                )
+                delta[b_idx, t_idx] = upd
+                total_hits += n_flat_hits
+
+        if not self._engram_vecs:
+            return delta, total_hits
 
         ids_cpu = input_ids.detach().cpu().tolist()
         B, T = input_ids.shape
@@ -760,25 +944,21 @@ class HashEngramMemory:
                     matched_vecs.append(avg_v)
 
         if not matched_coords:
-            return torch.zeros_like(current_hidden), 0
+            return delta, total_hits
 
         stacked = np.stack(matched_vecs, axis=0)
         decompressed = self.decompress(stacked, device=current_hidden.device, dtype=current_hidden.dtype)
         b_idx = torch.tensor([c[0] for c in matched_coords], dtype=torch.long, device=current_hidden.device)
         t_idx = torch.tensor([c[1] for c in matched_coords], dtype=torch.long, device=current_hidden.device)
-        h_sel = current_hidden[b_idx, t_idx]
-
-        if gate is not None:
-            upd = gate(h_sel, decompressed)
-        else:
-            cos = F.cosine_similarity(h_sel.float(), decompressed.float(), dim=-1, eps=1e-6)
-            weight = torch.clamp(cos, min=float(min_cosine), max=1.0).unsqueeze(-1)
-            upd = float(alpha) * weight.to(dtype=current_hidden.dtype) * decompressed
-
-        upd = _clamp_delta(upd, h_sel, max_rel_norm=float(alpha))
-        delta = torch.zeros_like(current_hidden)
-        delta[b_idx, t_idx] = upd
-        return delta, len(matched_coords)
+        upd = self._gate_and_clamp_engram(
+            current_hidden[b_idx, t_idx],
+            decompressed,
+            alpha=alpha,
+            min_cosine=min_cosine,
+            gate=gate,
+        )
+        delta[b_idx, t_idx] = _clamp_delta(delta[b_idx, t_idx] + upd, current_hidden[b_idx, t_idx], max_rel_norm=float(alpha))
+        return delta, total_hits + len(matched_coords)
 
     def retrieve_episodic_residual(
         self,
@@ -915,6 +1095,20 @@ class HashEngramMemory:
         _atomic_save_npy(root / "episodic_keys.npy", ep_keys.astype(np.float32, copy=False))
         _atomic_save_npy(root / "episodic_vals.npy", ep_vals.astype(np.float16, copy=False))
 
+        has_flat = (
+            self._flat_keys is not None
+            and self._flat_vecs is not None
+            and self._flat_counts is not None
+            and self._flat_next_tok is not None
+        )
+        if has_flat:
+            assert self._flat_keys is not None and self._flat_vecs is not None
+            assert self._flat_counts is not None and self._flat_next_tok is not None
+            _atomic_save_npy(root / "flat_keys.npy", self._flat_keys.astype(np.int64, copy=False))
+            _atomic_save_npy(root / "flat_vecs.npy", self._flat_vecs.astype(np.float16, copy=False))
+            _atomic_save_npy(root / "flat_counts.npy", self._flat_counts.astype(np.int32, copy=False))
+            _atomic_save_npy(root / "flat_next_tok.npy", self._flat_next_tok.astype(np.int32, copy=False))
+
         db_path = root / "episodic_index.sqlite"
         db_tmp = root / "episodic_index.sqlite.tmp"
         if db_tmp.exists():
@@ -972,6 +1166,8 @@ class HashEngramMemory:
             "ngram_sizes": list(self.ngram_sizes),
             "max_engrams": self.max_engrams,
             "max_episodic": self.max_episodic,
+            "flat_table_size": int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0,
+            "flat_active_slots": int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0,
             "write_surprise_threshold": self.write_surprise_threshold,
             "recall_surprise_threshold": self.recall_surprise_threshold,
             "seed": self.seed,
@@ -993,11 +1189,19 @@ class HashEngramMemory:
             ngram_sizes=tuple(int(n) for n in meta["ngram_sizes"]),
             max_engrams=int(meta["max_engrams"]),
             max_episodic=int(meta.get("max_episodic", 50_000)),
+            flat_table_size=int(meta.get("flat_table_size", 0)),
             write_surprise_threshold=float(meta["write_surprise_threshold"]),
             recall_surprise_threshold=float(meta["recall_surprise_threshold"]),
             seed=int(meta["seed"]),
         )
         mem._next_entry_id = int(meta.get("next_entry_id", 1))
+        if int(meta.get("flat_table_size", 0)) > 0 and (root / "flat_keys.npy").is_file():
+            mem._flat_keys = np.load(root / "flat_keys.npy", allow_pickle=False).astype(np.int64, copy=True)
+            mem._flat_vecs = np.load(root / "flat_vecs.npy", allow_pickle=False).astype(np.float16, copy=True)
+            mem._flat_counts = np.load(root / "flat_counts.npy", allow_pickle=False).astype(np.int32, copy=True)
+            mem._flat_next_tok = np.load(root / "flat_next_tok.npy", allow_pickle=False).astype(np.int32, copy=True)
+            mem.flat_table_size = int(mem._flat_keys.shape[0])
+            mem._invalidate_gpu_cache()
 
         keys_arr = np.load(root / "engram_keys.npy", allow_pickle=False)
         vecs_arr = np.load(root / "engram_vecs.npy", allow_pickle=False)
@@ -1061,16 +1265,20 @@ class HashEngramMemory:
         return mem
 
     def stats(self) -> dict[str, Any]:
+        has_flat = self._flat_keys is not None
         return {
             "hidden_dim": self.hidden_dim,
             "rank": self.rank,
             "ngram_sizes": list(self.ngram_sizes),
             "num_engrams": len(self._engram_vecs),
+            "flat_table_size": int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0,
+            "flat_active_slots": int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0,
             "num_episodic": len(self._episodic),
             "verified_episodic": sum(1 for r in self._episodic if r.verified),
             "total_recalls": sum(r.recall_count for r in self._episodic),
         }
 
     def close(self) -> None:
-        """No persistent OS file handles are held across calls; clear caches cleanly if desired."""
+        """Clear cached GPU flat-table handles cleanly."""
+        self._invalidate_gpu_cache()
         return None

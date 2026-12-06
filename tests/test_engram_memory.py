@@ -14,6 +14,7 @@ import torch
 
 from lucid_machines.data.dataset import CURRICULUM_MIX_PRESETS, _extract_sample_text
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+from lucid_machines.kernels.fast_engram_hash import fast_engram_ingest_chunk, fast_engram_lookup_batch
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
@@ -1225,3 +1226,44 @@ class TestEngramMemoryCPU(unittest.TestCase):
         self.assertIn("Solve DP", s_oc)
         self.assertIn("<thought>", s_oc)
         self.assertIn("def dp(): pass", s_oc)
+
+    def test_fast_engram_hash_ingest_and_lookup_cpu(self) -> None:
+        torch.manual_seed(303)
+        M, V, R = 1024, 128, 16
+        toks = torch.randint(0, V, (256,), dtype=torch.int32)
+        e_proj = torch.randn(V, R, dtype=torch.float32)
+
+        fk = torch.zeros(M, dtype=torch.int64)
+        fvs = torch.zeros(M, R, dtype=torch.float32)
+        fc = torch.zeros(M, dtype=torch.int32)
+        fnt = torch.full((M,), -1, dtype=torch.int32)
+        res = fast_engram_ingest_chunk(toks, e_proj, fk, fvs, fc, fnt, ngram_sizes=(2, 3))
+        self.assertGreater(res["engrams_indexed"], 0)
+        fv = (fvs / fc.clamp_min(1).unsqueeze(-1).float()).to(torch.float16)
+
+        avg_vecs, hit_mask = fast_engram_lookup_batch(toks[:32].view(2, 16), fk, fv, ngram_sizes=(2, 3))
+        self.assertEqual(avg_vecs.shape, (2, 16, R))
+        self.assertGreater(int(hit_mask.sum().item()), 20)
+
+        cfg = self._tiny_cfg(vocab_size=V, hidden_dim=32, rope_max_seq_len=32)
+        model = JunkieV2Transformer(cfg)
+        mem = HashEngramMemory(hidden_dim=32, rank=R, flat_table_size=M)
+        ing_res = mem.ingest_tokens_fast_engram(model, toks.numpy(), table_size=M, chunk_tokens=128)
+        self.assertEqual(ing_res["tokens_ingested"], 256)
+        self.assertGreater(ing_res["active_slots"], 100)
+
+        inp = toks[:16].view(1, 16).long()
+        hidden = torch.randn(1, 16, 32)
+        delta, hits = mem.retrieve_engram_residual(inp, hidden, alpha=0.15)
+        self.assertGreater(hits, 8)
+        self.assertTrue(bool(torch.isfinite(delta).all().item()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fast_mem"
+            mem.save(root)
+            loaded = HashEngramMemory.load(root)
+            self.assertEqual(loaded.stats()["flat_table_size"], M)
+            self.assertEqual(loaded.stats()["flat_active_slots"], ing_res["active_slots"])
+            delta2, hits2 = loaded.retrieve_engram_residual(inp, hidden, alpha=0.15)
+            self.assertEqual(hits2, hits)
+            self.assertLess((delta2 - delta).abs().max().item(), 1e-4)

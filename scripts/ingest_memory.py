@@ -288,6 +288,24 @@ def build_parser() -> argparse.ArgumentParser:
         default="ingest_cursor.json",
         help="Resumable shard cursor filename inside --memory_dir (use distinct names when ingesting multiple shard directories into one memory_pack)",
     )
+    p.add_argument(
+        "--fast_engram",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use Triton GPU flat hash table for Tier 1 full-corpus sweeps (None = auto when --max_memmap_tokens 0 and >= 5M tokens)",
+    )
+    p.add_argument(
+        "--flat_table_size",
+        type=int,
+        default=2_097_152,
+        help="Power-of-two slot count for Triton flat hash table (2M slots ~ 256 MB FP16)",
+    )
+    p.add_argument(
+        "--neural_max_tokens",
+        type=int,
+        default=10_000_000,
+        help="Stratified neural forward-pass token budget for Tier 2 DeltaNet + Tier 3 JEV Episodic when --fast_engram is active (0 = full neural, <0 = skip)",
+    )
     return p
 
 
@@ -578,16 +596,29 @@ def main(
             shards = _discover_memmap_shards(args.fineweb_bin)
             cursor_path = mem_dir / str(args.cursor_file)
             completed_shards: list[str] = []
+            pass1_completed: list[str] = []
             if cursor_path.is_file():
                 try:
                     c_obj = json.loads(cursor_path.read_text(encoding="utf-8"))
-                    if isinstance(c_obj, dict) and isinstance(c_obj.get("completed_shards"), list):
-                        completed_shards = [str(s) for s in c_obj["completed_shards"]]
+                    if isinstance(c_obj, dict):
+                        if isinstance(c_obj.get("completed_shards"), list):
+                            completed_shards = [str(s) for s in c_obj["completed_shards"]]
+                        if isinstance(c_obj.get("pass1_completed_shards"), list):
+                            pass1_completed = [str(s) for s in c_obj["pass1_completed_shards"]]
                 except Exception:
                     completed_shards = []
+                    pass1_completed = []
             completed_set = set(completed_shards)
+            pass1_set = set(pass1_completed) | completed_set
 
+            shard_lengths = {s.name: int(np.memmap(s, dtype=np.uint16, mode="r").shape[0]) for s in shards}
+            total_disk_tokens = sum(shard_lengths.values())
             full_mode = int(args.max_memmap_tokens) <= 0
+            use_fast_engram = (
+                bool(args.fast_engram)
+                if args.fast_engram is not None
+                else (full_mode and total_disk_tokens >= 5_000_000)
+            )
             budget = -1 if full_mode else int(args.max_memmap_tokens)
             doc_tok = max(256, int(args.chunk_size) * max(4, eff_batch_size))
             per_shard_cap = -1 if full_mode else max(doc_tok, math.ceil(budget / max(1, len(shards))))
@@ -596,84 +627,175 @@ def main(
             shards_since_save = 0
             skipped_shards = 0
 
-            for s_idx, shard in enumerate(shards, start=1):
-                if full_mode and shard.name in completed_set:
-                    skipped_shards += 1
-                    continue
-                if not full_mode and memmap_tokens >= budget:
-                    break
-                mm_len = int(np.memmap(shard, dtype=np.uint16, mode="r").shape[0])
-                s_budget = mm_len if full_mode else min(budget - memmap_tokens, per_shard_cap, mm_len)
-                if s_budget <= 0:
-                    continue
-                shard_tok = 0
-                for ids in _iter_shard_token_windows(shard, shard_budget=s_budget, doc_tokens=doc_tok):
-                    uncompressed_tokens += len(ids)
-                    ingest_ids = (
-                        dyn_tok.compress_tokens(ids, allow_new_merges=(args.dynamic_vocab_rules is None))
-                        if dyn_tok is not None
-                        else ids
-                    )
-                    compressed_tokens += len(ingest_ids)
-                    res = memory.ingest_tokens(
+            def _save_cursor(extra: Optional[dict[str, Any]] = None) -> None:
+                payload: dict[str, Any] = {
+                    "completed_shards": completed_shards,
+                    "pass1_completed_shards": pass1_completed,
+                    "total_shards": len(shards),
+                    "memmap_tokens_ingested": memmap_tokens,
+                    "skipped_resumed_shards": skipped_shards,
+                    "fast_engram": use_fast_engram,
+                }
+                if extra:
+                    payload.update(extra)
+                _atomic_write_json(cursor_path, payload)
+
+            if use_fast_engram:
+                # Pass 1: Triton GPU flat hash engram indexing across ALL uncompleted shards
+                uncompleted = [s for s in shards if not (full_mode and s.name in completed_set)]
+                skipped_shards = len(shards) - len(uncompleted)
+                p1_save_interval = max(save_every, 10) if len(uncompleted) > 10 else save_every
+                p1_since_save = 0
+                for s_idx, shard in enumerate(shards, start=1):
+                    if full_mode and shard.name in pass1_set:
+                        continue
+                    mm = np.memmap(shard, dtype=np.uint16, mode="r")
+                    mm_len = int(mm.shape[0])
+                    if not full_mode and memmap_tokens >= budget:
+                        break
+                    s_view = mm if full_mode else mm[: min(mm_len, budget - memmap_tokens)]
+                    fast_res = memory.ingest_tokens_fast_engram(
                         model,
-                        ingest_ids,
-                        chunk_size=int(args.chunk_size),
-                        batch_size=eff_batch_size,
-                        num_loops=int(args.num_loops),
-                        cartridge=cartridge,
-                        use_delta_rule=bool(args.use_delta_rule),
-                        source=f"memmap://{shard.name}",
-                        force_episodic=bool(args.force_episodic),
-                        text_decoder=eff_decoder,
-                        dynamic_tokenizer=dyn_tok,
-                        compress_mode=str(args.compress_mode),
+                        s_view,
+                        table_size=int(args.flat_table_size),
+                        device=device,
                     )
-                    shard_tok += len(ids)
-                    memmap_tokens += len(ids)
-                    total_tokens += int(res["tokens_ingested"])
-                    total_engrams_added += int(res["engrams_written"])
-                    total_episodic_added += int(res["episodic_written"])
+                    memmap_tokens += int(fast_res["tokens_ingested"])
+                    total_tokens += int(fast_res["tokens_ingested"])
+                    total_engrams_added += int(fast_res["active_slots"])
+                    if shard.name not in pass1_set:
+                        pass1_completed.append(shard.name)
+                        pass1_set.add(shard.name)
+                    p1_since_save += 1
+                    print(
+                        f"[FastEngram shard {s_idx}/{len(shards)}] shard={shard.name} "
+                        f"tokens={fast_res['tokens_ingested']:,} active_slots={fast_res['active_slots']:,}/{fast_res['table_size']:,} "
+                        f"tok/s={fast_res['tok_per_s'] / 1e6:.2f}M/s backend={fast_res['backend']}",
+                        flush=True,
+                    )
+                    if p1_since_save >= p1_save_interval:
+                        memory.save(mem_dir)
+                        _save_cursor()
+                        p1_since_save = 0
 
-                if shard_tok >= mm_len and shard.name not in completed_set:
-                    completed_shards.append(shard.name)
-                    completed_set.add(shard.name)
-                shards_since_save += 1
-
-                dt_ing = max(1e-3, time.perf_counter() - t_ing0)
-                tok_s = float(memmap_tokens) / dt_ing
-                rem_shards = max(0, len(shards) - s_idx)
-                eta_h = (rem_shards * mm_len / max(1.0, tok_s)) / 3600.0 if full_mode else 0.0
-                print(
-                    f"[Ingest shard {s_idx}/{len(shards)}] shard={shard.name} shard_tokens={shard_tok:,} "
-                    f"tokens_total={memmap_tokens:,} engrams={len(memory._engram_vecs):,} "
-                    f"tok/s={tok_s:.0f} eta={eta_h:.2f}h",
-                    flush=True,
-                )
-                if shards_since_save >= save_every:
+                if p1_since_save > 0 or uncompleted:
                     memory.save(mem_dir)
-                    cartridge.save(cart_path)
-                    _atomic_write_json(
-                        cursor_path,
-                        {
-                            "completed_shards": completed_shards,
-                            "total_shards": len(shards),
-                            "memmap_tokens_ingested": memmap_tokens,
-                            "skipped_resumed_shards": skipped_shards,
-                        },
-                    )
-                    shards_since_save = 0
+                    _save_cursor()
 
-            if full_mode or shards_since_save > 0:
-                _atomic_write_json(
-                    cursor_path,
-                    {
-                        "completed_shards": completed_shards,
-                        "total_shards": len(shards),
-                        "memmap_tokens_ingested": memmap_tokens,
-                        "skipped_resumed_shards": skipped_shards,
-                    },
-                )
+                # Pass 2: Focused stratified NVFP4 neural pass for Tier 2 DeltaNet + Tier 3 JEV Episodic
+                neural_budget = int(args.neural_max_tokens)
+                neural_targets = uncompleted
+                if neural_budget >= 0 and neural_targets:
+                    eff_neural_budget = total_disk_tokens if neural_budget == 0 else neural_budget
+                    per_shard_neural = max(doc_tok, math.ceil(eff_neural_budget / max(1, len(neural_targets))))
+                    neural_done = 0
+                    for s_idx, shard in enumerate(neural_targets, start=1):
+                        if neural_done >= eff_neural_budget:
+                            break
+                        mm_len = shard_lengths[shard.name]
+                        s_budget = min(eff_neural_budget - neural_done, per_shard_neural, mm_len)
+                        if s_budget <= 0:
+                            continue
+                        for ids in _iter_shard_token_windows(shard, shard_budget=s_budget, doc_tokens=doc_tok):
+                            uncompressed_tokens += len(ids)
+                            ingest_ids = (
+                                dyn_tok.compress_tokens(ids, allow_new_merges=(args.dynamic_vocab_rules is None))
+                                if dyn_tok is not None
+                                else ids
+                            )
+                            compressed_tokens += len(ingest_ids)
+                            res = memory.ingest_tokens(
+                                model,
+                                ingest_ids,
+                                chunk_size=int(args.chunk_size),
+                                batch_size=eff_batch_size,
+                                num_loops=int(args.num_loops),
+                                cartridge=cartridge,
+                                use_delta_rule=bool(args.use_delta_rule),
+                                source=f"memmap://{shard.name}",
+                                force_episodic=bool(args.force_episodic),
+                                text_decoder=eff_decoder,
+                                dynamic_tokenizer=dyn_tok,
+                                compress_mode=str(args.compress_mode),
+                            )
+                            neural_done += len(ids)
+                            total_episodic_added += int(res["episodic_written"])
+                        print(
+                            f"[NeuralPass shard {s_idx}/{len(neural_targets)}] shard={shard.name} "
+                            f"neural_tokens={neural_done:,}/{eff_neural_budget:,} episodic={len(memory._episodic):,}",
+                            flush=True,
+                        )
+
+                for shard in uncompleted:
+                    if shard.name not in completed_set:
+                        completed_shards.append(shard.name)
+                        completed_set.add(shard.name)
+                memory.save(mem_dir)
+                cartridge.save(cart_path)
+                _save_cursor()
+            else:
+                for s_idx, shard in enumerate(shards, start=1):
+                    if full_mode and shard.name in completed_set:
+                        skipped_shards += 1
+                        continue
+                    if not full_mode and memmap_tokens >= budget:
+                        break
+                    mm_len = shard_lengths[shard.name]
+                    s_budget = mm_len if full_mode else min(budget - memmap_tokens, per_shard_cap, mm_len)
+                    if s_budget <= 0:
+                        continue
+                    shard_tok = 0
+                    for ids in _iter_shard_token_windows(shard, shard_budget=s_budget, doc_tokens=doc_tok):
+                        uncompressed_tokens += len(ids)
+                        ingest_ids = (
+                            dyn_tok.compress_tokens(ids, allow_new_merges=(args.dynamic_vocab_rules is None))
+                            if dyn_tok is not None
+                            else ids
+                        )
+                        compressed_tokens += len(ingest_ids)
+                        res = memory.ingest_tokens(
+                            model,
+                            ingest_ids,
+                            chunk_size=int(args.chunk_size),
+                            batch_size=eff_batch_size,
+                            num_loops=int(args.num_loops),
+                            cartridge=cartridge,
+                            use_delta_rule=bool(args.use_delta_rule),
+                            source=f"memmap://{shard.name}",
+                            force_episodic=bool(args.force_episodic),
+                            text_decoder=eff_decoder,
+                            dynamic_tokenizer=dyn_tok,
+                            compress_mode=str(args.compress_mode),
+                        )
+                        shard_tok += len(ids)
+                        memmap_tokens += len(ids)
+                        total_tokens += int(res["tokens_ingested"])
+                        total_engrams_added += int(res["engrams_written"])
+                        total_episodic_added += int(res["episodic_written"])
+
+                    if shard_tok >= mm_len and shard.name not in completed_set:
+                        completed_shards.append(shard.name)
+                        completed_set.add(shard.name)
+                    shards_since_save += 1
+
+                    dt_ing = max(1e-3, time.perf_counter() - t_ing0)
+                    tok_s = float(memmap_tokens) / dt_ing
+                    rem_shards = max(0, len(shards) - s_idx)
+                    eta_h = (rem_shards * mm_len / max(1.0, tok_s)) / 3600.0 if full_mode else 0.0
+                    print(
+                        f"[Ingest shard {s_idx}/{len(shards)}] shard={shard.name} shard_tokens={shard_tok:,} "
+                        f"tokens_total={memmap_tokens:,} engrams={len(memory._engram_vecs):,} "
+                        f"tok/s={tok_s:.0f} eta={eta_h:.2f}h",
+                        flush=True,
+                    )
+                    if shards_since_save >= save_every:
+                        memory.save(mem_dir)
+                        cartridge.save(cart_path)
+                        _save_cursor()
+                        shards_since_save = 0
+
+                if full_mode or shards_since_save > 0:
+                    _save_cursor()
 
         if args.hf_preset:
             for src_label, doc in _iter_stream_documents(
