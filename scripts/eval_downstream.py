@@ -15,10 +15,13 @@ import contextlib
 import gc
 import json
 import math
+import os
 import random
 import re
 import sys
 import time
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 from pathlib import Path
 from typing import Any, Optional
 
@@ -64,8 +67,19 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
 
     from datasets import load_dataset
 
+    def _load_hf_split(path: str, name: str | None = None, *, split: str = "validation"):
+        """Prefer streaming HF loads to avoid multi-split XET downloads for capped evals."""
+        try:
+            if name is None:
+                return load_dataset(path, split=split, streaming=True)
+            return load_dataset(path, name, split=split, streaming=True)
+        except Exception:
+            if name is None:
+                return load_dataset(path, split=split)
+            return load_dataset(path, name, split=split)
+
     if t_key in ("arc_easy", "arc-easy"):
-        ds = load_dataset("allenai/ai2_arc", "ARC-Easy", split="validation")
+        ds = _load_hf_split("allenai/ai2_arc", "ARC-Easy", split="validation")
         out = []
         for row in ds:
             labels = list(row["choices"]["label"])
@@ -78,7 +92,7 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key in ("arc_challenge", "arc-challenge"):
-        ds = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="validation")
+        ds = _load_hf_split("allenai/ai2_arc", "ARC-Challenge", split="validation")
         out = []
         for row in ds:
             labels = list(row["choices"]["label"])
@@ -91,7 +105,10 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key == "piqa":
-        ds = load_dataset("ybisk/piqa", split="validation")
+        try:
+            ds = _load_hf_split("baber/piqa", split="validation")
+        except Exception:
+            ds = _load_hf_split("ybisk/piqa", split="validation")
         out = []
         for row in ds:
             lbl = int(row["label"])
@@ -103,7 +120,7 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key == "hellaswag":
-        ds = load_dataset("Rowan/hellaswag", split="validation")
+        ds = _load_hf_split("Rowan/hellaswag", split="validation")
         out = []
         for row in ds:
             if not str(row["label"]).isdigit():
@@ -118,7 +135,7 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key == "boolq":
-        ds = load_dataset("google/boolq", split="validation")
+        ds = _load_hf_split("google/boolq", split="validation")
         out = []
         for row in ds:
             lbl = 0 if bool(row["answer"]) else 1
@@ -128,7 +145,7 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key == "winogrande":
-        ds = load_dataset("allenai/winogrande", "winogrande_xl", split="validation")
+        ds = _load_hf_split("allenai/winogrande", "winogrande_xl", split="validation")
         out = []
         for row in ds:
             sent = str(row["sentence"])
@@ -150,9 +167,9 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
 
     if t_key == "mmlu":
         try:
-            ds = load_dataset("cais/mmlu", "all", split="validation")
+            ds = _load_hf_split("cais/mmlu", "all", split="validation")
         except Exception:
-            ds = load_dataset("cais/mmlu", "all", split="test")
+            ds = _load_hf_split("cais/mmlu", "all", split="test")
         out = []
         for row in ds:
             choices = [str(c) for c in row["choices"]]
@@ -165,7 +182,7 @@ def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
         return out
 
     if t_key == "gsm8k":
-        ds = load_dataset("openai/gsm8k", "main", split="test")
+        ds = _load_hf_split("openai/gsm8k", "main", split="test")
         out = []
         for row in ds:
             gold = _extract_numeric_answer(str(row["answer"]))
@@ -504,6 +521,11 @@ def evaluate_model_on_tasks(
                 "acc_norm": round(correct_norm / n_i, 4),
                 **({"task_type": "generative"} if is_generative else {}),
             }
+            print(
+                f"[Eval {mode}] {task_name}: acc={mode_tasks[task_name]['acc']:.4f} "
+                f"acc_norm={mode_tasks[task_name]['acc_norm']:.4f} n={len(items)}",
+                flush=True,
+            )
             total_acc_num += correct
             total_norm_num += correct_norm
             total_items += len(items)

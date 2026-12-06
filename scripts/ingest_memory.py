@@ -459,6 +459,13 @@ def main(
         set_turbo_mode(True)
 
     caps, eff_prec, use_fp4, use_fp8, ctx_fn, prec_desc = _resolve_precision(args.precision, device)
+    if bool(args.nvfp4):
+        # Packed 4-bit NVFP4Linear runs via convert_to_nvfp4 + BF16 autocast; avoid TE GroupedLinear/FP4 autocast on SM120 MoE.
+        use_fp4 = False
+        use_fp8 = False
+        eff_prec = "nvfp4_packed"
+        ctx_fn = (lambda: bf16_autocast(device.type)) if device.type == "cuda" else (lambda: contextlib.nullcontext())
+        prec_desc = "NVFP4Linear (packed 4-bit) + BF16 autocast"
     tok = tokenizer if tokenizer is not None else load_tokenizer(args.tokenizer_path)
     vocab_size = int(tok.get_vocab_size())
 

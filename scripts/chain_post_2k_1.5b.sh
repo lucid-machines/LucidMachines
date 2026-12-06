@@ -7,11 +7,20 @@ cd "$REPO_ROOT"
 source /home/yasho4867/venvs/triune/bin/activate
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export MALLOC_MMAP_THRESHOLD_="131072"
+export HF_HUB_DISABLE_XET="1"
+
+if [ -z "${HF_TOKEN:-}" ] && [ -f ".env" ]; then
+    set -a
+    # shellcheck disable=SC1091
+    source .env
+    set +a
+fi
 
 CKPT_DIR="checkpoints/junkie_v2_1.5b"
 EVOLVE_DIR="checkpoints/junkie_v2_1.5b_evolved"
 STATUS_JSON="${CKPT_DIR}/post_2k_chain_status.json"
 LOG_FILE="${CKPT_DIR}/post_2k_chain.log"
+CURRENT_STAGE="init"
 mkdir -p "$CKPT_DIR" "$EVOLVE_DIR" benchmarks
 
 log() {
@@ -38,7 +47,17 @@ os.replace(tmp, path)
 PY
 }
 
-write_status "waiting_for_step_2000" "waiting" "Waiting for ${CKPT_DIR}/step_2000.pt and train_junkie_v2.py GPU exit"
+on_err() {
+    local rc=$?
+    local line=${1:-unknown}
+    write_status "$CURRENT_STAGE" "failed" "Failed at line ${line} (exit code ${rc})"
+    log "Post-2k auto-chain FAILED during ${CURRENT_STAGE} at line ${line} (exit code ${rc})"
+    exit "$rc"
+}
+trap 'on_err $LINENO' ERR
+
+CURRENT_STAGE="waiting_for_step_2000"
+write_status "$CURRENT_STAGE" "waiting" "Waiting for ${CKPT_DIR}/step_2000.pt and train_junkie_v2.py GPU exit"
 log "Armed post-2k auto-chain watcher for ${CKPT_DIR}/step_2000.pt"
 
 while true; do
@@ -53,38 +72,49 @@ if [ ! -f "$EVAL_CKPT" ]; then
     EVAL_CKPT="${CKPT_DIR}/step_2000.pt"
 fi
 
-log "Step 2000 complete (${EVAL_CKPT}). Stage 1: Pre-Evolution Public Benchmarks"
-write_status "stage_1_pre_eval" "running" "Evaluating ${EVAL_CKPT} across 8 public benchmarks"
-python3 -u scripts/eval_downstream.py \
-    --checkpoint "$EVAL_CKPT" \
-    --tokenizer triune_tokenizer.json \
-    --device cuda \
-    --nvfp4 \
-    --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
-    --modes "loops_2,loops_4" \
-    --max_samples 150 \
-    --output_json benchmarks/junkie_v2_1.5b_pre_evolve.json 2>&1 | tee -a "$LOG_FILE"
+CURRENT_STAGE="stage_1_pre_eval"
+if [ -f "benchmarks/junkie_v2_1.5b_pre_evolve.json" ]; then
+    log "Stage 1: Found existing benchmarks/junkie_v2_1.5b_pre_evolve.json — skipping Stage 1"
+else
+    log "Step 2000 complete (${EVAL_CKPT}). Stage 1: Pre-Evolution Public Benchmarks"
+    write_status "$CURRENT_STAGE" "running" "Evaluating ${EVAL_CKPT} across 8 public benchmarks"
+    python3 -u scripts/eval_downstream.py \
+        --checkpoint "$EVAL_CKPT" \
+        --tokenizer triune_tokenizer.json \
+        --device cuda \
+        --nvfp4 \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --modes "loops_2,loops_4" \
+        --max_samples 150 \
+        --output_json benchmarks/junkie_v2_1.5b_pre_evolve.json 2>&1 | tee -a "$LOG_FILE"
+fi
 
-log "Stage 2: Conformal CALM+JEV Calibration & Zero-Forgetting Evolution"
-write_status "stage_2_evolution" "running" "Running evolve_junkie_v2.py with --nvfp4_frozen_logic_experts"
-python3 -u scripts/evolve_junkie_v2.py \
-    --checkpoint "$EVAL_CKPT" \
-    --preset junkie-v2-1.5b \
-    --nvfp4_frozen_logic_experts \
-    --device cuda \
-    --output_dir "$EVOLVE_DIR" \
-    --fineweb_bin data/junkie_v2_shards/junkie_stage1 \
-    --seq_len 256 \
-    --calibrate_calm_jev \
-    --ref_loops 4 \
-    --alpha 0.05 \
-    --calib_batches 4 \
-    --generations 2 \
-    --population_size 4 \
-    --top_k_verify 2 2>&1 | tee -a "$LOG_FILE"
+CURRENT_STAGE="stage_2_evolution"
+if [ -f "${EVOLVE_DIR}/evolved_best.pt" ]; then
+    log "Stage 2: Found existing ${EVOLVE_DIR}/evolved_best.pt — skipping Stage 2"
+else
+    log "Stage 2: Conformal CALM+JEV Calibration & Zero-Forgetting Evolution"
+    write_status "$CURRENT_STAGE" "running" "Running evolve_junkie_v2.py with --nvfp4_frozen_logic_experts"
+    python3 -u scripts/evolve_junkie_v2.py \
+        --checkpoint "$EVAL_CKPT" \
+        --preset junkie-v2-1.5b \
+        --nvfp4_frozen_logic_experts \
+        --device cuda \
+        --output_dir "$EVOLVE_DIR" \
+        --fineweb_bin data/junkie_v2_shards/junkie_stage1 \
+        --seq_len 256 \
+        --calibrate_calm_jev \
+        --ref_loops 4 \
+        --alpha 0.05 \
+        --calib_batches 4 \
+        --generations 2 \
+        --population_size 4 \
+        --top_k_verify 2 2>&1 | tee -a "$LOG_FILE"
+fi
 
+CURRENT_STAGE="stage_3_full_ingest"
 log "Stage 3: Full 2.5B-Token Resumable Memory Ingestion across ALL 50 shards"
-write_status "stage_3_full_ingest" "running" "Sweeping all shards in data/junkie_v2_shards/junkie_stage1 (--max_memmap_tokens 0)"
+write_status "$CURRENT_STAGE" "running" "Sweeping all shards in data/junkie_v2_shards/junkie_stage1 (--max_memmap_tokens 0)"
 python3 -u scripts/ingest_memory.py \
     --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
     --preset junkie-v2-1.5b \
@@ -100,8 +130,9 @@ python3 -u scripts/ingest_memory.py \
     --memory_dir "${EVOLVE_DIR}/memory_pack" \
     --export_replay "${EVOLVE_DIR}/replay_buffer.sqlite" 2>&1 | tee -a "$LOG_FILE"
 
+CURRENT_STAGE="stage_4_post_eval"
 log "Stage 4: Post-Evolution + Full-Memory Public Benchmarks"
-write_status "stage_4_post_eval" "running" "Evaluating evolved_best.pt + memory_pack across public benchmarks"
+write_status "$CURRENT_STAGE" "running" "Evaluating evolved_best.pt + memory_pack across public benchmarks"
 python3 -u scripts/eval_downstream.py \
     --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
     --tokenizer triune_tokenizer.json \
@@ -114,5 +145,6 @@ python3 -u scripts/eval_downstream.py \
     --max_samples 150 \
     --output_json benchmarks/junkie_v2_1.5b_post_evolve_memory.json 2>&1 | tee -a "$LOG_FILE"
 
+CURRENT_STAGE="completed"
 log "Post-2k auto-chain completed cleanly!"
 write_status "completed" "completed" "All 4 post-2k stages (pre-eval, evolution, full-corpus ingest, post-eval+memory) finished cleanly"
