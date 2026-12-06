@@ -258,8 +258,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--num_loops", type=int, default=2)
     p.add_argument("--use_delta_rule", action=argparse.BooleanOptionalAction, default=True)
-    p.add_argument("--write_surprise_threshold", type=float, default=0.10)
-    p.add_argument("--recall_surprise_threshold", type=float, default=0.08)
+    p.add_argument("--write_surprise_threshold", type=float, default=0.02)
+    p.add_argument("--recall_surprise_threshold", type=float, default=0.02)
     p.add_argument("--max_engrams", type=int, default=250_000)
     p.add_argument("--max_episodic", type=int, default=50_000, help="Bounded capacity for Tier 3 episodic bank")
     p.add_argument("--rank", type=int, default=64)
@@ -303,7 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--neural_max_tokens",
         type=int,
-        default=10_000_000,
+        default=2_000_000,
         help="Stratified neural forward-pass token budget for Tier 2 DeltaNet + Tier 3 JEV Episodic when --fast_engram is active (0 = full neural, <0 = skip)",
     )
     return p
@@ -519,6 +519,8 @@ def main(
     if (mem_dir / "memory_meta.json").is_file():
         memory = HashEngramMemory.load(mem_dir)
         memory.max_episodic = max(16, int(args.max_episodic))
+        memory.write_surprise_threshold = float(args.write_surprise_threshold)
+        memory.recall_surprise_threshold = float(args.recall_surprise_threshold)
     else:
         memory = HashEngramMemory(
             hidden_dim=model.hidden_dim,
@@ -713,7 +715,7 @@ def main(
                                 cartridge=cartridge,
                                 use_delta_rule=bool(args.use_delta_rule),
                                 source=f"memmap://{shard.name}",
-                                force_episodic=bool(args.force_episodic),
+                                force_episodic=True,
                                 text_decoder=eff_decoder,
                                 dynamic_tokenizer=dyn_tok,
                                 compress_mode=str(args.compress_mode),
