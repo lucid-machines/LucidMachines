@@ -909,8 +909,14 @@ class JunkieV2Transformer(nn.Module):
         kl_weight: float = 0.5,
         hidden_weight: float = 0.5,
         temperature: float = 1.0,
+        memory: Optional[Any] = None,
+        memory_cartridge: Optional[Any] = None,
+        memory_alpha: float = 0.12,
+        student_uses_memory: bool = False,
+        dynamic_tokenizer: Optional[Any] = None,
+        compress_mode: str = "order_pool",
     ) -> dict[str, torch.Tensor]:
-        """Self-distill deep System-2 loop convergence (T=8) into fast System-1 loops (T=2)."""
+        """Self-distill deep System-2 / memory-augmented convergence into fast System-1 plastic loops."""
         with torch.no_grad():
             teacher_out = self.forward(
                 input_ids,
@@ -918,6 +924,12 @@ class JunkieV2Transformer(nn.Module):
                 adaptive_halt=False,
                 return_dict=True,
                 update_stats=False,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                update_cartridge=False,
+                memory_alpha=float(memory_alpha),
+                dynamic_tokenizer=dynamic_tokenizer,
+                compress_mode=str(compress_mode),
             )
             assert isinstance(teacher_out, JunkieV2Output)
             t_logits = teacher_out.logits.detach().float()
@@ -929,6 +941,12 @@ class JunkieV2Transformer(nn.Module):
             adaptive_halt=False,
             return_dict=True,
             update_stats=True,
+            memory=(memory if student_uses_memory else None),
+            memory_cartridge=(memory_cartridge if student_uses_memory else None),
+            update_cartridge=False,
+            memory_alpha=float(memory_alpha),
+            dynamic_tokenizer=dynamic_tokenizer,
+            compress_mode=str(compress_mode),
         )
         assert isinstance(student_out, JunkieV2Output)
         s_logits = student_out.logits.float()

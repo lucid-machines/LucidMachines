@@ -1452,3 +1452,112 @@ class TestEngramMemoryCPU(unittest.TestCase):
         for txt, loops_used in calm_out:
             self.assertIsInstance(txt, str)
             self.assertGreater(loops_used, 0)
+
+    def test_memory_backed_sleep_consolidation_distills_memory_into_plastic_experts(self) -> None:
+        from lucid_machines.optim.centroid import CentroidSteerOptimizer
+        from lucid_machines.trainer.junkie_evolution import SleepConsolidationEngine
+
+        torch.manual_seed(707)
+        cfg = self._tiny_cfg(vocab_size=64, hidden_dim=32, rope_max_seq_len=64)
+        model = JunkieV2Transformer(cfg)
+        mem = HashEngramMemory(hidden_dim=32, rank=16, write_surprise_threshold=0.0)
+        cart = DeltaNetMemoryCartridge(preset="toy", hidden_dim=32, num_heads=2, head_dim=16)
+        mem.ingest_tokens(model, list(range(5, 61)), chunk_size=16, batch_size=2, cartridge=cart, force_episodic=True)
+
+        logic_snap = [p.detach().clone() for p in model.logic_parameters()]
+        plastic_snap = model.snapshot_plastic_weights()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            buf = VerifiedReplayBuffer(tmp_dir / "sleep.sqlite", surprise_threshold=0.0)
+            buf.record("1+1=?", "2", loop_count_t=4, surprise_score=0.8, verifier_passed=True, family="reasoning_sleep")
+
+            def _enc(items):
+                xs = torch.randint(4, 60, (len(items), 16), dtype=torch.long)
+                ys = torch.randint(4, 60, (len(items), 16), dtype=torch.long)
+                return xs, ys
+
+            opt = CentroidSteerOptimizer(model, lr=1e-3, expert_lr=1e-3, rank=8, steer_scale=0.35)
+            engine = SleepConsolidationEngine(model, opt, buf, max_forgetting_tol=0.5)
+            s_res = engine.consolidate(
+                _enc,
+                steps=2,
+                batch_size=1,
+                compile_from_loops=2,
+                compile_to_loops=1,
+                jev_weight=0.10,
+                device=torch.device("cpu"),
+                memory=mem,
+                memory_cartridge=cart,
+                use_chunked_ce=True,
+            )
+            self.assertEqual(s_res["steps_run"], 2)
+            self.assertGreater(s_res["mean_compile_loss"], 0.0)
+            self.assertGreaterEqual(s_res["mean_jev_loss"], 0.0)
+            for p_now, p_old in zip(model.logic_parameters(), logic_snap):
+                self.assertEqual((p_now - p_old).abs().max().item(), 0.0)
+            self.assertTrue(
+                any((p_now - p_old).abs().max().item() > 0.0 for p_now, p_old in zip(model.plastic_parameters(), plastic_snap))
+            )
+
+            ckpt_path = tmp_dir / "toy.pt"
+            torch.save(
+                {
+                    "step": 3,
+                    "preset": "junkie-v2-tiny",
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+            r_bin = tmp_dir / "reasoning.bin"
+            np.random.default_rng(707).integers(4, 60, size=512, dtype=np.uint16).tofile(r_bin)
+            tok_path = tmp_dir / "tok.json"
+            from tokenizers import Tokenizer
+            from tokenizers.models import WordLevel
+            from tokenizers.pre_tokenizers import Whitespace
+
+            vocab = {"<pad>": 0, "<unk>": 1, "<bos>": 2, "<eos>": 3}
+            for i in range(4, 64):
+                vocab[f"tok{i}"] = i
+            t_obj = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+            t_obj.pre_tokenizer = Whitespace()
+            t_obj.save(str(tok_path))
+
+            mem_dir = tmp_dir / "mem"
+            mem.save(mem_dir)
+            cart.save(mem_dir / "cartridge.pt")
+
+            out_dir = tmp_dir / "evolved"
+            summary = evolve_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--tokenizer_path",
+                    str(tok_path),
+                    "--output_dir",
+                    str(out_dir),
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--reasoning_bin",
+                    str(r_bin),
+                    "--reasoning_replay_items",
+                    "4",
+                    "--seq_len",
+                    "16",
+                    "--calib_batches",
+                    "2",
+                    "--generations",
+                    "1",
+                    "--population_size",
+                    "2",
+                    "--top_k_verify",
+                    "1",
+                    "--sleep_steps",
+                    "2",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            self.assertTrue((out_dir / "evolved_best.pt").is_file())
+            self.assertIn("generations", summary)

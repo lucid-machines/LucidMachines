@@ -69,6 +69,11 @@ class SelfMutationEngine:
         max_forgetting_tol: float = 0.05,
         ledger_path: Optional[Path] = None,
         device: Optional[torch.device] = None,
+        memory: Optional[Any] = None,
+        memory_cartridge: Optional[Any] = None,
+        memory_alpha: float = 0.12,
+        dynamic_tokenizer: Optional[Any] = None,
+        compress_mode: str = "order_pool",
     ) -> None:
         self.model = model
         self.replay_buffer = replay_buffer
@@ -79,6 +84,11 @@ class SelfMutationEngine:
         self.max_forgetting_tol = float(max_forgetting_tol)
         self.ledger_path = Path(ledger_path) if ledger_path is not None else None
         self.device = device or next(model.parameters()).device
+        self.memory = memory
+        self.memory_cartridge = memory_cartridge
+        self.memory_alpha = float(memory_alpha)
+        self.dynamic_tokenizer = dynamic_tokenizer
+        self.compress_mode = str(compress_mode)
 
     @staticmethod
     def compute_fitness(pass_rate: float, prog_loss: float, anchor_delta: float) -> float:
@@ -105,6 +115,12 @@ class SelfMutationEngine:
                     return_dict=True,
                     update_stats=False,
                     compute_jev_loss=True,
+                    memory=self.memory,
+                    memory_cartridge=self.memory_cartridge,
+                    update_cartridge=False,
+                    memory_alpha=self.memory_alpha,
+                    dynamic_tokenizer=self.dynamic_tokenizer,
+                    compress_mode=self.compress_mode,
                 )
             if not torch.isfinite(out.logits).all():
                 return False, "nonfinite_logits", {"jev_loss": 999.0, "hidden_std": 0.0, "calm_entropy": 1.0}
@@ -244,7 +260,11 @@ class SelfMutationEngine:
             cid = f"gen{generation}_cand{idx}"
             if use_sleep:
                 kind = "centroid_sleep"
-                sleep_lr = 5e-4 if idx == 1 else 2e-4
+                eff_steps = max(1, int(sleep_steps))
+                if eff_steps >= 16:
+                    sleep_lr = 3e-4 if idx == 1 else 1.5e-4
+                else:
+                    sleep_lr = 5e-4 if idx == 1 else 2e-4
                 sleep_steer = 0.35 if idx == 1 else 0.5
                 opt = CentroidSteerOptimizer(
                     self.model,
@@ -252,8 +272,10 @@ class SelfMutationEngine:
                     expert_lr=sleep_lr,
                     rank=min(32, max(4, self.model.hidden_dim // 4)),
                     steer_scale=sleep_steer,
+                    use_muon=True,
                     surprise_orth_blend=True,
-                    use_triangular_core=(self.device.type == "cuda"),
+                    use_triangular_core=True,
+                    transport_drift_clip=1.0,
                     use_8bit_base=(self.device.type == "cuda"),
                 )
                 s_engine = SleepConsolidationEngine(
@@ -265,12 +287,17 @@ class SelfMutationEngine:
                 )
                 s_res = s_engine.consolidate(
                     self.encode_fn,
-                    steps=max(1, int(sleep_steps)),
+                    steps=eff_steps,
                     batch_size=max(1, int(sleep_batch_size)),
                     compile_from_loops=min(4, self.model.config.max_loops),
                     compile_to_loops=2,
                     anchor_eval_fn=None,
                     device=self.device,
+                    memory=self.memory,
+                    memory_cartridge=self.memory_cartridge,
+                    memory_alpha=self.memory_alpha,
+                    dynamic_tokenizer=self.dynamic_tokenizer,
+                    compress_mode=self.compress_mode,
                 )
                 details = {"sleep_steps": s_res["steps_run"], "final_loss": s_res["final_loss"], "steer_scale": sleep_steer}
                 del opt, s_engine

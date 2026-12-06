@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import gc
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -20,6 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from lucid_machines.data import load_tokenizer
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.inference import _materialize_meta_buffers
 from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
@@ -33,6 +35,7 @@ from lucid_machines.model.junkie_v2 import (
     adapt_state_dict_for_model,
 )
 from lucid_machines.model.moe import MoE_FFN
+from lucid_machines.runtime.capabilities import PrecisionCapabilities
 from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator, VerifiedReplayBuffer
 from lucid_machines.trainer.self_mutation import SelfMutationEngine
 
@@ -184,6 +187,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output_dir", type=Path, default=Path("checkpoints/junkie_v2_evolved"))
     p.add_argument("--fineweb_bin", type=Path, default=None)
     p.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    p.add_argument("--dynamic_vocab_rules", type=Path, default=None, help="Optional frozen DynamicTokenizer rules JSON")
+    p.add_argument("--compress_mode", type=str, default="order_pool", choices=("order_pool", "mean_pool", "expand"))
     p.add_argument("--seq_len", type=int, default=128)
     p.add_argument("--calibrate_calm_jev", action="store_true")
     p.add_argument("--ref_loops", type=int, default=4)
@@ -208,6 +213,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional existing VerifiedReplayBuffer SQLite exported by ingest_memory.py",
     )
+    p.add_argument(
+        "--reasoning_bin",
+        type=Path,
+        default=None,
+        help="Optional uint16 reasoning shard or directory (e.g. junkie_reasoning_2026) for sleep replay & val loss",
+    )
+    p.add_argument("--sleep_export_max_items", type=int, default=2048)
+    p.add_argument("--reasoning_replay_items", type=int, default=256)
     p.add_argument("--sleep_steps", type=int, default=4)
     p.add_argument("--sleep_batch_size", type=int, default=2)
     p.add_argument(
@@ -228,10 +241,26 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else ("cpu" if args.device == "auto" else args.device))
     if device.type == "cuda":
         set_turbo_mode(True)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    caps = PrecisionCapabilities.detect(device)
+    print(
+        f"[Evolution Stack] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
+        f"bf16={caps.bf16_supported} fp4={caps.fp4_gemm} nvfp4_frozen={bool(args.nvfp4_frozen_logic_experts)} "
+        f"turbo={device.type == 'cuda'} triangular_core=True muon=True",
+        flush=True,
+    )
     amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if device.type == "cuda" else contextlib.nullcontext
 
     tokenizer = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
-    vocab_size = int(tokenizer.get_vocab_size()) if tokenizer is not None else 4096
+    dyn_tok: Optional[DynamicTokenizer] = None
+    if args.dynamic_vocab_rules is not None and Path(args.dynamic_vocab_rules).is_file() and tokenizer is not None:
+        dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tokenizer)
+        print(
+            f"[DynamicTokenizer] Loaded frozen rules vocab_size={dyn_tok.vocab_size} compress_mode={args.compress_mode}",
+            flush=True,
+        )
+    vocab_size = int(dyn_tok.vocab_size if dyn_tok is not None else (tokenizer.get_vocab_size() if tokenizer is not None else 4096))
     model, model_cfg = load_model_from_checkpoint_or_preset(
         checkpoint_path=args.checkpoint,
         preset=args.preset,
@@ -252,6 +281,12 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         if (m_dir / "cartridge.pt").is_file():
             mem_cartridge = DeltaNetMemoryCartridge.load(m_dir / "cartridge.pt")
 
+    def _compress_ids(ids: list[int]) -> list[int]:
+        if dyn_tok is not None:
+            comp = dyn_tok.compress_tokens(ids, allow_new_merges=False)
+            return [int(t) % vocab_size for t in comp]
+        return [int(t) % vocab_size for t in ids]
+
     # Build holdout anchor batches (memmap holdout tail or deterministic synthetic fallback)
     anchor_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
     anchor_bin: Optional[Path] = None
@@ -266,13 +301,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         mm = np.memmap(anchor_bin, dtype=np.uint16, mode="r")
         total = int(mm.shape[0])
         if total >= seq_len + 2:
-            start_tail = max(0, total - (max(4, args.calib_batches) * seq_len + 16))
+            read_span = (seq_len * 2 + 16) if dyn_tok is not None else (seq_len + 1)
+            start_tail = max(0, total - (max(4, args.calib_batches) * read_span + 16))
             for b_i in range(max(2, args.calib_batches)):
-                pos = min(total - (seq_len + 1), start_tail + b_i * max(1, seq_len // 2))
-                chunk = np.asarray(mm[pos : pos + seq_len + 1], dtype=np.int64)
-                x = torch.from_numpy(chunk[:-1].copy()).unsqueeze(0).to(device)
-                y = torch.from_numpy(chunk[1:].copy()).unsqueeze(0).to(device)
-                anchor_batches.append((x, y))
+                pos = min(max(0, total - (seq_len + 1)), start_tail + b_i * max(1, seq_len // 2))
+                raw_slice = [int(v) for v in mm[pos : min(total, pos + read_span)].tolist()]
+                comp_slice = _compress_ids(raw_slice)
+                if len(comp_slice) >= seq_len + 1:
+                    chunk = np.asarray(comp_slice[: seq_len + 1], dtype=np.int64)
+                    x = torch.from_numpy(chunk[:-1].copy()).unsqueeze(0).to(device)
+                    y = torch.from_numpy(chunk[1:].copy()).unsqueeze(0).to(device)
+                    anchor_batches.append((x, y))
     if not anchor_batches:
         gen_t = torch.Generator(device="cpu").manual_seed(args.seed)
         for _ in range(max(2, args.calib_batches)):
@@ -300,8 +339,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             prompt = str(it.get("prompt", ""))
             target = str(it.get("target", ""))
             if tokenizer is not None:
-                p_ids = [t % vocab_size for t in tokenizer.encode(prompt + "\n").ids]
-                t_ids = [t % vocab_size for t in tokenizer.encode(target).ids]
+                p_ids = _compress_ids(tokenizer.encode(prompt + "\n").ids)
+                t_ids = _compress_ids(tokenizer.encode(target).ids)
             else:
                 p_ids = [min(vocab_size - 2, b + 4) for b in prompt.encode("utf-8", errors="replace")]
                 t_ids = [min(vocab_size - 2, b + 4) for b in target.encode("utf-8", errors="replace")]
@@ -331,10 +370,73 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     if engram_mem is not None and len(engram_mem._episodic) > 0:
         engram_mem.export_for_sleep_consolidation(
             replay,
-            tokenizer=tokenizer,
+            tokenizer=(dyn_tok if dyn_tok is not None else tokenizer),
             min_recalls=0,
-            max_items=256,
+            max_items=int(args.sleep_export_max_items),
         )
+
+    reasoning_val_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    if args.reasoning_bin is not None:
+        r_path = Path(args.reasoning_bin)
+        if r_path.is_file():
+            r_shards = [r_path]
+        elif r_path.is_dir():
+            r_shards = sorted(r_path.glob("shard_*.bin")) or sorted(r_path.glob("*.bin"))
+        else:
+            r_shards = []
+        if r_shards:
+            mm_val = np.memmap(r_shards[-1], dtype=np.uint16, mode="r")
+            val_total = int(mm_val.shape[0])
+            read_span_v = (seq_len * 2 + 16) if dyn_tok is not None else (seq_len + 1)
+            val_tail_start = max(0, val_total - (4 * read_span_v + 16))
+            for v_i in range(4):
+                pos = val_tail_start + v_i * read_span_v
+                if pos + seq_len + 1 <= val_total:
+                    raw_slice = [int(v) for v in mm_val[pos : min(val_total, pos + read_span_v)].tolist()]
+                    comp_slice = _compress_ids(raw_slice)
+                    if len(comp_slice) >= seq_len + 1:
+                        chunk = np.asarray(comp_slice[: seq_len + 1], dtype=np.int64)
+                        reasoning_val_batches.append(
+                            (
+                                torch.from_numpy(chunk[:-1].copy()).unsqueeze(0).to(device),
+                                torch.from_numpy(chunk[1:].copy()).unsqueeze(0).to(device),
+                            )
+                        )
+            del mm_val
+            if tokenizer is not None and int(args.reasoning_replay_items) > 0:
+                src_shards = r_shards[:-1] if len(r_shards) > 1 else r_shards
+                target_items = int(args.reasoning_replay_items)
+                per_shard = max(1, math.ceil(target_items / max(1, len(src_shards))))
+                added_r = 0
+                for s_idx, sp in enumerate(src_shards):
+                    if added_r >= target_items:
+                        break
+                    mm_src = np.memmap(sp, dtype=np.uint16, mode="r")
+                    usable = int(mm_src.shape[0])
+                    if len(r_shards) == 1:
+                        usable = min(usable, val_tail_start)
+                    if usable >= seq_len:
+                        span = max(1, usable - seq_len)
+                        take = min(per_shard, target_items - added_r)
+                        stride = max(seq_len, span // max(1, take))
+                        for w_i in range(take):
+                            pos = ((w_i * stride) + (s_idx * 97)) % span
+                            win = [int(t) % vocab_size for t in mm_src[pos : pos + seq_len].tolist()]
+                            half = max(4, len(win) // 2)
+                            p_txt = tokenizer.decode(win[:half]).strip()
+                            t_txt = tokenizer.decode(win[half:]).strip()
+                            if p_txt and t_txt:
+                                replay.record(
+                                    p_txt,
+                                    t_txt,
+                                    loop_count_t=4,
+                                    surprise_score=0.80,
+                                    verifier_passed=True,
+                                    family="reasoning_sleep",
+                                )
+                                added_r += 1
+                    del mm_src
+
     for s in ver_samples:
         replay.record(
             s.prompt,
@@ -363,6 +465,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         memory_cartridge=mem_cartridge,
                         update_cartridge=False,
                         memory_alpha=float(args.memory_alpha),
+                        dynamic_tokenizer=dyn_tok,
+                        compress_mode=str(args.compress_mode),
                     )
                     losses.append(float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1)).item()))
             return sum(losses) / max(1, len(losses))
@@ -385,13 +489,42 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     memory_cartridge=mem_cartridge,
                     update_cartridge=False,
                     memory_alpha=float(args.memory_alpha),
+                    dynamic_tokenizer=dyn_tok,
+                    compress_mode=str(args.compress_mode),
                 )
             p_loss = float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), ver_y.reshape(-1), ignore_index=-100).item())
             # Exact next-token accuracy on supervised verifier target positions
             preds = out.logits.argmax(dim=-1)
             mask = ver_y != -100
             pass_rate = float((preds[mask] == ver_y[mask]).float().mean().item()) if bool(mask.any().item()) else 0.0
-            return {"pass_rate": pass_rate, "prog_loss": p_loss, "verified_count": int(mask.sum().item()), "total_count": int(mask.sum().item())}
+            res_dict: dict[str, Any] = {
+                "pass_rate": pass_rate,
+                "prog_loss": p_loss,
+                "verified_count": int(mask.sum().item()),
+                "total_count": int(mask.sum().item()),
+            }
+            if reasoning_val_batches:
+                r_losses: list[float] = []
+                with amp_ctx():
+                    for rx, ry in reasoning_val_batches:
+                        r_out = model(
+                            rx,
+                            num_loops=min(4, args.ref_loops),
+                            adaptive_halt=False,
+                            return_dict=True,
+                            update_stats=False,
+                            memory=engram_mem,
+                            memory_cartridge=mem_cartridge,
+                            update_cartridge=False,
+                            memory_alpha=float(args.memory_alpha),
+                            dynamic_tokenizer=dyn_tok,
+                            compress_mode=str(args.compress_mode),
+                        )
+                        r_losses.append(float(F.cross_entropy(r_out.logits.float().reshape(-1, vocab_size), ry.reshape(-1)).item()))
+                reasoning_loss = sum(r_losses) / max(1, len(r_losses))
+                res_dict["reasoning_loss"] = round(reasoning_loss, 4)
+                res_dict["prog_loss"] = 0.5 * p_loss + 0.5 * reasoning_loss
+            return res_dict
         finally:
             model.train(was)
 
@@ -405,6 +538,11 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         max_forgetting_tol=args.max_forgetting_tol,
         ledger_path=out_dir / "mutation_history.jsonl",
         device=device,
+        memory=engram_mem,
+        memory_cartridge=mem_cartridge,
+        memory_alpha=float(args.memory_alpha),
+        dynamic_tokenizer=dyn_tok,
+        compress_mode=str(args.compress_mode),
     )
 
     reports: list[dict[str, Any]] = []

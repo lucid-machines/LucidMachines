@@ -12,7 +12,6 @@ import sqlite3
 import threading
 import time
 import zlib
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -465,16 +464,30 @@ class SleepConsolidationEngine:
         compile_from_loops: int = 6,
         compile_to_loops: int = 2,
         compile_weight: float = 0.35,
+        jev_weight: float = 0.10,
         anchor_eval_fn: Optional[Callable[[], float]] = None,
         device: Optional[torch.device] = None,
+        memory: Optional[Any] = None,
+        memory_cartridge: Optional[Any] = None,
+        memory_alpha: float = 0.12,
+        use_bf16_autocast: bool = True,
+        use_chunked_ce: bool = True,
+        dynamic_tokenizer: Optional[Any] = None,
+        compress_mode: str = "order_pool",
     ) -> dict[str, Any]:
         dev = device or next(self.model.parameters()).device
         pre_anchor_metric = float(anchor_eval_fn()) if anchor_eval_fn is not None else None
         plastic_snap = self.model.snapshot_plastic_weights() if hasattr(self.model, "snapshot_plastic_weights") else None
+        amp_ctx = (
+            (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16))
+            if (dev.type == "cuda" and use_bf16_autocast)
+            else contextlib.nullcontext
+        )
 
         was_training = self.model.training
         losses: list[float] = []
         compile_losses: list[float] = []
+        jev_losses: list[float] = []
         steps_run = 0
         rolled_back = False
 
@@ -494,28 +507,61 @@ class SleepConsolidationEngine:
                     self.optimizer.set_surprise_level(min(1.0, max(0.0, avg_surprise)))
 
                 self.optimizer.zero_grad()
-                out = self.model(
-                    input_ids,
-                    num_loops=compile_to_loops,
-                    adaptive_halt=False,
-                    return_dict=True,
-                    update_stats=True,
-                    surprise_bonus=0.25,
-                )
-                logits = out.logits
-                ce_loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), labels.reshape(-1), ignore_index=-100)
-
-                total_loss = ce_loss
-                comp_val = 0.0
-                has_high_loop = any(int(it.get("loop_count_t", 1)) >= compile_to_loops + 1 for it in batch_items)
-                if has_high_loop and compile_weight > 0 and hasattr(self.model, "compute_skill_compilation_loss"):
-                    comp_res = self.model.compute_skill_compilation_loss(
+                use_jev = float(jev_weight) > 0.0
+                with amp_ctx():
+                    out = self.model(
                         input_ids,
-                        teacher_loops=compile_from_loops,
-                        student_loops=compile_to_loops,
+                        num_loops=compile_to_loops,
+                        adaptive_halt=False,
+                        return_dict=True,
+                        update_stats=True,
+                        compute_jev_loss=use_jev,
+                        surprise_bonus=0.25,
+                        targets=labels,
+                        use_chunked_ce=bool(use_chunked_ce),
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        update_cartridge=False,
+                        memory_alpha=float(memory_alpha),
+                        dynamic_tokenizer=dynamic_tokenizer,
+                        compress_mode=str(compress_mode),
                     )
-                    total_loss = total_loss + float(compile_weight) * comp_res["total_loss"]
-                    comp_val = float(comp_res["total_loss"].detach().item())
+                    if getattr(out, "lm_loss", None) is not None:
+                        ce_loss = out.lm_loss
+                    else:
+                        logits = out.logits
+                        ce_loss = F.cross_entropy(
+                            logits.float().reshape(-1, logits.size(-1)),
+                            labels.reshape(-1),
+                            ignore_index=-100,
+                        )
+
+                    total_loss = ce_loss
+                    jev_val = 0.0
+                    if use_jev and getattr(out, "jev_loss", None) is not None:
+                        total_loss = total_loss + float(jev_weight) * out.jev_loss
+                        jev_val = float(out.jev_loss.detach().item())
+
+                    comp_val = 0.0
+                    has_high_loop = any(int(it.get("loop_count_t", 1)) >= compile_to_loops + 1 for it in batch_items)
+                    if (
+                        (has_high_loop or memory is not None or memory_cartridge is not None)
+                        and compile_weight > 0
+                        and hasattr(self.model, "compute_skill_compilation_loss")
+                    ):
+                        comp_res = self.model.compute_skill_compilation_loss(
+                            input_ids,
+                            teacher_loops=compile_from_loops,
+                            student_loops=compile_to_loops,
+                            memory=memory,
+                            memory_cartridge=memory_cartridge,
+                            memory_alpha=float(memory_alpha),
+                            student_uses_memory=False,
+                            dynamic_tokenizer=dynamic_tokenizer,
+                            compress_mode=str(compress_mode),
+                        )
+                        total_loss = total_loss + float(compile_weight) * comp_res["total_loss"]
+                        comp_val = float(comp_res["total_loss"].detach().item())
 
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.model.plastic_parameters(), 1.0)
@@ -523,6 +569,7 @@ class SleepConsolidationEngine:
 
                 losses.append(float(total_loss.detach().item()))
                 compile_losses.append(comp_val)
+                jev_losses.append(jev_val)
                 steps_run += 1
         finally:
             self.model.exit_plasticity_mode()
@@ -544,6 +591,7 @@ class SleepConsolidationEngine:
             "initial_loss": round(losses[0], 4) if losses else 0.0,
             "final_loss": round(losses[-1], 4) if losses else 0.0,
             "mean_compile_loss": round(sum(compile_losses) / max(1, len(compile_losses)), 4),
+            "mean_jev_loss": round(sum(jev_losses) / max(1, len(jev_losses)), 4),
             "pre_anchor_metric": pre_anchor_metric,
             "post_anchor_metric": post_anchor_metric,
             "forgetting_delta": round(forgetting_delta, 4),

@@ -91,6 +91,7 @@ for preset_name in junkie_reasoning_2026 junkie_knowledge_2026; do
             --use_dynamic_tokenizer \
             --compress_mode order_pool \
             --max_memmap_tokens 0 \
+            --neural_max_tokens 4000000 \
             --max_engrams 1000000 \
             --max_episodic 50000 \
             --save_every_shards 1 \
@@ -98,7 +99,7 @@ for preset_name in junkie_reasoning_2026 junkie_knowledge_2026; do
             --memory_dir "${EVOLVE_DIR}/memory_pack" \
             --export_replay "${EVOLVE_DIR}/replay_buffer.sqlite" \
             --export_min_recalls 0 \
-            --export_max_items 256 2>&1 | tee -a "$LOG_FILE"
+            --export_max_items 2048 2>&1 | tee -a "$LOG_FILE"
     else
         log "Stage 4.5: No shards found yet in ${tier_dir} — skipping ${preset_name}"
     fi
@@ -108,8 +109,17 @@ CURRENT_STAGE="stage_5_post_ingest_sleep_mutation"
 if [ -f "${SLEEP_DIR}/evolved_best.pt" ]; then
     log "Stage 5: Found existing ${SLEEP_DIR}/evolved_best.pt — skipping Stage 5"
 else
-    log "Stage 5: Post-Ingestion Memory-Backed Sleep Consolidation & Evolutionary Mutation"
-    write_status "$CURRENT_STAGE" "running" "Running evolve_junkie_v2.py on evolved_best.pt with full memory_pack + replay_buffer.sqlite"
+    log "Stage 5: Dual-Predictor Hippocampal Memory Sleep Consolidation & Evolutionary Mutation"
+    write_status "$CURRENT_STAGE" "running" "Running evolve_junkie_v2.py with memory_pack + replay_buffer.sqlite + junkie_reasoning_2026"
+    REASONING_ARGS=()
+    if [ -d "data/junkie_v2_shards/junkie_reasoning_2026" ] && compgen -G "data/junkie_v2_shards/junkie_reasoning_2026/*.bin" >/dev/null 2>&1; then
+        REASONING_ARGS=(--reasoning_bin data/junkie_v2_shards/junkie_reasoning_2026 --reasoning_replay_items 256)
+    fi
+    if [ -d "checkpoints/junkie_v2_1.5b" ] && [ -f "${CKPT_DIR}/dynamic_vocab_rules.json" ]; then
+        DYN_ARGS=(--dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" --compress_mode order_pool)
+    else
+        DYN_ARGS=()
+    fi
     python3 -u scripts/evolve_junkie_v2.py \
         --checkpoint "${EVOLVE_DIR}/evolved_best.pt" \
         --preset junkie-v2-1.5b \
@@ -120,6 +130,9 @@ else
         --memory_dir "${EVOLVE_DIR}/memory_pack" \
         --memory_alpha 0.12 \
         --replay_db "${EVOLVE_DIR}/replay_buffer.sqlite" \
+        --sleep_export_max_items 2048 \
+        "${DYN_ARGS[@]}" \
+        "${REASONING_ARGS[@]}" \
         --seq_len 256 \
         --calibrate_calm_jev \
         --ref_loops 4 \
@@ -128,24 +141,63 @@ else
         --generations 3 \
         --population_size 4 \
         --top_k_verify 2 \
-        --sleep_steps 4 2>&1 | tee -a "$LOG_FILE"
+        --enable_promotion \
+        --sleep_steps 48 \
+        --sleep_batch_size 2 2>&1 | tee -a "$LOG_FILE"
 fi
 
 CURRENT_STAGE="stage_6_post_sleep_eval"
-log "Stage 6: Final Post-Sleep + Memory Public Benchmarks"
-write_status "$CURRENT_STAGE" "running" "Evaluating ${SLEEP_DIR}/evolved_best.pt + memory_pack across 8 public benchmarks"
-python3 -u scripts/eval_downstream.py \
-    --checkpoint "${SLEEP_DIR}/evolved_best.pt" \
-    --tokenizer triune_tokenizer.json \
-    --device cuda \
-    --nvfp4 \
-    --memory_dir "${EVOLVE_DIR}/memory_pack" \
-    --memory_alpha 0.12 \
-    --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
-    --modes "loops_2,loops_4,adaptive_calm" \
-    --max_samples 150 \
-    --output_json benchmarks/junkie_v2_1.5b_post_sleep_memory.json 2>&1 | tee -a "$LOG_FILE"
+if [ -f "benchmarks/junkie_v2_1.5b_post_sleep_memory.json" ]; then
+    log "Stage 6: Found existing benchmarks/junkie_v2_1.5b_post_sleep_memory.json — skipping Stage 6"
+else
+    log "Stage 6: Final Post-Sleep + Memory Public Benchmarks"
+    write_status "$CURRENT_STAGE" "running" "Evaluating ${SLEEP_DIR}/evolved_best.pt + memory_pack across 8 public benchmarks"
+    if [ -f "${CKPT_DIR}/dynamic_vocab_rules.json" ]; then
+        DYN_EVAL_ARGS=(--dynamic_vocab_rules "${CKPT_DIR}/dynamic_vocab_rules.json" --compress_mode order_pool)
+    else
+        DYN_EVAL_ARGS=()
+    fi
+    python3 -u scripts/eval_downstream.py \
+        --checkpoint "${SLEEP_DIR}/evolved_best.pt" \
+        --tokenizer triune_tokenizer.json \
+        --device cuda \
+        --nvfp4 \
+        --memory_dir "${EVOLVE_DIR}/memory_pack" \
+        --memory_alpha 0.12 \
+        "${DYN_EVAL_ARGS[@]}" \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --modes "loops_2,loops_4,adaptive_calm" \
+        --max_samples 150 \
+        --output_json benchmarks/junkie_v2_1.5b_post_sleep_memory.json 2>&1 | tee -a "$LOG_FILE"
+fi
+
+CURRENT_STAGE="stage_7_iso_token_baselines"
+if [ ! -f "benchmarks/pythia_410m_step64_baseline.json" ]; then
+    log "Stage 7a: Iso-Token Public Baseline (EleutherAI/pythia-410m @ step64, 134M tokens)"
+    write_status "$CURRENT_STAGE" "running" "Evaluating EleutherAI/pythia-410m@step64 across 8 public benchmarks"
+    python3 -u scripts/eval_downstream.py \
+        --hf_model "EleutherAI/pythia-410m" \
+        --hf_revision "step64" \
+        --device cuda \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --modes "hf_base" \
+        --max_samples 150 \
+        --output_json benchmarks/pythia_410m_step64_baseline.json 2>&1 | tee -a "$LOG_FILE"
+fi
+
+if [ ! -f "benchmarks/pythia_1.4b_step64_baseline.json" ]; then
+    log "Stage 7b: Iso-Token Public Baseline (EleutherAI/pythia-1.4b @ step64, 134M tokens)"
+    write_status "$CURRENT_STAGE" "running" "Evaluating EleutherAI/pythia-1.4b@step64 across 8 public benchmarks"
+    python3 -u scripts/eval_downstream.py \
+        --hf_model "EleutherAI/pythia-1.4b" \
+        --hf_revision "step64" \
+        --device cuda \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --modes "hf_base" \
+        --max_samples 150 \
+        --output_json benchmarks/pythia_1.4b_step64_baseline.json 2>&1 | tee -a "$LOG_FILE"
+fi
 
 CURRENT_STAGE="completed"
-log "Post-ingestion sleep & mutation chain (Stages 5-6) completed cleanly!"
-write_status "completed" "completed" "Stages 5-6 finished cleanly -> benchmarks/junkie_v2_1.5b_post_sleep_memory.json"
+log "Post-ingestion sleep, mutation & iso-token baseline chain (Stages 4.5-7) completed cleanly!"
+write_status "completed" "completed" "Stages 4.5-7 finished cleanly -> benchmarks/junkie_v2_1.5b_post_sleep_memory.json + pythia baselines"

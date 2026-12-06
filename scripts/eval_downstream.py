@@ -34,15 +34,18 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.data.tokenizer import load_tokenizer
 from lucid_machines.inference import (
     build_junkie_v2_from_checkpoint,
     is_junkie_v2_checkpoint,
     safe_torch_load,
 )
+from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer
+from lucid_machines.runtime.capabilities import PrecisionCapabilities
 
 
 def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
@@ -231,9 +234,24 @@ def _extract_numeric_answer(text: str) -> Optional[str]:
     return None
 
 
-def _encode_pair(tokenizer: Any, context: str, choice: str, max_seq_len: int) -> tuple[list[int], int]:
+def _encode_pair(
+    tokenizer: Any,
+    context: str,
+    choice: str,
+    max_seq_len: int,
+    *,
+    dynamic_tokenizer: Optional[Any] = None,
+    vocab_limit: Optional[int] = None,
+) -> tuple[list[int], int]:
     ctx_ids = list(tokenizer.encode(context).ids)
     cont_ids = list(tokenizer.encode(" " + choice.lstrip()).ids)
+    if dynamic_tokenizer is not None:
+        ctx_ids = dynamic_tokenizer.compress_tokens(ctx_ids, allow_new_merges=False)
+        cont_ids = dynamic_tokenizer.compress_tokens(cont_ids, allow_new_merges=False)
+    if vocab_limit is not None and int(vocab_limit) > 0:
+        lim = int(vocab_limit)
+        ctx_ids = [int(t) % lim for t in ctx_ids]
+        cont_ids = [int(t) % lim for t in cont_ids]
     if not cont_ids:
         cont_ids = [0]
     if not ctx_ids:
@@ -260,6 +278,8 @@ def _forward_with_mode(
     memory_alpha: float = 0.12,
     past_key_values: Optional[dict[str, Any]] = None,
     use_cache: bool = False,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     n_tok = int(input_ids.numel())
     if isinstance(model, JunkieV2Transformer):
@@ -295,6 +315,8 @@ def _forward_with_mode(
                 memory_alpha=float(memory_alpha),
                 past_key_values=past_key_values,
                 use_cache=use_cache,
+                dynamic_tokenizer=dynamic_tokenizer,
+                compress_mode=str(compress_mode),
             )
         used = int(getattr(out, "loops_used", num_loops) or num_loops)
         return out.logits, {
@@ -303,6 +325,21 @@ def _forward_with_mode(
             "reflex_entropy_mean": None,
             "loops_used": used,
             "past_key_values": getattr(out, "past_key_values", None),
+        }
+
+    if getattr(model, "_is_hf_causal_lm", False):
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if input_ids.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            out = model(input_ids=input_ids)
+        return out.logits, {
+            "exit_counts": [0, 0, n_tok],
+            "effective_threshold": calm_tau,
+            "reflex_entropy_mean": None,
+            "loops_used": 1,
         }
 
     stats: dict[str, Any] = {"exit_counts": [0, 0, 0], "effective_threshold": calm_tau, "reflex_entropy_mean": None}
@@ -371,8 +408,14 @@ def _generate_greedy_eval(
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
     memory_alpha: float = 0.12,
     base_vocab_limit: Optional[int] = None,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
 ) -> tuple[str, int]:
     ids = list(tokenizer.encode(prompt).ids)
+    if dynamic_tokenizer is not None:
+        ids = dynamic_tokenizer.compress_tokens(ids, allow_new_merges=False)
+    if base_vocab_limit is not None and int(base_vocab_limit) > 0:
+        ids = [int(t) % int(base_vocab_limit) for t in ids]
     if not ids:
         ids = [1]
     keep = max(8, int(max_seq_len) - int(max_new_tokens))
@@ -382,6 +425,26 @@ def _generate_greedy_eval(
     gen_ids: list[int] = []
     loops_acc = 0
     n_steps = max(1, int(max_new_tokens))
+
+    if getattr(model, "_is_hf_causal_lm", False) and hasattr(model, "generate"):
+        pad_id = eos_id if eos_id is not None else 0
+        attn = torch.ones_like(seq, dtype=torch.long)
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if seq.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            out = model.generate(
+                input_ids=seq,
+                attention_mask=attn,
+                max_new_tokens=n_steps,
+                do_sample=False,
+                pad_token_id=pad_id,
+                use_cache=True,
+            )
+        new_toks = out[0, seq.size(1) :].tolist()
+        return tokenizer.decode(new_toks).strip(), len(new_toks)
 
     if isinstance(model, JunkieV2Transformer):
         logits, st = _forward_with_mode(
@@ -396,6 +459,8 @@ def _generate_greedy_eval(
             memory_alpha=memory_alpha,
             past_key_values=None,
             use_cache=True,
+            dynamic_tokenizer=dynamic_tokenizer,
+            compress_mode=compress_mode,
         )
         cache = st.get("past_key_values")
         loops_acc += int(st.get("loops_used", 0))
@@ -416,6 +481,8 @@ def _generate_greedy_eval(
                     memory_alpha=memory_alpha,
                     past_key_values=cache,
                     use_cache=True,
+                    dynamic_tokenizer=dynamic_tokenizer,
+                    compress_mode=compress_mode,
                 )
                 cache = st.get("past_key_values")
                 loops_acc += int(st.get("loops_used", 0))
@@ -423,7 +490,8 @@ def _generate_greedy_eval(
                 gen_ids.append(next_tok)
                 if next_tok == 3 or (eos_id is not None and next_tok == int(eos_id)):
                     break
-        return tokenizer.decode(gen_ids).strip(), loops_acc
+        dec_ids = dynamic_tokenizer.decompress_tokens(gen_ids) if dynamic_tokenizer is not None else gen_ids
+        return tokenizer.decode(dec_ids).strip(), loops_acc
 
     for _ in range(n_steps):
         logits, st = _forward_with_mode(
@@ -464,6 +532,8 @@ def _generate_greedy_eval_batch(
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
     memory_alpha: float = 0.12,
     base_vocab_limit: Optional[int] = None,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
 ) -> list[tuple[str, int]]:
     """Length-sorted exact causal batched greedy generation (with incremental GLA caching for Junkie v2)."""
     if not prompts:
@@ -485,6 +555,8 @@ def _generate_greedy_eval_batch(
                 memory_cartridge=memory_cartridge,
                 memory_alpha=memory_alpha,
                 base_vocab_limit=base_vocab_limit,
+                dynamic_tokenizer=dynamic_tokenizer,
+                compress_mode=compress_mode,
             )
             for p in prompts
         ]
@@ -492,14 +564,50 @@ def _generate_greedy_eval_batch(
     keep = max(8, int(max_seq_len) - int(max_new_tokens))
     encoded: list[list[int]] = []
     for p in prompts:
-        ids = list(tokenizer.encode(p).ids) or [1]
-        encoded.append(ids[-keep:])
+        ids = list(tokenizer.encode(p).ids)
+        if dynamic_tokenizer is not None:
+            ids = dynamic_tokenizer.compress_tokens(ids, allow_new_merges=False)
+        if base_vocab_limit is not None and int(base_vocab_limit) > 0:
+            ids = [int(t) % int(base_vocab_limit) for t in ids]
+        encoded.append((ids or [1])[-keep:])
 
     eos_id = getattr(tokenizer, "eos_token_id", None)
     order = sorted(range(len(prompts)), key=lambda idx: len(encoded[idx]))
     results: list[tuple[str, int]] = [("", 0)] * len(prompts)
     bs = max(1, int(batch_size))
     n_steps = max(1, int(max_new_tokens))
+
+    if getattr(model, "_is_hf_causal_lm", False) and hasattr(model, "generate"):
+        pad_id = eos_id if eos_id is not None else 0
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        for start in range(0, len(order), bs):
+            grp_idx = order[start : start + bs]
+            grp_len = len(grp_idx)
+            max_p = max(len(encoded[i]) for i in grp_idx)
+            inp_t = torch.full((grp_len, max_p), int(pad_id), dtype=torch.long, device=device)
+            attn_t = torch.zeros((grp_len, max_p), dtype=torch.long, device=device)
+            for r, orig_i in enumerate(grp_idx):
+                tok_ids = encoded[orig_i]
+                pad_left = max_p - len(tok_ids)
+                inp_t[r, pad_left:] = torch.tensor(tok_ids, dtype=torch.long, device=device)
+                attn_t[r, pad_left:] = 1
+            with amp_ctx:
+                out = model.generate(
+                    input_ids=inp_t,
+                    attention_mask=attn_t,
+                    max_new_tokens=n_steps,
+                    do_sample=False,
+                    pad_token_id=int(pad_id),
+                    use_cache=True,
+                )
+            for r, orig_i in enumerate(grp_idx):
+                new_toks = out[r, max_p:].tolist()
+                results[orig_i] = (tokenizer.decode(new_toks).strip(), len(new_toks))
+        return results
 
     if isinstance(model, JunkieV2Transformer):
         for start in range(0, len(order), bs):
@@ -524,6 +632,8 @@ def _generate_greedy_eval_batch(
                 memory_alpha=memory_alpha,
                 past_key_values=None,
                 use_cache=True,
+                dynamic_tokenizer=dynamic_tokenizer,
+                compress_mode=compress_mode,
             )
             cache = st.get("past_key_values")
             used_l = int(st.get("loops_used", 0))
@@ -560,6 +670,8 @@ def _generate_greedy_eval_batch(
                     memory_alpha=memory_alpha,
                     past_key_values=cache,
                     use_cache=True,
+                    dynamic_tokenizer=dynamic_tokenizer,
+                    compress_mode=compress_mode,
                 )
                 cache = st.get("past_key_values")
                 used_l = int(st.get("loops_used", 0))
@@ -577,7 +689,8 @@ def _generate_greedy_eval_batch(
                 pos += 1
 
             for r, orig_i in enumerate(grp_idx):
-                results[orig_i] = (tokenizer.decode(gen_ids[r]).strip(), loops_acc[r])
+                dec_ids = dynamic_tokenizer.decompress_tokens(gen_ids[r]) if dynamic_tokenizer is not None else gen_ids[r]
+                results[orig_i] = (tokenizer.decode(dec_ids).strip(), loops_acc[r])
 
         return results
 
@@ -646,6 +759,8 @@ def evaluate_model_on_tasks(
     memory_alpha: float = 0.12,
     gsm8k_max_new_tokens: int = 96,
     eval_batch_size: int = 0,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
 ) -> dict[str, Any]:
     """Run multiple-choice & generative evaluation and exit-compute accounting across modes."""
     dev = device or next(model.parameters()).device
@@ -656,7 +771,12 @@ def evaluate_model_on_tasks(
         int(getattr(model, "limbic_exit_layer", max(1, (num_layers * 5) // 8))) + 1,
         num_layers,
     ]
-    base_vocab_sz = int(tokenizer.get_vocab_size()) if hasattr(tokenizer, "get_vocab_size") else None
+    raw_tok_sz = int(tokenizer.get_vocab_size()) if hasattr(tokenizer, "get_vocab_size") else None
+    if dynamic_tokenizer is not None:
+        m_vocab = int(getattr(model, "vocab_size", dynamic_tokenizer.vocab_size))
+        base_vocab_sz: Optional[int] = min(m_vocab, int(dynamic_tokenizer.vocab_size))
+    else:
+        base_vocab_sz = raw_tok_sz
 
     task_datasets = {t: _load_task_examples(t, max_samples=max_samples) for t in tasks}
     results: dict[str, Any] = {
@@ -703,6 +823,8 @@ def evaluate_model_on_tasks(
                     memory_cartridge=memory_cartridge,
                     memory_alpha=memory_alpha,
                     base_vocab_limit=base_vocab_sz,
+                    dynamic_tokenizer=dynamic_tokenizer,
+                    compress_mode=compress_mode,
                 )
                 for item, (pred_txt, loops_sum) in zip(items, gen_out):
                     if loops_sum > 0:
@@ -716,7 +838,14 @@ def evaluate_model_on_tasks(
                     raw_scores = []
                     norm_scores = []
                     for choice in item["choices"]:
-                        ids, ctx_len = _encode_pair(tokenizer, item["context"], choice, max_seq_len=max_seq_len)
+                        ids, ctx_len = _encode_pair(
+                            tokenizer,
+                            item["context"],
+                            choice,
+                            max_seq_len=max_seq_len,
+                            dynamic_tokenizer=dynamic_tokenizer,
+                            vocab_limit=base_vocab_sz,
+                        )
                         inp = torch.tensor([ids], dtype=torch.long, device=dev)
                         logits, st = _forward_with_mode(
                             model,
@@ -728,6 +857,8 @@ def evaluate_model_on_tasks(
                             memory=memory,
                             memory_cartridge=memory_cartridge,
                             memory_alpha=memory_alpha,
+                            dynamic_tokenizer=dynamic_tokenizer,
+                            compress_mode=compress_mode,
                         )
                         shift_logits = logits[:, ctx_len - 1 : -1, :].float()
                         shift_targets = inp[:, ctx_len:]
@@ -935,6 +1066,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Downstream evaluation harness for TriuneTransformer & Junkie v2 checkpoints.")
     p.add_argument("--checkpoint", type=str, default="checkpoints/triune_studio_step_36500_rescued.pt")
     p.add_argument("--tokenizer", type=str, default="triune_tokenizer.json")
+    p.add_argument("--dynamic_vocab_rules", type=Path, default=None, help="Optional frozen DynamicTokenizer rules JSON")
+    p.add_argument("--compress_mode", type=str, default="order_pool", choices=("order_pool", "mean_pool", "expand"))
     p.add_argument("--tasks", type=str, default="arc_easy,piqa,hellaswag")
     p.add_argument("--modes", type=str, default="cortex,limbic,reflex,calm,calm_entropy_guard")
     p.add_argument("--max_samples", type=int, default=100)
@@ -953,9 +1086,32 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Batch size for generative eval tasks like GSM8K (0 = auto: 8 on CUDA, 1 on CPU)",
     )
     p.add_argument("--output_json", type=str, default="benchmarks/downstream_eval_results.json")
+    p.add_argument("--hf_model", type=str, default=None, help="Optional HuggingFace AutoModelForCausalLM ID for baseline eval")
+    p.add_argument("--hf_revision", type=str, default=None, help="Optional HuggingFace revision/step tag (e.g. step64)")
     p.add_argument("--allow_untrained_fallback", action="store_true")
     p.add_argument("--use_lm_eval", action="store_true")
     return p
+
+
+class _HFTokenizerAdapter:
+    """Adapter presenting tokenizers.Tokenizer interface over a HF AutoTokenizer."""
+
+    def __init__(self, hf_tok: Any) -> None:
+        self._hf_tok = hf_tok
+        if getattr(self._hf_tok, "pad_token_id", None) is None and getattr(self._hf_tok, "eos_token_id", None) is not None:
+            self._hf_tok.pad_token_id = self._hf_tok.eos_token_id
+        self.eos_token_id = getattr(self._hf_tok, "eos_token_id", None)
+
+    def get_vocab_size(self) -> int:
+        return int(getattr(self._hf_tok, "vocab_size", 0) or len(self._hf_tok))
+
+    def encode(self, text: str) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(ids=list(self._hf_tok.encode(text, add_special_tokens=False)))
+
+    def decode(self, ids: list[int]) -> str:
+        return str(self._hf_tok.decode(ids, skip_special_tokens=True))
 
 
 def main(argv: list[str] | None = None) -> dict[str, Any]:
@@ -967,40 +1123,87 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     else:
         device = torch.device(args.device)
 
-    tok = load_tokenizer(Path(args.tokenizer))
-    base_vocab = int(tok.get_vocab_size())
-    ckpt_path = Path(args.checkpoint)
-    ckpt_obj = safe_torch_load(ckpt_path, mmap=True) if ckpt_path.is_file() else None
-    if ckpt_obj is not None and is_junkie_v2_checkpoint(ckpt_obj):
-        model_meta = {
-            "architecture": "JunkieV2Transformer",
-            "preset": ckpt_obj.get("preset"),
-            "step": ckpt_obj.get("step"),
-            "nvfp4": bool(args.nvfp4),
+    if device.type == "cuda":
+        set_turbo_mode(True)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    caps = PrecisionCapabilities.detect(device)
+
+    dyn_tok: Optional[DynamicTokenizer] = None
+
+    if args.hf_model:
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        hf_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+        hf_tok = AutoTokenizer.from_pretrained(args.hf_model, revision=args.hf_revision)
+        tok: Any = _HFTokenizerAdapter(hf_tok)
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.hf_model,
+                revision=args.hf_revision,
+                dtype=hf_dtype,
+                low_cpu_mem_usage=True,
+            )
+        except TypeError:
+            model = AutoModelForCausalLM.from_pretrained(
+                args.hf_model,
+                revision=args.hf_revision,
+                torch_dtype=hf_dtype,
+                low_cpu_mem_usage=True,
+            )
+        model = model.to(device).eval()
+        model._is_hf_causal_lm = True
+        model_meta: dict[str, Any] = {
+            "architecture": "HFCausalLM",
+            "hf_model": args.hf_model,
+            "hf_revision": args.hf_revision,
+            "dtype": str(hf_dtype),
         }
-        target_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
-        model = build_junkie_v2_from_checkpoint(
-            ckpt_obj,
-            vocab_size_fallback=base_vocab,
-            device=torch.device("cpu"),
-            dtype=target_dtype,
-            low_cpu_mem=True,
-        )
-        del ckpt_obj
-        gc.collect()
-        if args.nvfp4:
-            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
-        else:
-            model = model.to(device)
+        ckpt_label = f"hf://{args.hf_model}@{args.hf_revision or 'main'}"
     else:
-        del ckpt_obj
-        model, model_meta = load_trained_model(
-            args.checkpoint,
-            device=device,
-            require_checkpoint=not args.allow_untrained_fallback,
-        )
-        if args.nvfp4:
-            model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        tok = load_tokenizer(Path(args.tokenizer))
+        base_vocab = int(tok.get_vocab_size())
+        ckpt_path = Path(args.checkpoint)
+        ckpt_label = args.checkpoint
+        ckpt_obj = safe_torch_load(ckpt_path, mmap=True) if ckpt_path.is_file() else None
+        if ckpt_obj is not None and is_junkie_v2_checkpoint(ckpt_obj):
+            model_meta = {
+                "architecture": "JunkieV2Transformer",
+                "preset": ckpt_obj.get("preset"),
+                "step": ckpt_obj.get("step"),
+                "nvfp4": bool(args.nvfp4),
+            }
+            target_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else None
+            model = build_junkie_v2_from_checkpoint(
+                ckpt_obj,
+                vocab_size_fallback=base_vocab,
+                device=torch.device("cpu"),
+                dtype=target_dtype,
+                low_cpu_mem=True,
+            )
+            del ckpt_obj
+            gc.collect()
+            if args.nvfp4:
+                model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+            else:
+                model = model.to(device)
+        else:
+            del ckpt_obj
+            model, model_meta = load_trained_model(
+                args.checkpoint,
+                device=device,
+                require_checkpoint=not args.allow_untrained_fallback,
+            )
+            if args.nvfp4:
+                model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
+        if args.dynamic_vocab_rules is not None and Path(args.dynamic_vocab_rules).is_file():
+            dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tok)
+    print(
+        f"[Eval Stack] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
+        f"TurboTriton={device.type == 'cuda'} NVFP4={bool(args.nvfp4)} "
+        f"DynamicTokenizer={dyn_tok.vocab_size if dyn_tok is not None else 'off'}({args.compress_mode})",
+        flush=True,
+    )
 
     engram_mem: Optional[HashEngramMemory] = None
     mem_cartridge: Optional[DeltaNetMemoryCartridge] = None
@@ -1055,10 +1258,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         memory_alpha=args.memory_alpha,
         gsm8k_max_new_tokens=args.gsm8k_max_new_tokens,
         eval_batch_size=args.eval_batch_size,
+        dynamic_tokenizer=dyn_tok,
+        compress_mode=str(args.compress_mode),
     )
     payload = {
         "hardware": get_system_telemetry(),
-        "checkpoint": args.checkpoint,
+        "checkpoint": ckpt_label,
         "model_meta": model_meta,
         "lm_eval": lm_eval_summary,
         **eval_out,
