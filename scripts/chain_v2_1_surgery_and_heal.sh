@@ -132,6 +132,7 @@ if [ ! -f "${V21_DIR}/healed_best.pt" ]; then
         --lr 1.5e-4 \
         --max_trainable_plastic_experts 8 \
         --freeze_embeddings \
+        --centroid_rank 64 \
         --nvfp4_frozen_logic_experts \
         --grad_ckpt_mode half \
         --device cuda 2>&1 | tee -a "$LOG_FILE"

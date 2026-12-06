@@ -672,23 +672,25 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
             if not hasattr(self, "_triangular_buffers"):
                 self._triangular_buffers = {}
-            buf_key = (N, device, dtype)
-            if buf_key not in self._triangular_buffers:
-                self._triangular_buffers[buf_key] = {
-                    "batch_mom": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
-                    "batch_var": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
-                    "R_batch": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
-                    "batch_delta_R": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
-                    "step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
-                    "steer_step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
+            buf_key = ("v2", device, dtype)
+            buf = self._triangular_buffers.get(buf_key)
+            if buf is None or buf["batch_mom"].size(0) < N:
+                alloc_n = max(N, len(self.layer_groups))
+                buf = {
+                    "batch_mom": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
+                    "batch_var": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
+                    "R_batch": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
+                    "batch_delta_R": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
+                    "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
+                    "steer_step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
                 }
-            buf = self._triangular_buffers[buf_key]
-            batch_mom = buf["batch_mom"]
-            batch_var = buf["batch_var"]
-            R_batch = buf["R_batch"]
-            batch_delta_R = buf["batch_delta_R"]
-            step_vals = buf["step_vals"]
-            steer_step_vals = buf["steer_step_vals"]
+                self._triangular_buffers[buf_key] = buf
+            batch_mom = buf["batch_mom"][:N]
+            batch_var = buf["batch_var"][:N]
+            R_batch = buf["R_batch"][:N]
+            batch_delta_R = buf["batch_delta_R"][:N]
+            step_vals = buf["step_vals"][:N]
+            steer_step_vals = buf["steer_step_vals"][:N]
             R_batch.zero_()
             batch_delta_R.zero_()
 
@@ -773,15 +775,16 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                         return None, None
                     return c_e, None
 
-                bkey = (K, m, n, r, steer_role, device, dtype)
-                if bkey not in self._bucket_buffers:
-                    self._bucket_buffers[bkey] = {
+                bkey = ("v2", m, n, r, steer_role, device, dtype)
+                bbuf = self._bucket_buffers.get(bkey)
+                if bbuf is None or bbuf["QL_stack"].size(0) < K:
+                    bbuf = {
                         "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
                         "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
                     }
-                bbuf = self._bucket_buffers[bkey]
-                QL_stack = bbuf["QL_stack"]
-                QR_stack = bbuf["QR_stack"]
+                    self._bucket_buffers[bkey] = bbuf
+                QL_stack = bbuf["QL_stack"][:K]
+                QR_stack = bbuf["QR_stack"][:K]
 
                 G_raw = torch.stack([g["param"].grad.data for g in g_list], dim=0)
                 G_stack = G_raw if m <= n else G_raw.transpose(1, 2)  # [K, d_small, d_large]
@@ -1649,21 +1652,23 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
         if not hasattr(self, "_triangular_buffers"):
             self._triangular_buffers = {}
-        buf_key = ("v3", N, device, dtype)
-        if buf_key not in self._triangular_buffers:
-            self._triangular_buffers[buf_key] = {
-                "batch_mom": torch.zeros(N, self.rank, self.rank, device=device, dtype=torch.float32),
-                "batch_var": torch.zeros(N, self.rank, self.rank, device=device, dtype=torch.float32),
-                "R_batch": torch.zeros(N, self.rank, self.rank, device=device, dtype=dtype),
-                "batch_delta_R": torch.zeros(N, self.rank, self.rank, device=device, dtype=dtype),
-                "step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
+        buf_key = ("v3", device, dtype)
+        buf = self._triangular_buffers.get(buf_key)
+        if buf is None or buf["batch_mom"].size(0) < N:
+            alloc_n = max(N, len(self.layer_groups))
+            buf = {
+                "batch_mom": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                "batch_var": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                "R_batch": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                "batch_delta_R": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
             }
-        buf = self._triangular_buffers[buf_key]
-        batch_mom = buf["batch_mom"]
-        batch_var = buf["batch_var"]
-        R_batch = buf["R_batch"]
-        batch_delta_R = buf["batch_delta_R"]
-        step_vals = buf["step_vals"]
+            self._triangular_buffers[buf_key] = buf
+        batch_mom = buf["batch_mom"][:N]
+        batch_var = buf["batch_var"][:N]
+        R_batch = buf["R_batch"][:N]
+        batch_delta_R = buf["batch_delta_R"][:N]
+        step_vals = buf["step_vals"][:N]
         R_batch.zero_()
         batch_delta_R.zero_()
 
@@ -1734,15 +1739,16 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             centroid_on_ql = m > n
             k_c = min(n_steer_dirs, d_in)
 
-            bkey = ("v3", chunk_idx, K, m, n, r, steer_role, device, dtype)
-            if bkey not in self._bucket_buffers:
-                self._bucket_buffers[bkey] = {
+            bkey = ("v3", chunk_idx, m, n, r, steer_role, device, dtype)
+            bbuf = self._bucket_buffers.get(bkey)
+            if bbuf is None or bbuf["QL_stack"].size(0) < K:
+                bbuf = {
                     "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
                     "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
                 }
-            bbuf = self._bucket_buffers[bkey]
-            QL_stack = bbuf["QL_stack"]
-            QR_stack = bbuf["QR_stack"]
+                self._bucket_buffers[bkey] = bbuf
+            QL_stack = bbuf["QL_stack"][:K]
+            QR_stack = bbuf["QR_stack"][:K]
 
             G_raw = torch.stack([g["param"].grad.data for g in g_list], dim=0)  # [K, d_out, d_in]
             use_bf16_tc = bool(dtype == torch.bfloat16 and device.type == "cuda")

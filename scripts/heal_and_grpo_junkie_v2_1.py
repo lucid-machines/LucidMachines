@@ -324,6 +324,7 @@ def main() -> None:
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max_trainable_plastic_experts", type=int, default=8, help="Cap trainable plastic experts per loop layer (-1 = all)")
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True, help="Freeze tied token_embed/final_head during Stage 9 healing")
+    parser.add_argument("--centroid_rank", type=int, default=64, help="Subspace rank for CentroidSteerOptimizer expert buffers")
     parser.add_argument(
         "--grad_ckpt_mode",
         type=str,
@@ -411,6 +412,7 @@ def main() -> None:
     optimizer = CentroidSteerOptimizer(
         model,
         lr=args.lr,
+        rank=int(args.centroid_rank),
         use_muon=True,
         use_triangular_core=True,
         use_8bit_base=(device.type == "cuda"),
