@@ -899,13 +899,14 @@ class VectorisedGLA(nn.Module):
             k_fla = k.to(dtype=target_dtype)
             v_fla = v.to(dtype=target_dtype)
             g_fla = g.to(dtype=target_dtype)
-            if T == 1 and initial_state is not None and fused_recurrent_gla is not None:
+            init_state_f32 = initial_state.float().contiguous() if initial_state is not None else None
+            if T == 1 and init_state_f32 is not None and fused_recurrent_gla is not None:
                 out, final_state = fused_recurrent_gla(
                     q=q_fla,
                     k=k_fla,
                     v=v_fla,
                     gk=g_fla,
-                    initial_state=initial_state.float(),
+                    initial_state=init_state_f32,
                     output_final_state=cache is not None,
                     scale=None,
                 )
@@ -916,7 +917,7 @@ class VectorisedGLA(nn.Module):
                     v_fla,
                     g_fla,
                     scale=None,
-                    initial_state=initial_state,
+                    initial_state=init_state_f32,
                     output_final_state=cache is not None,
                 )
             out = out.to(dtype=x.dtype)
