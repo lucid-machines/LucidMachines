@@ -336,10 +336,11 @@ def _chunk_gated_deltanet_reference(
     outputs = []
     for t in range(T):
         d_t = decay[:, t].unsqueeze(-1)
+        state = state * d_t
         v_pred = torch.matmul(k[:, t].unsqueeze(-2), state).squeeze(-2)
         u_t = v[:, t] - v_pred
         write = torch.matmul(k[:, t].unsqueeze(-1), u_t.unsqueeze(-2))
-        state = state * d_t + write
+        state = state + write
         outputs.append(torch.matmul(q[:, t].unsqueeze(-2), state).squeeze(-2))
     return torch.stack(outputs, dim=1), state
 

@@ -28,6 +28,14 @@ except Exception:
     triton = None
     tl = None
 
+try:
+    from fla.ops.kda import chunk_kda as _fla_chunk_kda
+
+    HAS_FLA_KDA = True
+except Exception:
+    _fla_chunk_kda = None
+    HAS_FLA_KDA = False
+
 if HAS_TRITON:
 
     @triton.jit
@@ -429,6 +437,7 @@ if HAS_TRITON:
             v_t = tl.load(v_base + t * stride_vt + offs_v * stride_vd, mask=v_mask, other=0.0).to(tl.float32)
             g_t = tl.load(g_base + t * stride_gt + offs_k * stride_gd).to(tl.float32)
             d_t = tl.exp(tl.minimum(g_t, 0.0))
+            s = s * d_t[:, None]
 
             v_pred = tl.sum(k_t[:, None] * s, axis=0)
             u_t = v_t - v_pred
@@ -439,7 +448,7 @@ if HAS_TRITON:
             else:
                 upd = k_t[:, None] * u_t[None, :]
 
-            s = s * d_t[:, None] + upd
+            s = s + upd
             o_t = tl.sum(q_t[:, None] * s, axis=0)
             tl.store(o_base + t * stride_ot + offs_v * stride_od, o_t.to(Out_ptr.dtype.element_ty), mask=v_mask)
 
@@ -799,7 +808,8 @@ def fast_recurrent_gated_deltanet(
         v_t = v[:, t]  # [B, H, HD]
         d_t = decay[:, t].unsqueeze(-1)  # [B, H, HD, 1]
 
-        # 1. Associative Memory Retrieval: predict v from key k_t
+        # 1. Decay state first, then associative memory retrieval + delta residual write (KDA/DeltaNet)
+        state = state * d_t
         v_pred = torch.matmul(k_t.unsqueeze(-2), state).squeeze(-2)  # [B, H, HD]
         u_t = v_t - v_pred  # Error residual
 
@@ -813,7 +823,7 @@ def fast_recurrent_gated_deltanet(
         else:
             write_update = torch.matmul(k_t.unsqueeze(-1), u_t.unsqueeze(-2))
 
-        state = state * d_t + write_update
+        state = state + write_update
         o_t = torch.matmul(q_t.unsqueeze(-2), state).squeeze(-2)
         outputs.append(o_t)
 
@@ -857,16 +867,45 @@ def fast_chunk_gated_deltanet(
     # Fast single-token autoregressive decoding (O(1) step)
     if T == 1:
         decay = torch.exp(torch.clamp(g[:, 0], max=0.0)).unsqueeze(-1)
+        state = state * decay
         key = k[:, 0].unsqueeze(-2)  # [B, H, 1, HD]
         val = v[:, 0]
         v_pred = torch.matmul(key, state).squeeze(-2)  # [B, H, HD]
         u = val - v_pred
         b = beta[:, 0].unsqueeze(-1) if beta is not None else 1.0
         write = b * torch.matmul(k[:, 0].unsqueeze(-1), u.unsqueeze(-2))
-        state = state * decay + write
+        state = state + write
         query = q[:, 0].unsqueeze(-2)
         out = torch.matmul(query, state).squeeze(-2).unsqueeze(1)
         return out, state
+
+    if (
+        q.is_cuda
+        and HAS_FLA_KDA
+        and _fla_chunk_kda is not None
+        and is_turbo_mode_enabled()
+        and HD in (16, 32, 64, 128)
+        and dtype in (torch.bfloat16, torch.float16)
+        and (beta is None or beta.ndim == 3)
+    ):
+        g_kda = torch.clamp(g.float(), max=0.0).contiguous()
+        beta_kda = (
+            torch.ones((B, T, H), device=device, dtype=dtype)
+            if beta is None
+            else beta.to(device=device, dtype=dtype).contiguous()
+        )
+        init_f32 = initial_state.float().contiguous() if initial_state is not None else None
+        out_kda, final_st = _fla_chunk_kda(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g_kda,
+            beta_kda,
+            scale=1.0,
+            initial_state=init_f32,
+            output_final_state=True,
+        )
+        return out_kda.to(dtype=dtype), final_st.to(dtype=dtype)
 
     # Fused Triton register-state DeltaNet forward kernel (eliminates Python T-loop)
     needs_grad = torch.is_grad_enabled() and (

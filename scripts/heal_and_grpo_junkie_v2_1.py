@@ -27,7 +27,6 @@ from evolve_junkie_v2 import (  # noqa: E402
     _atomic_torch_save,
     _atomic_write_json,
     _export_standard_state_dict,
-    _pack_logic_experts_nvfp4,
 )
 
 from lucid_machines.data import load_tokenizer  # noqa: E402
@@ -35,6 +34,7 @@ from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer  # noqa: E402
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
+from lucid_machines.model.fp4 import convert_to_nvfp4  # noqa: E402
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer  # noqa: E402
 from lucid_machines.model.moe import MoE_FFN  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
@@ -47,7 +47,7 @@ from lucid_machines.trainer.junkie_evolution import ProgrammaticTaskGenerator  #
 
 
 class _DomainBalancedShardSampler:
-    """Zero-RAM domain-weighted memmap sampler with held-out tail validation splits."""
+    """Zero-RAM, zero-page-cache domain-weighted seek+read shard sampler."""
 
     def __init__(
         self,
@@ -63,7 +63,7 @@ class _DomainBalancedShardSampler:
         self.vocab_size = int(vocab_size)
         self.rng = random.Random(int(seed))
         self.val_reserve_tokens = max(0, int(val_reserve_tokens))
-        self.mmaps: dict[Path, np.memmap] = {}
+        self.shard_lens: dict[Path, int] = {}
         self.domains: list[tuple[str, float, list[Path]]] = []
 
         raw_specs = [shard_specs] if isinstance(shard_specs, str) else list(shard_specs)
@@ -98,12 +98,20 @@ class _DomainBalancedShardSampler:
         total_w = sum(w for _, w, _ in self.domains)
         self.domain_weights = [w / total_w for _, w, _ in self.domains] if total_w > 0 else []
 
-    def _get_mmap(self, path: Path) -> np.memmap:
-        arr = self.mmaps.get(path)
-        if arr is None:
-            arr = np.memmap(path, dtype=np.uint16, mode="r")
-            self.mmaps[path] = arr
-        return arr
+    def _shard_len(self, path: Path) -> int:
+        n_tok = self.shard_lens.get(path)
+        if n_tok is None:
+            n_tok = int(path.stat().st_size // 2)
+            self.shard_lens[path] = n_tok
+        return n_tok
+
+    @staticmethod
+    def _read_window(path: Path, start: int, length: int) -> torch.Tensor:
+        with open(path, "rb") as fp:
+            fp.seek(int(start) * 2)
+            raw = fp.read(int(length) * 2)
+        arr = np.frombuffer(raw, dtype=np.uint16).astype(np.int64)
+        return torch.from_numpy(arr)
 
     def sample_batch(self, batch_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.domains:
@@ -113,11 +121,11 @@ class _DomainBalancedShardSampler:
         for _ in range(batch_size):
             _, _, shard_list = self.rng.choices(self.domains, weights=self.domain_weights, k=1)[0]
             path = self.rng.choice(shard_list)
-            arr = self._get_mmap(path)
-            reserve = self.val_reserve_tokens if len(arr) > (self.val_reserve_tokens + self.seq_len + 1024) else 0
-            max_start = max(1, len(arr) - reserve - (self.seq_len + 1))
+            s_len = self._shard_len(path)
+            reserve = self.val_reserve_tokens if s_len > (self.val_reserve_tokens + self.seq_len + 1024) else 0
+            max_start = max(1, s_len - reserve - (self.seq_len + 1))
             start = self.rng.randint(0, max_start - 1)
-            seg = torch.from_numpy(np.array(arr[start : start + self.seq_len + 1], dtype=np.int64))
+            seg = self._read_window(path, start, self.seq_len + 1)
             rows.append(seg.clamp(min=0, max=self.vocab_size - 1))
         batch = torch.stack(rows, dim=0).to(device=device)
         return batch[:, :-1], batch[:, 1:]
@@ -145,11 +153,11 @@ class _DomainBalancedShardSampler:
                 dom_idx = (b_i * batch_size + r_j) % len(self.domains)
                 _, _, shard_list = self.domains[dom_idx]
                 path = shard_list[(b_i + r_j) % len(shard_list)]
-                arr = self._get_mmap(path)
-                min_tail = max(0, len(arr) - max(self.val_reserve_tokens, self.seq_len + 2))
-                max_tail = max(min_tail, len(arr) - (self.seq_len + 1))
+                s_len = self._shard_len(path)
+                min_tail = max(0, s_len - max(self.val_reserve_tokens, self.seq_len + 2))
+                max_tail = max(min_tail, s_len - (self.seq_len + 1))
                 start = vrng.randint(min_tail, max_tail) if max_tail > min_tail else 0
-                seg = torch.from_numpy(np.array(arr[start : start + self.seq_len + 1], dtype=np.int64))
+                seg = self._read_window(path, start, self.seq_len + 1)
                 rows.append(seg.clamp(min=0, max=self.vocab_size - 1))
             batch = torch.stack(rows, dim=0).to(device=device)
             batches.append((batch[:, :-1], batch[:, 1:]))
@@ -197,17 +205,49 @@ def _sample_sft_batch(
     return inps, tgts
 
 
+def _pack_frozen_experts_nvfp4(
+    model: JunkieV2Transformer,
+    device: torch.device,
+    *,
+    max_trainable_plastic: int = 8,
+) -> tuple[int, int]:
+    """Pack & freeze logic experts plus excess plastic experts to NVFP4 on GPU to preserve 8 GB headroom."""
+    packed_experts = 0
+    frozen_params = 0
+    for blk in model.loop_core:
+        ffn = getattr(blk, "ffn", None)
+        if not isinstance(ffn, MoE_FFN):
+            continue
+        n_plastic = int(getattr(ffn, "num_plastic_experts", 0))
+        keep_plastic = n_plastic if max_trainable_plastic < 0 else min(n_plastic, max(0, int(max_trainable_plastic)))
+        cutoff = max(0, int(ffn.num_experts) - keep_plastic)
+        for idx in range(cutoff):
+            exp = ffn.experts[idx]
+            exp_param_count = sum(int(p.numel()) for p in exp.parameters() if p.requires_grad)
+            exp.to(device)
+            convert_to_nvfp4(exp, hadamard=False, protect_sensitive=True)
+            for p in exp.parameters():
+                if p.requires_grad:
+                    p.requires_grad_(False)
+            frozen_params += exp_param_count
+            packed_experts += 1
+    return packed_experts, frozen_params
+
+
 @torch.no_grad()
 def _evaluate_val_loss(
     model: JunkieV2Transformer,
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     amp_ctx: Any,
+    device: torch.device,
 ) -> float:
     was_training = model.training
     model.eval()
     losses: list[float] = []
     try:
-        for inp, tgt in val_batches:
+        for inp_cpu, tgt_cpu in val_batches:
+            inp = inp_cpu.to(device, non_blocking=True)
+            tgt = tgt_cpu.to(device, non_blocking=True)
             with amp_ctx():
                 out = model(
                     inp,
@@ -221,8 +261,11 @@ def _evaluate_val_loss(
                 )
             if out.lm_loss is not None and math.isfinite(float(out.lm_loss.item())):
                 losses.append(float(out.lm_loss.item()))
+            del out, inp, tgt
     finally:
         model.train(was_training)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     return sum(losses) / max(1, len(losses)) if losses else float("inf")
 
 
@@ -279,6 +322,15 @@ def main() -> None:
     parser.add_argument("--start_coda_alpha", type=float, default=0.25)
     parser.add_argument("--end_coda_alpha", type=float, default=1.0)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max_trainable_plastic_experts", type=int, default=8, help="Cap trainable plastic experts per loop layer (-1 = all)")
+    parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True, help="Freeze tied token_embed/final_head during Stage 9 healing")
+    parser.add_argument(
+        "--grad_ckpt_mode",
+        type=str,
+        choices=["none", "moe", "half", "full"],
+        default="half",
+        help="Gradient checkpointing mode during Stage 9 healing",
+    )
     parser.add_argument("--layer_streaming", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -307,7 +359,7 @@ def main() -> None:
     )
 
     try:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True, mmap=True)
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     except Exception:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
 
@@ -322,13 +374,30 @@ def main() -> None:
     gc.collect()
 
     if args.nvfp4_frozen_logic_experts and device.type == "cuda":
-        _pack_logic_experts_nvfp4(model, device, hadamard=False)
-        for blk in model.loop_core:
-            if isinstance(blk.ffn, MoE_FFN):
-                blk.ffn.freeze_logic_experts(freeze_router=False)
+        packed_exps, frozen_exp_params = _pack_frozen_experts_nvfp4(
+            model,
+            device,
+            max_trainable_plastic=int(args.max_trainable_plastic_experts),
+        )
+        print(f"[NVFP4 Pack] packed={packed_exps} frozen experts ({frozen_exp_params / 1e6:.1f}M params)", flush=True)
     model = model.to(device)
+    if args.freeze_embeddings:
+        model.token_embed.weight.requires_grad_(False)
+        model.final_head.weight.requires_grad_(False)
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     if hasattr(model, "enable_gradient_checkpointing"):
-        model.enable_gradient_checkpointing(True, mode="full")
+        if args.grad_ckpt_mode == "none":
+            model.enable_gradient_checkpointing(False)
+        else:
+            model.enable_gradient_checkpointing(True, mode=args.grad_ckpt_mode)
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    n_tot = sum(p.numel() for p in model.parameters())
+    print(
+        f"[Junkie v2.1 Params] trainable={n_train / 1e6:.1f}M / total={n_tot / 1e6:.1f}M "
+        f"freeze_emb={args.freeze_embeddings} max_plastic={args.max_trainable_plastic_experts}",
+        flush=True,
+    )
 
     tokenizer = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
     dyn_tok: Optional[DynamicTokenizer] = None
@@ -365,13 +434,13 @@ def main() -> None:
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
     )
     amp_ctx = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
-    val_batches = sampler.sample_val_batches(args.val_batches, args.batch_size, device=device, seed=args.seed + 999)
+    val_batches = sampler.sample_val_batches(args.val_batches, args.batch_size, device=torch.device("cpu"), seed=args.seed + 999)
     task_gen = ProgrammaticTaskGenerator(seed=args.seed + 101)
     sft_rng = random.Random(args.seed + 202)
     save_path = out_dir / "healed_best.pt"
 
     best_loss = float("inf")
-    best_val_loss = _evaluate_val_loss(model, val_batches, amp_ctx)
+    best_val_loss = _evaluate_val_loss(model, val_batches, amp_ctx, device)
     print(f"[Heal 0/{args.heal_steps}] init_val_loss={best_val_loss:.4f} coda_alpha={args.start_coda_alpha:.3f}", flush=True)
 
     def _save_best(cur_alpha: float, val_l: float, grpo_n: int = 0) -> None:
@@ -388,10 +457,11 @@ def main() -> None:
             },
             save_path,
         )
+        del clean_sd
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         model.set_coda_sdpa_alpha(prev_alpha)
-
-    if math.isfinite(best_val_loss):
-        _save_best(args.start_coda_alpha, best_val_loss, 0)
 
     model.train()
     heal_log: list[dict[str, Any]] = []
@@ -439,6 +509,7 @@ def main() -> None:
             scaled = micro_loss / float(max(1, args.grad_accum))
             scaled.backward()
             step_loss_sum += float(micro_loss.detach().item())
+            del out, micro_loss, scaled, inp, tgt
 
         avg_loss = step_loss_sum / float(max(1, args.grad_accum))
         if math.isfinite(avg_loss):
@@ -451,13 +522,15 @@ def main() -> None:
 
         val_l: Optional[float] = None
         if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.heal_steps):
-            val_l = _evaluate_val_loss(model, val_batches, amp_ctx)
+            val_l = _evaluate_val_loss(model, val_batches, amp_ctx, device)
             if val_l < best_val_loss:
                 best_val_loss = val_l
                 _save_best(cur_alpha, best_val_loss, 0)
                 print(f"[Heal {step}/{args.heal_steps}] NEW BEST val_loss={best_val_loss:.4f} (saved)", flush=True)
 
-        if step == 1 or step % 10 == 0 or step == args.heal_steps:
+        if step <= 3 or step % 10 == 0 or step == args.heal_steps:
+            vram_mb = (torch.cuda.max_memory_allocated() / 1e6) if device.type == "cuda" else 0.0
+            elapsed_s = time.time() - t0
             rec = {
                 "step": step,
                 "loss": round(avg_loss, 4),
@@ -466,10 +539,16 @@ def main() -> None:
                 "best_val_loss": (round(best_val_loss, 4) if math.isfinite(best_val_loss) else None),
                 "coda_sdpa_alpha": round(cur_alpha, 3),
                 "lr": round(cur_lr, 7),
-                "elapsed_s": round(time.time() - t0, 1),
+                "peak_vram_mb": round(vram_mb, 1),
+                "elapsed_s": round(elapsed_s, 1),
             }
             heal_log.append(rec)
-            print(f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} coda_alpha={cur_alpha:.3f} lr={cur_lr:.2e}", flush=True)
+            vram_str = f" vram={vram_mb:.0f}MB" if device.type == "cuda" else ""
+            print(
+                f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} "
+                f"coda_alpha={cur_alpha:.3f} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
+                flush=True,
+            )
 
     # Free healing optimizer states cleanly before verifiable GRPO RL phase
     del optimizer
@@ -507,7 +586,7 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    post_grpo_val = _evaluate_val_loss(model, val_batches, amp_ctx) if grpo_log else best_val_loss
+    post_grpo_val = _evaluate_val_loss(model, val_batches, amp_ctx, device) if grpo_log else best_val_loss
     if (not save_path.is_file()) or (not math.isfinite(best_val_loss)) or (post_grpo_val <= best_val_loss + 0.05):
         best_val_loss = min(best_val_loss, post_grpo_val) if math.isfinite(post_grpo_val) else best_val_loss
         _save_best(args.end_coda_alpha, best_val_loss, len(grpo_log))

@@ -1590,70 +1590,94 @@ class MoE_FFN(nn.Module):
                     self._overflow_counter = self._overflow_counter.to(overflow_total.device)
                 self._overflow_counter.add_(overflow_total)
         else:
-            for k in range(self.top_k):
-                idx_k = flat_idx[:, k]
-                val_k = flat_vals[:, k]
-                for e in range(self.num_experts):
-                    mask = idx_k == e
-                    indices = mask.nonzero(as_tuple=True)[0]
-                    if indices.numel() == 0:
-                        continue
-                    dropped = indices.numel() - capacity
-                    if dropped > 0:
-                        scores = val_k[indices]
-                        keep = torch.argsort(scores, descending=True)[:capacity]
-                        if need_stats:
-                            self.overflow_counter += dropped
-                        indices = indices[keep]
-                        val_k_keep = val_k[indices]
-                    else:
-                        val_k_keep = val_k[indices]
+            flat_e = flat_idx.reshape(-1)
+            flat_w = flat_vals.reshape(-1)
+            tok_ids_all = torch.arange(N_tok, device=x.device).repeat_interleave(self.top_k)
+            k_ids_all = torch.arange(self.top_k, device=x.device).repeat(N_tok)
 
-                    if need_stats:
-                        accepted_counts[e] += indices.numel()
-                        accepted_mask[indices, k] = True
-                    expert_input = flat_x[indices]
+            if self.training and capacity < N_tok:
+                bucket = k_ids_all * self.num_experts + flat_e
+                ord_score = torch.argsort(flat_w.float(), descending=True, stable=True)
+                ord_bucket = torch.argsort(bucket[ord_score], stable=True)
+                p_cap = ord_score[ord_bucket]
+                b_sorted = bucket[p_cap]
+                b_counts = torch.bincount(b_sorted, minlength=self.top_k * self.num_experts)
+                b_starts = b_counts.cumsum(0) - b_counts
+                pos_in_b = torch.arange(flat_e.numel(), device=x.device) - b_starts[b_sorted]
+                keep_sorted = pos_in_b < capacity
+                if need_stats:
+                    dropped_t = (b_counts - b_counts.clamp(max=capacity)).sum()
+                    if self._overflow_counter.device != dropped_t.device:
+                        self._overflow_counter = self._overflow_counter.to(dropped_t.device)
+                    self._overflow_counter.add_(dropped_t)
+                kept_p = p_cap[keep_sorted]
+                kept_e = flat_e[kept_p]
+                kept_tok = tok_ids_all[kept_p]
+                kept_k = k_ids_all[kept_p]
+                kept_w = flat_w[kept_p]
+            else:
+                kept_e, kept_tok, kept_k, kept_w = flat_e, tok_ids_all, k_ids_all, flat_w
 
-                    orig_tokens = expert_input.size(0)
-                    pad = (-orig_tokens) % 16
+            e_order = torch.argsort(kept_e, stable=True)
+            sorted_tok = kept_tok[e_order]
+            sorted_w = kept_w[e_order]
+            counts_t = torch.bincount(kept_e, minlength=self.num_experts)
+            if need_stats:
+                accepted_counts = counts_t
+                accepted_mask[kept_tok, kept_k] = True
+            counts_list = counts_t.tolist()
+            chunks = flat_x[sorted_tok].split(counts_list)
+            ys: list[torch.Tensor] = []
 
-                    if need_subspace and batch_in_oja is not None:
+            for e, expert_input in enumerate(chunks):
+                orig_tokens = counts_list[e]
+                if orig_tokens == 0:
+                    continue
+                pad = (-orig_tokens) % 16
+
+                if need_subspace and batch_in_oja is not None:
+                    with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                        x_m_e = expert_input.detach().float()
+                        z_in_e = torch.mm(x_m_e, Q_in_cur[e])
+                        batch_in_oja[e].add_(torch.mm(x_m_e.t(), z_in_e))
+
+                if pad:
+                    expert_input = F.pad(expert_input, (0, 0, 0, pad))
+
+                if (
+                    need_subspace
+                    and batch_hid_oja is not None
+                    and batch_hid_sum is not None
+                    and (
+                        hasattr(self.experts[e], "forward_with_hidden")
+                        or (isinstance(self.experts[e], nn.Sequential) and len(self.experts[e]) >= 3)
+                    )
+                ):
+                    if hasattr(self.experts[e], "forward_with_hidden"):
+                        expert_output, h_e = self.experts[e].forward_with_hidden(expert_input)
                         with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
-                            x_m_e = expert_input.detach().float()
-                            z_in_e = torch.mm(x_m_e, Q_in_cur[e])
-                            batch_in_oja[e].add_(torch.mm(x_m_e.t(), z_in_e))
-
-                    if pad:
-                        expert_input = F.pad(expert_input, (0, 0, 0, pad))
-
-                    if (
-                        need_subspace
-                        and batch_hid_oja is not None
-                        and batch_hid_sum is not None
-                        and (hasattr(self.experts[e], "forward_with_hidden") or (isinstance(self.experts[e], nn.Sequential) and len(self.experts[e]) >= 3))
-                    ):
-                        if hasattr(self.experts[e], "forward_with_hidden"):
-                            expert_output, h_e = self.experts[e].forward_with_hidden(expert_input)
-                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
-                                h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
-                                batch_hid_sum[e].add_(h_valid.sum(dim=0))
-                                z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
-                                batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
-                        else:
-                            h_e = self.experts[e][1](self.experts[e][0](expert_input))
-                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
-                                h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
-                                batch_hid_sum[e].add_(h_valid.sum(dim=0))
-                                z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
-                                batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
-                            expert_output = self.experts[e][2](h_e)
+                            h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
+                            batch_hid_sum[e].add_(h_valid.sum(dim=0))
+                            z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
+                            batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
                     else:
-                        expert_output = self.experts[e](expert_input)
+                        h_e = self.experts[e][1](self.experts[e][0](expert_input))
+                        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                            h_valid = (h_e[:orig_tokens] if pad else h_e).detach().float()
+                            batch_hid_sum[e].add_(h_valid.sum(dim=0))
+                            z_hid_e = torch.mm(h_valid, Q_hid_cur[e])
+                            batch_hid_oja[e].add_(torch.mm(h_valid.t(), z_hid_e))
+                        expert_output = self.experts[e][2](h_e)
+                else:
+                    expert_output = self.experts[e](expert_input)
 
-                    if pad:
-                        expert_output = expert_output[:orig_tokens]
+                if pad:
+                    expert_output = expert_output[:orig_tokens]
+                ys.append(expert_output)
 
-                    out = out.index_add(0, indices, (expert_output * val_k_keep.unsqueeze(-1)).to(out.dtype))
+            if ys:
+                y_all = torch.cat(ys, dim=0)
+                out = out.index_add(0, sorted_tok, (y_all * sorted_w.unsqueeze(-1)).to(out.dtype))
 
         if need_stats:
             requested_counts = torch.bincount(flat_idx.flatten(), minlength=self.num_experts)

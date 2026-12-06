@@ -115,22 +115,25 @@ fi
 CURRENT_STAGE="stage_9_heal_and_grpo"
 if [ ! -f "${V21_DIR}/healed_best.pt" ]; then
     log "Stage 9: Healing Junkie v2.1 + SFT Mix + Verifiable GRPO RL (BF16 SR + CentroidSteer + Muon + TriangularCore + NVFP4 frozen logic, no memory)"
-    write_status "$CURRENT_STAGE" "running" "Domain-balanced healing (1200 steps) + SFT mix + GRPO RL (32 steps)"
+    write_status "$CURRENT_STAGE" "running" "Domain-balanced healing (800 steps) + SFT mix + GRPO RL (32 steps)"
     python3 -u scripts/heal_and_grpo_junkie_v2_1.py \
         --checkpoint "${V21_DIR}/surgery_init.pt" \
         --output_dir "$V21_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --shard_dirs "data/junkie_v2_shards/junkie_stage1:0.50,data/junkie_v2_shards/junkie_knowledge_2026:0.25,data/junkie_v2_shards/junkie_reasoning_2026:0.25" \
         --sft_ratio 0.15 \
-        --heal_steps 1200 \
+        --heal_steps 800 \
         --eval_every 200 \
         --grpo_steps 32 \
         --grpo_group_size 4 \
         --batch_size 1 \
-        --grad_accum 8 \
+        --grad_accum 4 \
         --seq_len 512 \
-        --lr 1.2e-4 \
+        --lr 1.5e-4 \
+        --max_trainable_plastic_experts 8 \
+        --freeze_embeddings \
         --nvfp4_frozen_logic_experts \
+        --grad_ckpt_mode half \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
