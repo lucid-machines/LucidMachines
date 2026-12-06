@@ -8,6 +8,7 @@ import os
 import queue
 import random
 import shutil
+import sys
 import threading
 import time
 from datetime import datetime
@@ -15,6 +16,10 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 import numpy as np
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 def _ensure_hf_env() -> str | None:
