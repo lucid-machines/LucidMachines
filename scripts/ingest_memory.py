@@ -250,11 +250,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--precision", type=str, default="auto", choices=("auto", "bf16", "fp8", "mxfp8", "nvfp4"))
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--chunk_size", type=int, default=256)
+    p.add_argument(
+        "--batch_size",
+        type=int,
+        default=0,
+        help="Batch size of chunks per GPU forward pass (0 = auto: 8 on CUDA, 1 on CPU)",
+    )
     p.add_argument("--num_loops", type=int, default=2)
     p.add_argument("--use_delta_rule", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--write_surprise_threshold", type=float, default=0.10)
     p.add_argument("--recall_surprise_threshold", type=float, default=0.08)
     p.add_argument("--max_engrams", type=int, default=250_000)
+    p.add_argument("--max_episodic", type=int, default=50_000, help="Bounded capacity for Tier 3 episodic bank")
     p.add_argument("--rank", type=int, default=64)
     p.add_argument("--force_episodic", action="store_true", help="Store episodic latent records regardless of surprise threshold")
     p.add_argument("--query", type=str, default=None, help="Optional query prompt for immediate A/B recall telemetry")
@@ -274,6 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--export_replay", type=Path, default=None, help="Optional VerifiedReplayBuffer SQLite path for sleep export")
     p.add_argument("--export_min_recalls", type=int, default=1)
+    p.add_argument("--export_max_items", type=int, default=256, help="Max episodic items exported to sleep replay buffer")
     return p
 
 
@@ -482,14 +490,17 @@ def main(
     mem_dir = Path(args.memory_dir)
     mem_dir.mkdir(parents=True, exist_ok=True)
     cart_path = mem_dir / "cartridge.pt"
+    eff_batch_size = int(args.batch_size) if int(args.batch_size) > 0 else (8 if device.type == "cuda" else 1)
 
     if (mem_dir / "memory_meta.json").is_file():
         memory = HashEngramMemory.load(mem_dir)
+        memory.max_episodic = max(16, int(args.max_episodic))
     else:
         memory = HashEngramMemory(
             hidden_dim=model.hidden_dim,
             rank=int(args.rank),
             max_engrams=int(args.max_engrams),
+            max_episodic=int(args.max_episodic),
             write_surprise_threshold=float(args.write_surprise_threshold),
             recall_surprise_threshold=float(args.recall_surprise_threshold),
         )
@@ -572,7 +583,7 @@ def main(
 
             full_mode = int(args.max_memmap_tokens) <= 0
             budget = -1 if full_mode else int(args.max_memmap_tokens)
-            doc_tok = max(256, int(args.chunk_size) * 4)
+            doc_tok = max(256, int(args.chunk_size) * max(4, eff_batch_size))
             per_shard_cap = -1 if full_mode else max(doc_tok, math.ceil(budget / max(1, len(shards))))
             save_every = max(1, int(args.save_every_shards))
             t_ing0 = time.perf_counter()
@@ -602,6 +613,7 @@ def main(
                         model,
                         ingest_ids,
                         chunk_size=int(args.chunk_size),
+                        batch_size=eff_batch_size,
                         num_loops=int(args.num_loops),
                         cartridge=cartridge,
                         use_delta_rule=bool(args.use_delta_rule),
@@ -698,6 +710,7 @@ def main(
             buf,
             tokenizer=(dyn_tok if dyn_tok is not None else tok),
             min_recalls=int(args.export_min_recalls),
+            max_items=int(args.export_max_items),
         )
 
     summary = {

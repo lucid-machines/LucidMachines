@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
+from scripts.evolve_junkie_v2 import main as evolve_main
 from scripts.expand_depth import upcycle_junkie_v2_checkpoint
 from scripts.ingest_memory import main as ingest_main
 from scripts.train_junkie_v2 import greedy_generate
@@ -1035,3 +1037,169 @@ class TestEngramMemoryCPU(unittest.TestCase):
                 ["shard_0000.bin", "shard_0001.bin", "shard_0002.bin"],
             )
             self.assertEqual(cursor2["skipped_resumed_shards"], 2)
+
+    def test_engram_hash_matches_numpy_uint32_layout(self) -> None:
+        for n, toks in [(2, [15, 32001]), (3, [0, 12345, 0xFFFFFFFF]), (4, [7, 8, 9, 10])]:
+            arr = np.asarray([int(n), *(int(t) & 0xFFFFFFFF for t in toks)], dtype=np.uint32)
+            expected = int.from_bytes(hashlib.blake2b(arr.tobytes(), digest_size=8).digest(), "little", signed=False)
+            self.assertEqual(HashEngramMemory._hash_ngram(toks, n), expected)
+
+    def test_episodic_bounded_eviction_preserves_verified(self) -> None:
+        mem = HashEngramMemory(hidden_dim=32, rank=8, max_episodic=16, write_surprise_threshold=0.0)
+        rng = np.random.default_rng(123)
+        for i in range(4):
+            mem.record_episodic(
+                key_comp=rng.standard_normal(8).astype(np.float32),
+                val_comp=rng.standard_normal(8).astype(np.float16),
+                token_ids=[100 + i, 200 + i],
+                surprise=0.2,
+                verified=True,
+                lesson_kind="failure_fix",
+            )
+        for i in range(28):
+            mem.record_episodic(
+                key_comp=rng.standard_normal(8).astype(np.float32),
+                val_comp=rng.standard_normal(8).astype(np.float16),
+                token_ids=[500 + i, 600 + i],
+                surprise=0.05 + 0.01 * i,
+                verified=False,
+                lesson_kind="fact",
+            )
+        self.assertLessEqual(len(mem._episodic), 16)
+        self.assertIsNotNone(mem._ep_keys)
+        self.assertIsNotNone(mem._ep_vals)
+        assert mem._ep_keys is not None and mem._ep_vals is not None
+        self.assertEqual(mem._ep_keys.shape[0], len(mem._episodic))
+        self.assertEqual(mem._ep_vals.shape[0], len(mem._episodic))
+        self.assertEqual(sum(1 for r in mem._episodic if r.verified), 4)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "ep_mem"
+            mem.save(root)
+            reloaded = HashEngramMemory.load(root)
+            self.assertEqual(reloaded.max_episodic, 16)
+            self.assertEqual(len(reloaded._episodic), len(mem._episodic))
+            self.assertEqual(sum(1 for r in reloaded._episodic if r.verified), 4)
+
+    def test_batched_ingest_tokens_matches_single_chunk(self) -> None:
+        torch.manual_seed(91)
+        cfg = JunkieV2Config(
+            vocab_size=128,
+            hidden_dim=32,
+            num_heads=2,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=2,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            expert_hidden_multiplier=2,
+            default_loops=2,
+            rope_max_seq_len=32,
+        )
+        model = JunkieV2Transformer(cfg)
+        toks = list(range(1, 75))  # 4 full chunks of 16 + 1 remainder chunk of 10
+
+        mem_single = HashEngramMemory(hidden_dim=32, rank=8, write_surprise_threshold=0.0)
+        cart_single = DeltaNetMemoryCartridge(preset="tiny", hidden_dim=32, num_heads=2, head_dim=16)
+        res_single = mem_single.ingest_tokens(
+            model, toks, chunk_size=16, batch_size=1, cartridge=cart_single, force_episodic=True
+        )
+
+        mem_batched = HashEngramMemory(hidden_dim=32, rank=8, write_surprise_threshold=0.0)
+        cart_batched = DeltaNetMemoryCartridge(preset="tiny", hidden_dim=32, num_heads=2, head_dim=16)
+        res_batched = mem_batched.ingest_tokens(
+            model, toks, chunk_size=16, batch_size=4, cartridge=cart_batched, force_episodic=True
+        )
+
+        self.assertEqual(res_batched["tokens_ingested"], 74)
+        self.assertEqual(res_batched["chunks_processed"], res_single["chunks_processed"])
+        self.assertEqual(res_batched["engrams_written"], res_single["engrams_written"])
+        self.assertEqual(res_batched["episodic_written"], res_single["episodic_written"])
+        self.assertEqual(cart_batched.tokens_ingested, 74)
+
+    def test_evolve_junkie_v2_accepts_memory_and_replay_db(self) -> None:
+        torch.manual_seed(102)
+        cfg = JunkieV2Config(
+            vocab_size=256,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=2,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            expert_hidden_multiplier=2,
+            default_loops=2,
+            rope_max_seq_len=64,
+        )
+        model = JunkieV2Transformer(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            ckpt_path = tmp_dir / "toy.pt"
+            torch.save(
+                {
+                    "preset": "junkie-v2-toy-test",
+                    "step": 5,
+                    "model_config": dataclasses.asdict(cfg),
+                    "model_state_dict": model.state_dict(),
+                },
+                ckpt_path,
+            )
+
+            mem = HashEngramMemory(hidden_dim=64, rank=16, write_surprise_threshold=0.0)
+            cart = DeltaNetMemoryCartridge(preset="toy", hidden_dim=64, num_heads=4, head_dim=16)
+            mem.ingest_tokens(
+                model,
+                list(range(10, 74)),
+                chunk_size=16,
+                batch_size=2,
+                cartridge=cart,
+                force_episodic=True,
+            )
+            mem_dir = tmp_dir / "mem_pack"
+            mem.save(mem_dir)
+            cart.save(mem_dir / "cartridge.pt")
+
+            replay_db = tmp_dir / "replay.sqlite"
+            buf = VerifiedReplayBuffer(replay_db, surprise_threshold=0.0)
+            exported = mem.export_for_sleep_consolidation(buf, min_recalls=0, max_items=8)
+            self.assertGreater(exported, 0)
+
+            out_dir = tmp_dir / "evolved"
+            summary = evolve_main(
+                [
+                    "--checkpoint",
+                    str(ckpt_path),
+                    "--tokenizer_path",
+                    str(tmp_dir / "missing_tok.json"),
+                    "--output_dir",
+                    str(out_dir),
+                    "--memory_dir",
+                    str(mem_dir),
+                    "--replay_db",
+                    str(replay_db),
+                    "--seq_len",
+                    "32",
+                    "--calib_batches",
+                    "2",
+                    "--generations",
+                    "1",
+                    "--population_size",
+                    "2",
+                    "--top_k_verify",
+                    "1",
+                    "--sleep_steps",
+                    "1",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            self.assertTrue((out_dir / "evolved_best.pt").is_file())
+            self.assertEqual(summary["memory_dir"], str(mem_dir))
+            self.assertEqual(summary["replay_db"], str(replay_db))
+            self.assertGreater(summary["replay_stats"]["total_entries"], exported)
+            self.assertEqual(len(summary["generations"]), 1)

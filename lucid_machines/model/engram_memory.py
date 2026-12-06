@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -241,6 +242,7 @@ class HashEngramMemory:
         rank: int = 64,
         ngram_sizes: tuple[int, ...] = (2, 3),
         max_engrams: int = 250_000,
+        max_episodic: int = 50_000,
         write_surprise_threshold: float = 0.10,
         recall_surprise_threshold: float = 0.08,
         seed: int = 2026,
@@ -249,6 +251,7 @@ class HashEngramMemory:
         self.rank = max(4, min(int(rank), self.hidden_dim))
         self.ngram_sizes = tuple(sorted({max(1, int(n)) for n in ngram_sizes}))
         self.max_engrams = max(64, int(max_engrams))
+        self.max_episodic = max(16, int(max_episodic))
         self.write_surprise_threshold = float(write_surprise_threshold)
         self.recall_surprise_threshold = float(recall_surprise_threshold)
         self.seed = int(seed)
@@ -266,6 +269,9 @@ class HashEngramMemory:
 
         # Tier 3: JEV Surprise-Gated Episodic Bank
         self._episodic: list[EpisodicRecord] = []
+        self._ep_keys_buf: Optional[np.ndarray] = None  # [cap, R] float32
+        self._ep_vals_buf: Optional[np.ndarray] = None  # [cap, R] float16
+        self._ep_cap: int = 0
         self._ep_keys: Optional[np.ndarray] = None  # [N, R] float32 unit norm
         self._ep_vals: Optional[np.ndarray] = None  # [N, R] float16
         self._ep_hash_to_idx: dict[str, int] = {}
@@ -273,8 +279,8 @@ class HashEngramMemory:
 
     @staticmethod
     def _hash_ngram(tokens: Sequence[int], n: int) -> int:
-        arr = np.asarray([int(n), *(int(t) & 0xFFFFFFFF for t in tokens)], dtype=np.uint32)
-        digest = hashlib.blake2b(arr.tobytes(), digest_size=8).digest()
+        payload = struct.pack(f"<{len(tokens) + 1}I", int(n), *(int(t) & 0xFFFFFFFF for t in tokens))
+        digest = hashlib.blake2b(payload, digest_size=8).digest()
         return int.from_bytes(digest, byteorder="little", signed=False)
 
     @staticmethod
@@ -374,15 +380,51 @@ class HashEngramMemory:
         self._episodic.append(rec)
         self._ep_hash_to_idx[c_hash] = idx
 
-        k_row = k_f32[None, :]
-        v_row = v_f16[None, :]
-        if self._ep_keys is None or self._ep_vals is None:
-            self._ep_keys = k_row
-            self._ep_vals = v_row
-        else:
-            self._ep_keys = np.vstack([self._ep_keys, k_row])
-            self._ep_vals = np.vstack([self._ep_vals, v_row])
+        n_new = idx + 1
+        if self._ep_keys_buf is None or self._ep_vals_buf is None or n_new > self._ep_cap:
+            new_cap = max(64, self._ep_cap * 2 if self._ep_cap > 0 else 64, n_new)
+            new_k = np.empty((new_cap, self.rank), dtype=np.float32)
+            new_v = np.empty((new_cap, self.rank), dtype=np.float16)
+            if idx > 0 and self._ep_keys_buf is not None and self._ep_vals_buf is not None:
+                new_k[:idx] = self._ep_keys_buf[:idx]
+                new_v[:idx] = self._ep_vals_buf[:idx]
+            self._ep_keys_buf = new_k
+            self._ep_vals_buf = new_v
+            self._ep_cap = new_cap
+        self._ep_keys_buf[idx] = k_f32
+        self._ep_vals_buf[idx] = v_f16
+        self._ep_keys = self._ep_keys_buf[:n_new]
+        self._ep_vals = self._ep_vals_buf[:n_new]
+        self._evict_episodic_if_needed()
         return rec
+
+    def _evict_episodic_if_needed(self) -> None:
+        n_cur = len(self._episodic)
+        if n_cur <= self.max_episodic or self._ep_keys_buf is None or self._ep_vals_buf is None:
+            return
+        unverified_idx = [i for i, r in enumerate(self._episodic) if not r.verified]
+        if not unverified_idx:
+            return
+        drop_n = min(
+            len(unverified_idx),
+            max(1, n_cur - self.max_episodic + self.max_episodic // 10),
+        )
+        unverified_idx.sort(
+            key=lambda i: float(self._episodic[i].recall_count) * 2.0 + float(self._episodic[i].surprise)
+        )
+        drop_set = set(unverified_idx[:drop_n])
+        keep_idx = [i for i in range(n_cur) if i not in drop_set]
+        self._episodic = [self._episodic[i] for i in keep_idx]
+        self._ep_hash_to_idx = {r.content_hash: new_i for new_i, r in enumerate(self._episodic)}
+        n_keep = len(keep_idx)
+        if n_keep > 0:
+            self._ep_keys_buf[:n_keep] = self._ep_keys_buf[keep_idx]
+            self._ep_vals_buf[:n_keep] = self._ep_vals_buf[keep_idx]
+            self._ep_keys = self._ep_keys_buf[:n_keep]
+            self._ep_vals = self._ep_vals_buf[:n_keep]
+        else:
+            self._ep_keys = None
+            self._ep_vals = None
 
     @staticmethod
     @contextlib.contextmanager
@@ -410,6 +452,7 @@ class HashEngramMemory:
         token_ids: Sequence[int] | torch.Tensor,
         *,
         chunk_size: int = 256,
+        batch_size: int = 1,
         num_loops: int = 2,
         cartridge: Optional[DeltaNetMemoryCartridge] = None,
         use_delta_rule: bool = True,
@@ -419,7 +462,7 @@ class HashEngramMemory:
         dynamic_tokenizer: Optional[Any] = None,
         compress_mode: str = "order_pool",
     ) -> dict[str, Any]:
-        """Ingest a token sequence in one no-grad forward pass across all three memory tiers."""
+        """Ingest a token sequence in batched no-grad forward passes across all three memory tiers."""
         if torch.is_tensor(token_ids):
             toks = [int(t) for t in token_ids.reshape(-1).tolist()]
         else:
@@ -439,6 +482,7 @@ class HashEngramMemory:
         device = next(model.parameters()).device
         max_ctx = int(getattr(model.config, "rope_max_seq_len", chunk_size))
         eff_chunk = max(2, min(int(chunk_size), max_ctx))
+        eff_bs = max(1, int(batch_size))
         if cartridge is not None:
             if cartridge.hidden_dim == 0:
                 cartridge.hidden_dim = int(model.hidden_dim)
@@ -452,32 +496,42 @@ class HashEngramMemory:
         chunks_processed = 0
         surprises: list[float] = []
 
-        with self._delta_rule_context(model, bool(use_delta_rule and cartridge is not None)):
-            for start in range(0, len(toks), eff_chunk):
-                chunk_toks = toks[start : start + eff_chunk]
-                inp = torch.tensor([chunk_toks], dtype=torch.long, device=device)
-                fwd_kwargs: dict[str, Any] = {
-                    "num_loops": int(num_loops),
-                    "adaptive_halt": False,
-                    "return_dict": True,
-                    "update_stats": False,
-                    "collect_loop_hiddens": True,
-                    "memory_cartridge": cartridge,
-                    "update_cartridge": (cartridge is not None),
-                }
-                if dynamic_tokenizer is not None:
-                    fwd_kwargs["dynamic_tokenizer"] = dynamic_tokenizer
-                    fwd_kwargs["compress_mode"] = str(compress_mode)
-                out = model(inp, **fwd_kwargs)
-                prelude_h = out.prelude_hidden[0] if out.prelude_hidden is not None else out.converged_hidden[0]
-                conv_h = out.converged_hidden[0]
-                surp = float(out.mean_surprise)
-                surprises.append(surp)
-                chunks_processed += 1
+        def _ingest_chunk_group(chunk_group: list[list[int]]) -> None:
+            nonlocal engrams_written, episodic_written, chunks_processed
+            inp = torch.tensor(chunk_group, dtype=torch.long, device=device)
+            fwd_kwargs: dict[str, Any] = {
+                "num_loops": int(num_loops),
+                "adaptive_halt": False,
+                "return_dict": True,
+                "update_stats": False,
+                "collect_loop_hiddens": True,
+                "memory_cartridge": cartridge,
+                "update_cartridge": (cartridge is not None),
+            }
+            if dynamic_tokenizer is not None:
+                fwd_kwargs["dynamic_tokenizer"] = dynamic_tokenizer
+                fwd_kwargs["compress_mode"] = str(compress_mode)
+            out = model(inp, **fwd_kwargs)
+            conv_all = out.converged_hidden
+            pre_all = out.prelude_hidden if out.prelude_hidden is not None else conv_all
+            surp = float(out.mean_surprise)
+            surprises.append(surp)
+            chunks_processed += len(chunk_group)
 
-                # Batch-compress all token hidden states in one matmul
-                conv_comp = self.compress(conv_h)  # [T_chunk, R] float16
+            # Compress all batch+token hidden states in one matmul: [B, T, R] float16
+            conv_comp_all = self.compress(conv_all)
+            want_ep = bool(force_episodic or surp >= self.write_surprise_threshold)
+            k_comps: Optional[np.ndarray] = None
+            v_comps: Optional[np.ndarray] = None
+            if want_ep:
+                k_vecs = 0.5 * pre_all.float().mean(dim=1) + 0.5 * conv_all.float().mean(dim=1)
+                v_vecs = conv_all.float().mean(dim=1)
+                k_comps = self.compress(k_vecs)
+                v_comps = self.compress(v_vecs)
+
+            for b_idx, chunk_toks in enumerate(chunk_group):
                 t_len = len(chunk_toks)
+                conv_comp = conv_comp_all[b_idx]
                 for n in self.ngram_sizes:
                     if t_len < n:
                         continue
@@ -487,11 +541,7 @@ class HashEngramMemory:
                         self._write_engram(key, conv_comp[t_idx], surp, next_tok=next_tok)
                         engrams_written += 1
 
-                if force_episodic or surp >= self.write_surprise_threshold:
-                    key_vec = (0.5 * prelude_h.float() + 0.5 * conv_h.float()).mean(dim=0, keepdim=True)
-                    val_vec = conv_h.float().mean(dim=0, keepdim=True)
-                    k_comp = self.compress(key_vec)[0]
-                    v_comp = self.compress(val_vec)[0]
+                if want_ep and k_comps is not None and v_comps is not None:
                     preview = ""
                     if text_decoder is not None:
                         try:
@@ -499,8 +549,8 @@ class HashEngramMemory:
                         except Exception:
                             preview = ""
                     self.record_episodic(
-                        key_comp=k_comp,
-                        val_comp=v_comp,
+                        key_comp=k_comps[b_idx],
+                        val_comp=v_comps[b_idx],
                         token_ids=chunk_toks,
                         surprise=surp,
                         verified=False,
@@ -512,6 +562,16 @@ class HashEngramMemory:
 
                 if cartridge is not None:
                     cartridge.tokens_ingested += t_len
+
+        all_chunks = [toks[start : start + eff_chunk] for start in range(0, len(toks), eff_chunk)]
+        full_chunks = [c for c in all_chunks if len(c) == eff_chunk]
+        rem_chunks = [c for c in all_chunks if len(c) < eff_chunk]
+
+        with self._delta_rule_context(model, bool(use_delta_rule and cartridge is not None)):
+            for b_start in range(0, len(full_chunks), eff_bs):
+                _ingest_chunk_group(full_chunks[b_start : b_start + eff_bs])
+            for rc in rem_chunks:
+                _ingest_chunk_group([rc])
 
         return {
             "tokens_ingested": len(toks),
@@ -911,6 +971,7 @@ class HashEngramMemory:
             "rank": self.rank,
             "ngram_sizes": list(self.ngram_sizes),
             "max_engrams": self.max_engrams,
+            "max_episodic": self.max_episodic,
             "write_surprise_threshold": self.write_surprise_threshold,
             "recall_surprise_threshold": self.recall_surprise_threshold,
             "seed": self.seed,
@@ -931,6 +992,7 @@ class HashEngramMemory:
             rank=int(meta["rank"]),
             ngram_sizes=tuple(int(n) for n in meta["ngram_sizes"]),
             max_engrams=int(meta["max_engrams"]),
+            max_episodic=int(meta.get("max_episodic", 50_000)),
             write_surprise_threshold=float(meta["write_surprise_threshold"]),
             recall_surprise_threshold=float(meta["recall_surprise_threshold"]),
             seed=int(meta["seed"]),
@@ -954,8 +1016,18 @@ class HashEngramMemory:
 
         ep_keys = np.load(root / "episodic_keys.npy", allow_pickle=False)
         ep_vals = np.load(root / "episodic_vals.npy", allow_pickle=False)
-        mem._ep_keys = ep_keys.astype(np.float32, copy=True) if ep_keys.shape[0] > 0 else None
-        mem._ep_vals = ep_vals.astype(np.float16, copy=True) if ep_vals.shape[0] > 0 else None
+        if ep_keys.shape[0] > 0:
+            mem._ep_keys_buf = ep_keys.astype(np.float32, copy=True)
+            mem._ep_vals_buf = ep_vals.astype(np.float16, copy=True)
+            mem._ep_cap = int(ep_keys.shape[0])
+            mem._ep_keys = mem._ep_keys_buf
+            mem._ep_vals = mem._ep_vals_buf
+        else:
+            mem._ep_keys_buf = None
+            mem._ep_vals_buf = None
+            mem._ep_cap = 0
+            mem._ep_keys = None
+            mem._ep_vals = None
 
         db_path = root / "episodic_index.sqlite"
         if db_path.is_file():

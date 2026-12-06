@@ -23,6 +23,7 @@ from lucid_machines.data import load_tokenizer
 from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.kernels.fast_nvfp4 import NVFP4Linear
 from lucid_machines.model.base import get_model_spec
+from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.jev import ConformalCALMHaltingCalibrator
 from lucid_machines.model.junkie_v2 import (
@@ -162,6 +163,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--enable_promotion", action="store_true")
     p.add_argument("--max_forgetting_tol", type=float, default=0.05)
     p.add_argument(
+        "--memory_dir",
+        type=Path,
+        default=None,
+        help="Optional ingested HashEngramMemory + DeltaNet cartridge directory",
+    )
+    p.add_argument("--memory_alpha", type=float, default=0.12)
+    p.add_argument(
+        "--replay_db",
+        type=Path,
+        default=None,
+        help="Optional existing VerifiedReplayBuffer SQLite exported by ingest_memory.py",
+    )
+    p.add_argument("--sleep_steps", type=int, default=4)
+    p.add_argument("--sleep_batch_size", type=int, default=2)
+    p.add_argument(
         "--nvfp4_frozen_logic_experts",
         action="store_true",
         help="Pack frozen logic experts in NVFP4Linear (0.625 B/param) for 8 GB evolution of 1.57B models",
@@ -193,6 +209,15 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     )
     vocab_size = int(model.vocab_size)
     seq_len = max(16, int(args.seq_len))
+
+    engram_mem: Optional[HashEngramMemory] = None
+    mem_cartridge: Optional[DeltaNetMemoryCartridge] = None
+    if args.memory_dir is not None:
+        m_dir = Path(args.memory_dir)
+        if (m_dir / "memory_meta.json").is_file():
+            engram_mem = HashEngramMemory.load(m_dir)
+        if (m_dir / "cartridge.pt").is_file():
+            mem_cartridge = DeltaNetMemoryCartridge.load(m_dir / "cartridge.pt")
 
     # Build holdout anchor batches (memmap holdout tail or deterministic synthetic fallback)
     anchor_batches: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -263,10 +288,12 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
     ver_samples = [
         *[s for s in task_gen.generate_batch("modular_chain", 2, difficulty=1)],
         *[s for s in task_gen.generate_batch("python_trace", 2, difficulty=1)],
+        *[s for s in task_gen.generate_batch("graph_shortest_path", 2, difficulty=1)],
+        *[s for s in task_gen.generate_batch("ast_bug_fix", 2, difficulty=1)],
     ]
     ver_x, ver_y = _encode_items([{"prompt": s.prompt, "target": s.target} for s in ver_samples])
 
-    replay_db = out_dir / "evolve_replay.sqlite"
+    replay_db = Path(args.replay_db) if args.replay_db is not None else (out_dir / "evolve_replay.sqlite")
     replay = VerifiedReplayBuffer(replay_db, surprise_threshold=0.0)
     for s in ver_samples:
         replay.record(
@@ -286,7 +313,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             losses: list[float] = []
             with amp_ctx():
                 for x, y in anchor_batches[:2]:
-                    out = model(x, num_loops=2, adaptive_halt=False, return_dict=True, update_stats=False)
+                    out = model(
+                        x,
+                        num_loops=2,
+                        adaptive_halt=False,
+                        return_dict=True,
+                        update_stats=False,
+                        memory=engram_mem,
+                        memory_cartridge=mem_cartridge,
+                        update_cartridge=False,
+                        memory_alpha=float(args.memory_alpha),
+                    )
                     losses.append(float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), y.reshape(-1)).item()))
             return sum(losses) / max(1, len(losses))
         finally:
@@ -298,7 +335,17 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         model.eval()
         try:
             with amp_ctx():
-                out = model(ver_x, num_loops=min(4, args.ref_loops), adaptive_halt=False, return_dict=True, update_stats=False)
+                out = model(
+                    ver_x,
+                    num_loops=min(4, args.ref_loops),
+                    adaptive_halt=False,
+                    return_dict=True,
+                    update_stats=False,
+                    memory=engram_mem,
+                    memory_cartridge=mem_cartridge,
+                    update_cartridge=False,
+                    memory_alpha=float(args.memory_alpha),
+                )
             p_loss = float(F.cross_entropy(out.logits.float().reshape(-1, vocab_size), ver_y.reshape(-1), ignore_index=-100).item())
             # Exact next-token accuracy on supervised verifier target positions
             preds = out.logits.argmax(dim=-1)
@@ -326,6 +373,8 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
             generation=g,
             population_size=args.population_size,
             top_k_verify=args.top_k_verify,
+            sleep_steps=int(args.sleep_steps),
+            sleep_batch_size=int(args.sleep_batch_size),
             enable_mitosis=bool(args.enable_mitosis),
             enable_promotion=bool(args.enable_promotion),
         )
@@ -349,6 +398,9 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         "checkpoint": str(args.checkpoint) if args.checkpoint else None,
         "num_experts": model.num_experts,
         "num_plastic_experts": model.num_plastic_experts,
+        "memory_dir": str(args.memory_dir) if args.memory_dir is not None else None,
+        "replay_db": str(replay_db),
+        "replay_stats": replay.stats(),
         "calibration": calib_dict,
         "generations": reports,
     }
