@@ -45,7 +45,9 @@ from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer
+from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank
 from lucid_machines.runtime.capabilities import PrecisionCapabilities
+from lucid_machines.trainer.verifier_search import select_verifier_guided_trace
 
 
 def _load_task_examples(task: str, max_samples: int) -> list[dict[str, Any]]:
@@ -275,7 +277,10 @@ def _forward_with_mode(
     calm_calib_entropy: float,
     memory: Optional[HashEngramMemory] = None,
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    cartridge_bank: Optional[DeltaNetCartridgeBank] = None,
     memory_alpha: float = 0.12,
+    enable_calm_logit_fusion: bool = False,
+    calm_fusion_max_lambda: float = 0.35,
     past_key_values: Optional[dict[str, Any]] = None,
     use_cache: bool = False,
     dynamic_tokenizer: Optional[Any] = None,
@@ -311,8 +316,11 @@ def _forward_with_mode(
                 update_stats=False,
                 memory=memory,
                 memory_cartridge=memory_cartridge,
+                cartridge_bank=cartridge_bank,
                 update_cartridge=False,
                 memory_alpha=float(memory_alpha),
+                enable_calm_logit_fusion=bool(enable_calm_logit_fusion),
+                calm_fusion_max_lambda=float(calm_fusion_max_lambda),
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 dynamic_tokenizer=dynamic_tokenizer,
@@ -797,6 +805,7 @@ def _generate_surprise_guided_eval(
     *,
     num_samples: int = 4,
     temperature: float = 0.4,
+    verifier_guided: bool = False,
     batch_size: int = 8,
     max_new_tokens: int,
     max_seq_len: int,
@@ -806,7 +815,10 @@ def _generate_surprise_guided_eval(
     calm_calib_entropy: float,
     memory: Optional[HashEngramMemory] = None,
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    cartridge_bank: Optional[DeltaNetCartridgeBank] = None,
     memory_alpha: float = 0.12,
+    enable_calm_logit_fusion: bool = False,
+    calm_fusion_max_lambda: float = 0.35,
     base_vocab_limit: Optional[int] = None,
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
@@ -857,7 +869,10 @@ def _generate_surprise_guided_eval(
             calm_calib_entropy=calm_calib_entropy,
             memory=memory,
             memory_cartridge=memory_cartridge,
+            cartridge_bank=cartridge_bank,
             memory_alpha=memory_alpha,
+            enable_calm_logit_fusion=enable_calm_logit_fusion,
+            calm_fusion_max_lambda=calm_fusion_max_lambda,
             past_key_values=None,
             use_cache=True,
             dynamic_tokenizer=dynamic_tokenizer,
@@ -891,7 +906,10 @@ def _generate_surprise_guided_eval(
                 calm_calib_entropy=calm_calib_entropy,
                 memory=memory,
                 memory_cartridge=memory_cartridge,
+                cartridge_bank=cartridge_bank,
                 memory_alpha=memory_alpha,
+                enable_calm_logit_fusion=enable_calm_logit_fusion,
+                calm_fusion_max_lambda=calm_fusion_max_lambda,
                 past_key_values=cache,
                 use_cache=True,
                 dynamic_tokenizer=dynamic_tokenizer,
@@ -924,7 +942,11 @@ def _generate_surprise_guided_eval(
                     "mean_surprise": surp_sums[r] / max(1, surp_counts[r]),
                 }
             )
-        chosen_txt = _select_surprise_guided_answer(traces)
+        chosen_txt = (
+            select_verifier_guided_trace(traces, extractor=_extract_numeric_answer)
+            if verifier_guided
+            else _select_surprise_guided_answer(traces)
+        )
         chosen_loops = next((loops_acc[i] for i, tr in enumerate(traces) if tr["text"] == chosen_txt), loops_acc[0])
         out_results.append((chosen_txt, chosen_loops))
     return out_results
@@ -945,10 +967,14 @@ def evaluate_model_on_tasks(
     device: torch.device | None = None,
     memory: Optional[HashEngramMemory] = None,
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    cartridge_bank: Optional[DeltaNetCartridgeBank] = None,
     memory_alpha: float = 0.12,
+    enable_calm_logit_fusion: bool = False,
+    calm_fusion_max_lambda: float = 0.35,
     gsm8k_max_new_tokens: int = 96,
     gsm8k_samples: int = 1,
     gsm8k_temperature: float = 0.4,
+    verifier_guided_gsm8k: bool = False,
     eval_batch_size: int = 0,
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
@@ -1006,6 +1032,7 @@ def evaluate_model_on_tasks(
                         mode,
                         num_samples=int(gsm8k_samples),
                         temperature=float(gsm8k_temperature),
+                        verifier_guided=bool(verifier_guided_gsm8k),
                         batch_size=eff_gen_bs,
                         max_new_tokens=gsm8k_max_new_tokens,
                         max_seq_len=max_seq_len,
@@ -1015,7 +1042,10 @@ def evaluate_model_on_tasks(
                         calm_calib_entropy=calm_calib_entropy,
                         memory=memory,
                         memory_cartridge=memory_cartridge,
+                        cartridge_bank=cartridge_bank,
                         memory_alpha=memory_alpha,
+                        enable_calm_logit_fusion=enable_calm_logit_fusion,
+                        calm_fusion_max_lambda=calm_fusion_max_lambda,
                         base_vocab_limit=base_vocab_sz,
                         dynamic_tokenizer=dynamic_tokenizer,
                         compress_mode=compress_mode,
@@ -1070,7 +1100,10 @@ def evaluate_model_on_tasks(
                             calm_calib_entropy=calm_calib_entropy,
                             memory=memory,
                             memory_cartridge=memory_cartridge,
+                            cartridge_bank=cartridge_bank,
                             memory_alpha=memory_alpha,
+                            enable_calm_logit_fusion=enable_calm_logit_fusion,
+                            calm_fusion_max_lambda=calm_fusion_max_lambda,
                             dynamic_tokenizer=dynamic_tokenizer,
                             compress_mode=compress_mode,
                         )
@@ -1291,10 +1324,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--nvfp4", action="store_true", help="Pack loaded weights into 4-bit NVFP4Linear for low-VRAM evaluation")
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
+    p.add_argument("--cartridge_bank", type=Path, default=None, help="Optional topic-clustered DeltaNetCartridgeBank directory")
     p.add_argument("--memory_alpha", type=float, default=0.12)
+    p.add_argument("--calm_logit_fusion", action="store_true", help="Enable CALM-gated sparse Top-K memory logit fusion at output head")
+    p.add_argument("--calm_fusion_max_lambda", type=float, default=0.35, help="Max blend weight for CALM memory logit fusion")
     p.add_argument("--gsm8k_max_new_tokens", type=int, default=96)
     p.add_argument("--gsm8k_samples", type=int, default=1, help="Number of traces per GSM8K prompt (>1 uses JEV surprise-guided voting)")
     p.add_argument("--gsm8k_temperature", type=float, default=0.4, help="Sampling temperature for candidate traces when --gsm8k_samples > 1")
+    p.add_argument("--verifier_guided_gsm8k", action="store_true", help="Include AST math verification when scoring multi-sample GSM8K traces")
     p.add_argument(
         "--eval_batch_size",
         type=int,
@@ -1423,12 +1460,15 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     engram_mem: Optional[HashEngramMemory] = None
     mem_cartridge: Optional[DeltaNetMemoryCartridge] = None
+    cart_bank: Optional[DeltaNetCartridgeBank] = None
     if args.memory_dir is not None:
         m_dir = Path(args.memory_dir)
         if (m_dir / "memory_meta.json").is_file():
             engram_mem = HashEngramMemory.load(m_dir)
         if (m_dir / "cartridge.pt").is_file():
             mem_cartridge = DeltaNetMemoryCartridge.load(m_dir / "cartridge.pt")
+    if args.cartridge_bank is not None and (Path(args.cartridge_bank) / "bank_meta.json").is_file():
+        cart_bank = DeltaNetCartridgeBank.load(args.cartridge_bank)
 
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
@@ -1471,10 +1511,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         device=device,
         memory=engram_mem,
         memory_cartridge=mem_cartridge,
+        cartridge_bank=cart_bank,
         memory_alpha=args.memory_alpha,
+        enable_calm_logit_fusion=bool(args.calm_logit_fusion),
+        calm_fusion_max_lambda=float(args.calm_fusion_max_lambda),
         gsm8k_max_new_tokens=args.gsm8k_max_new_tokens,
         gsm8k_samples=args.gsm8k_samples,
         gsm8k_temperature=args.gsm8k_temperature,
+        verifier_guided_gsm8k=bool(args.verifier_guided_gsm8k),
         eval_batch_size=args.eval_batch_size,
         dynamic_tokenizer=dyn_tok,
         compress_mode=str(args.compress_mode),

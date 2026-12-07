@@ -127,7 +127,11 @@ def build_junkie_v2_from_checkpoint(
     filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
     filtered["vocab_size"] = int(raw_cfg.get("vocab_size", vocab_size_fallback))
     has_engram_gate = any(str(k).startswith("engram_gate.") for k in checkpoint["model_state_dict"])
+    has_ep_cross = any(str(k).startswith("episodic_cross_attn.") for k in checkpoint["model_state_dict"])
+    has_calm_fuser = any(str(k).startswith("calm_logit_fuser.") for k in checkpoint["model_state_dict"])
     filtered["use_memory_gate"] = bool(raw_cfg.get("use_memory_gate", False) or has_engram_gate)
+    filtered["use_episodic_cross_attn"] = bool(raw_cfg.get("use_episodic_cross_attn", False) or has_ep_cross)
+    filtered["use_calm_logit_fuser"] = bool(raw_cfg.get("use_calm_logit_fuser", False) or has_calm_fuser)
     if device.type != "cuda":
         filtered["use_fp4"] = False
         filtered["use_fp8"] = False

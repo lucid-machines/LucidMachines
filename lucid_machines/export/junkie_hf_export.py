@@ -38,6 +38,8 @@ _SKIP_TOP_PREFIXES = (
     "halting_gate.",
     "jev_objective.",
     "engram_gate.",
+    "episodic_cross_attn.",
+    "calm_logit_fuser.",
 )
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)

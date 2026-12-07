@@ -45,6 +45,7 @@ from lucid_machines.model.junkie_v2 import (
     JunkieV2Transformer,
     adapt_state_dict_for_model,
 )
+from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank
 from lucid_machines.recipes import (
     bf16_autocast,
     build_fp8_precision_context,
@@ -356,7 +357,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flat_min_purity", type=float, default=0.0, help="Minimum vector norm purity to retain and inject from normalized flat slots")
     p.add_argument("--flat_max_stopword_count", type=int, default=2000, help="Count threshold above which low-purity stopword slots are evicted during compaction")
     p.add_argument("--canonical_keys", action=argparse.BooleanOptionalAction, default=False, help="Case/whitespace-canonicalize token IDs when hashing Tier 1 engram keys")
+    p.add_argument("--flat_topk_next", type=int, default=0, help="Track top-K next-token IDs per Tier 1 flat slot (>0 enables sparse CALM logit fusion table)")
     p.add_argument("--cartridge_out", type=Path, default=None, help="Optional override path for saving/loading DeltaNetMemoryCartridge")
+    p.add_argument("--cartridge_bank_out", type=Path, default=None, help="Optional directory to build a topic-clustered DeltaNetCartridgeBank")
+    p.add_argument("--num_topic_cartridges", type=int, default=64, help="Maximum topic clusters inside --cartridge_bank_out")
     return p
 
 
@@ -605,6 +609,13 @@ def main(
             use_delta_rule=bool(args.use_delta_rule),
         )
 
+    cartridge_bank: Optional[DeltaNetCartridgeBank] = None
+    if args.cartridge_bank_out is not None:
+        if (Path(args.cartridge_bank_out) / "bank_meta.json").is_file():
+            cartridge_bank = DeltaNetCartridgeBank.load(args.cartridge_bank_out)
+        else:
+            cartridge_bank = DeltaNetCartridgeBank(args.cartridge_bank_out)
+
     if bool(args.use_dynamic_tokenizer):
         if args.dynamic_vocab_rules is not None:
             dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tok)
@@ -727,6 +738,7 @@ def main(
                         max_load_factor=float(args.flat_max_load_factor),
                         min_purity=float(args.flat_min_purity),
                         max_stopword_count=int(args.flat_max_stopword_count),
+                        store_topk_next=int(args.flat_topk_next),
                         device=device,
                     )
                     memmap_tokens += int(fast_res["tokens_ingested"])
@@ -787,13 +799,24 @@ def main(
                                 else ids
                             )
                             compressed_tokens += len(ingest_ids)
+                            target_cart = cartridge
+                            if cartridge_bank is not None and ingest_ids:
+                                emb_w = model.token_embed.weight.detach().float()
+                                idx_t = torch.tensor(ingest_ids[: min(256, len(ingest_ids))], dtype=torch.long, device=emb_w.device)
+                                topic_vec = torch.matmul(emb_w[idx_t].mean(dim=0), memory.basis.to(device=emb_w.device, dtype=torch.float32)).cpu().numpy()
+                                c_id = cartridge_bank.assign_or_create_cluster(
+                                    topic_vec,
+                                    max_cartridges=int(args.num_topic_cartridges),
+                                    template=cartridge,
+                                )
+                                target_cart = cartridge_bank.get_or_init_cartridge(c_id, cartridge)
                             res = memory.ingest_tokens(
                                 model,
                                 ingest_ids,
                                 chunk_size=int(args.chunk_size),
                                 batch_size=eff_batch_size,
                                 num_loops=int(args.num_loops),
-                                cartridge=cartridge,
+                                cartridge=target_cart,
                                 use_delta_rule=bool(args.use_delta_rule),
                                 source=f"memmap://{shard.name}",
                                 force_episodic=True,
@@ -913,6 +936,8 @@ def main(
 
     memory.save(mem_dir)
     cartridge.save(cart_path)
+    if cartridge_bank is not None and args.cartridge_bank_out is not None:
+        cartridge_bank.save(args.cartridge_bank_out)
 
     exported_count = 0
     if args.export_replay is not None:

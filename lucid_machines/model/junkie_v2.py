@@ -14,6 +14,7 @@ from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from
 from .block import TransformerBlock
 from .engram_memory import MemoryResidualGate
 from .jev import DualSignalHaltingGate, EMALatentTargetEncoder, JEVLatentPredictor, JEVObjective
+from .memory_cpu import CALMMemoryLogitFuser, JEVEpisodicCrossAttention
 from .moe import MoE_FFN
 from .norms import RMSNorm, StepConditionedRMSNorm
 
@@ -54,6 +55,8 @@ class JunkieV2Config:
     coda_sdpa_alpha: float = 0.0
     per_token_halting: bool = False
     use_memory_gate: bool = False
+    use_episodic_cross_attn: bool = False
+    use_calm_logit_fuser: bool = False
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -87,6 +90,9 @@ class JunkieV2Output:
     exit_policy: str = "jev"
     engram_hits: int = 0
     episodic_recalls: int = 0
+    episodic_slots_used: int = 0
+    calm_fusion_lambda_mean: float = 0.0
+    cartridge_routes: list[dict[str, Any]] = field(default_factory=list)
     past_key_values: Optional[dict[str, Any]] = None
 
 
@@ -233,6 +239,14 @@ class JunkieV2Transformer(nn.Module):
         self.engram_gate: Optional[MemoryResidualGate] = (
             MemoryResidualGate(self.hidden_dim) if config.use_memory_gate else None
         )
+        self.episodic_cross_attn: Optional[JEVEpisodicCrossAttention] = (
+            JEVEpisodicCrossAttention(self.hidden_dim, num_heads=self.num_heads)
+            if config.use_episodic_cross_attn
+            else None
+        )
+        self.calm_logit_fuser: Optional[CALMMemoryLogitFuser] = (
+            CALMMemoryLogitFuser() if config.use_calm_logit_fuser else None
+        )
         self.apply(self._init_weights)
         self.token_embed.weight = self.final_head.weight
         # Re-apply identity & zero inits after apply(_init_weights)
@@ -244,6 +258,8 @@ class JunkieV2Transformer(nn.Module):
                 nn.init.zeros_(self.engram_gate.gate[-1].weight)
                 nn.init.constant_(self.engram_gate.gate[-1].bias, -2.0)
                 self.engram_gate.out_scale.zero_()
+            if self.episodic_cross_attn is not None:
+                self.episodic_cross_attn.cross_scale.zero_()
             for sn in self.loop_step_norms:
                 nn.init.zeros_(sn.step_mlp[-1].weight)
                 nn.init.zeros_(sn.step_mlp[-1].bias)
@@ -274,6 +290,28 @@ class JunkieV2Transformer(nn.Module):
                 gate = gate.to(device=ref.device, dtype=ref.dtype)
             self.engram_gate = gate
         return self.engram_gate
+
+    def enable_episodic_cross_attn(self) -> JEVEpisodicCrossAttention:
+        """Enable and return the zero-initialized JEVEpisodicCrossAttention module."""
+        self.config.use_episodic_cross_attn = True
+        if self.episodic_cross_attn is None:
+            mod = JEVEpisodicCrossAttention(self.hidden_dim, num_heads=self.num_heads)
+            ref = getattr(self.final_norm, "weight", None)
+            if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
+                mod = mod.to(device=ref.device, dtype=ref.dtype)
+            self.episodic_cross_attn = mod
+        return self.episodic_cross_attn
+
+    def enable_calm_logit_fuser(self, *, max_lambda: float = 0.35) -> CALMMemoryLogitFuser:
+        """Enable and return the CALMMemoryLogitFuser gate for sparse memory logit fusion."""
+        self.config.use_calm_logit_fuser = True
+        if self.calm_logit_fuser is None:
+            mod = CALMMemoryLogitFuser(max_lambda=max_lambda)
+            ref = getattr(self.final_norm, "weight", None)
+            if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
+                mod = mod.to(device=ref.device)
+            self.calm_logit_fuser = mod
+        return self.calm_logit_fuser
 
     @torch.no_grad()
     def set_coda_sdpa_alpha(self, alpha: float) -> None:
@@ -556,6 +594,11 @@ class JunkieV2Transformer(nn.Module):
         past_key_values: Optional[dict[str, Any]] = None,
         use_cache: bool = False,
         return_coda_hidden: bool = False,
+        cartridge_bank: Optional[Any] = None,
+        enable_calm_logit_fusion: bool = False,
+        calm_fusion_max_lambda: float = 0.35,
+        external_episodic_latents: Optional[torch.Tensor] = None,
+        external_episodic_mask: Optional[torch.Tensor] = None,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
@@ -613,15 +656,14 @@ class JunkieV2Transformer(nn.Module):
 
         engram_hits = 0
         new_tail_ids: Optional[torch.Tensor] = None
+        lookup_ids = input_ids
+        engram_start_pos = 0
         if memory is not None:
             tail_ids = past_key_values.get("tail_ids") if (caching and past_key_values is not None) else None
             if tail_ids is not None and tail_ids.size(0) == B_seq and tail_ids.numel() > 0:
                 tail_dev = tail_ids.to(device=input_ids.device, dtype=input_ids.dtype)
                 lookup_ids = torch.cat([tail_dev, input_ids], dim=1)
                 engram_start_pos = int(tail_dev.size(1))
-            else:
-                lookup_ids = input_ids
-                engram_start_pos = 0
             delta_eng, engram_hits = memory.retrieve_engram_residual(
                 lookup_ids,
                 x,
@@ -639,11 +681,20 @@ class JunkieV2Transformer(nn.Module):
             tail_ids = past_key_values.get("tail_ids") if past_key_values is not None else None
             if tail_ids is not None and tail_ids.size(0) == B_seq and tail_ids.numel() > 0:
                 lookup_ids = torch.cat([tail_ids.to(device=input_ids.device, dtype=input_ids.dtype), input_ids], dim=1)
-            else:
-                lookup_ids = input_ids
+                engram_start_pos = int(tail_ids.size(1))
             new_tail_ids = lookup_ids[:, -2:].detach().clone()
 
         h_prelude = x
+
+        cartridge_routes: list[dict[str, Any]] = []
+        if cartridge_bank is not None and memory_cartridge is None and memory is not None and hasattr(memory, "basis"):
+            selected_cart, cartridge_routes = cartridge_bank.select_and_blend(
+                h_prelude,
+                memory.basis,
+                top_k=2,
+            )
+            if selected_cart is not None:
+                memory_cartridge = selected_cart
 
         cached_loop_all = past_key_values.get("loop_core") if (caching and past_key_values is not None) else None
         new_loop_cache: list[list[Optional[torch.Tensor]]] = []
@@ -665,6 +716,9 @@ class JunkieV2Transformer(nn.Module):
         halted_early = False
         loops_used = 0
         episodic_recalls = 0
+        episodic_slots_used = 0
+        accum_ep_latents: list[torch.Tensor] = []
+        accum_ep_masks: list[torch.Tensor] = []
         prev_delta = 1.0
         jev_losses: list[torch.Tensor] = []
         precomputed_logits: Optional[torch.Tensor] = None
@@ -712,10 +766,12 @@ class JunkieV2Transformer(nn.Module):
             if collect_loop_hiddens:
                 loop_hiddens.append(h)
 
-            if compute_jev_loss:
-                z_pred = self.jev_predictor(h_prev)
+            z_pred_step: Optional[torch.Tensor] = None
+            if compute_jev_loss or (self.episodic_cross_attn is not None and memory is not None):
+                z_pred_step = self.jev_predictor(h_prev)
+            if compute_jev_loss and z_pred_step is not None:
                 z_tgt = self.ema_target.encode(h)
-                jev_losses.append(self.jev_objective(z_pred, z_tgt))
+                jev_losses.append(self.jev_objective(z_pred_step, z_tgt))
 
             jev_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
             d_val = float(rel_delta.mean().item())
@@ -733,7 +789,21 @@ class JunkieV2Transformer(nn.Module):
                 self.ema_target.update_from(self.final_norm if hasattr(self.final_norm, "weight") else None)
 
             if (
+                self.episodic_cross_attn is not None
+                and external_episodic_latents is None
+                and memory is not None
+                and z_pred_step is not None
+                and hasattr(memory, "retrieve_episodic_slots")
+                and (t_idx == 1 or s_val >= float(getattr(memory, "recall_surprise_threshold", 0.08)))
+            ):
+                ep_lat, ep_msk, ep_hits = memory.retrieve_episodic_slots(z_pred_step, top_k=4, min_similarity=0.18)
+                if bool(ep_msk.any().item()):
+                    accum_ep_latents.append(ep_lat)
+                    accum_ep_masks.append(ep_msk)
+                    episodic_recalls += len(ep_hits)
+            elif (
                 memory is not None
+                and self.episodic_cross_attn is None
                 and t_idx < T_loops
                 and s_val >= float(getattr(memory, "recall_surprise_threshold", 0.08))
             ):
@@ -802,8 +872,22 @@ class JunkieV2Transformer(nn.Module):
                 for idx, st in enumerate(cart_states):
                     memory_cartridge.set_state("loop_core", idx, st)
 
+        if self.episodic_cross_attn is not None:
+            if external_episodic_latents is not None:
+                h = h + self.episodic_cross_attn(h, external_episodic_latents, external_episodic_mask)
+                if external_episodic_mask is not None:
+                    episodic_slots_used = int(external_episodic_mask.sum().item())
+                else:
+                    episodic_slots_used = int(external_episodic_latents.size(0) * external_episodic_latents.size(1))
+            elif accum_ep_latents:
+                cat_lat = torch.cat(accum_ep_latents, dim=1)[:, :12, :]
+                cat_msk = torch.cat(accum_ep_masks, dim=1)[:, :12]
+                h = h + self.episodic_cross_attn(h, cat_lat, cat_msk)
+                episodic_slots_used = int(cat_msk.sum().item())
+
         lm_loss_val: Optional[torch.Tensor] = None
         coda_hidden_val: Optional[torch.Tensor] = None
+        calm_fusion_lambda_mean = 0.0
         if targets is not None and use_chunked_ce and precomputed_logits is None:
             coda_capture: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             h_norm = self._run_coda_norm(
@@ -846,6 +930,18 @@ class JunkieV2Transformer(nn.Module):
                 )
                 if caching and coda_capture is not None:
                     new_coda_states = coda_capture
+            if (
+                logits is not None
+                and (enable_calm_logit_fusion or self.calm_logit_fuser is not None)
+                and memory is not None
+                and hasattr(memory, "retrieve_engram_next_token_dist")
+            ):
+                tok_ids_m, tok_probs_m, mem_conf_m = memory.retrieve_engram_next_token_dist(
+                    lookup_ids, self.vocab_size, start_pos=engram_start_pos
+                )
+                fuser = self.calm_logit_fuser or CALMMemoryLogitFuser(max_lambda=float(calm_fusion_max_lambda))
+                logits, lam_t = fuser(logits, tok_ids_m, tok_probs_m, mem_conf_m)
+                calm_fusion_lambda_mean = float(lam_t.mean().item()) if lam_t.numel() > 0 else 0.0
             if targets is not None:
                 lm_loss_val = fast_cross_entropy(
                     logits,
@@ -888,6 +984,9 @@ class JunkieV2Transformer(nn.Module):
             exit_policy=policy,
             engram_hits=int(engram_hits),
             episodic_recalls=int(episodic_recalls),
+            episodic_slots_used=int(episodic_slots_used),
+            calm_fusion_lambda_mean=calm_fusion_lambda_mean,
+            cartridge_routes=cartridge_routes,
             past_key_values=out_cache,
         )
 
