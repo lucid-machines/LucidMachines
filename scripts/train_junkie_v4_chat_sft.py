@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import random
@@ -199,9 +200,13 @@ def main() -> dict[str, Any]:
         torch.backends.cudnn.allow_tf32 = True
 
     caps = PrecisionCapabilities.detect(device)
-    _, ctx_fn, prec_desc = build_precision_context("auto", device=device, capabilities=caps, allow_fp8_fallback=True, strict=False)
+    ctx_fn = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
     load_dtype = torch.bfloat16 if (device.type == "cuda" and caps.bf16_supported) else torch.float32
-    print(f"[ChatSFT] device={device} prec={prec_desc} chat_jsonl={args.chat_jsonl}", flush=True)
+    print(
+        f"[ChatSFT] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
+        f"bf16={caps.bf16_supported} fp4={caps.fp4_gemm} chat_jsonl={args.chat_jsonl}",
+        flush=True,
+    )
 
     try:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)

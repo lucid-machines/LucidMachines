@@ -30,7 +30,6 @@ from lucid_machines.model.semantic_memory import (  # noqa: E402
     NVMeDenseSemanticIndex,
     VariableSuffixMemory,
 )
-from lucid_machines.recipes import build_precision_context  # noqa: E402
 from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
 
 
@@ -95,14 +94,11 @@ def main() -> dict[str, Any]:
     if device.type == "cuda":
         set_turbo_mode(True)
     caps = PrecisionCapabilities.detect(device)
-    eff_prec, _ctx_fn, prec_desc = build_precision_context(
-        "auto",
-        device=device,
-        capabilities=caps,
-        allow_fp8_fallback=True,
-        strict=False,
+    print(
+        f"[SemanticPack] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
+        f"bf16={caps.bf16_supported} fp4={caps.fp4_gemm} nvfp4={bool(args.nvfp4)}",
+        flush=True,
     )
-    print(f"[SemanticPack] device={device} precision={eff_prec} ({prec_desc})", flush=True)
 
     tok = load_tokenizer(args.tokenizer_path)
     engram_mem = HashEngramMemory.load(mem_dir)
