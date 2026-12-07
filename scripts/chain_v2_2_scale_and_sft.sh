@@ -97,29 +97,30 @@ if [ ! -f "${V22_DIR}/healed_best.pt" ]; then
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 12b: Scaled Canonical Anti-Saturation Memory Ingestion (1.05B tokens across 3 tiers)
+# Stage 12b: Scaled Canonical Anti-Saturation Memory Ingestion (ALL 20.70B tokens across 3 SSD tiers)
 CURRENT_STAGE="stage_12b_canonical_memory_ingest"
 if [ ! -f "${V22_MEM}/cartridge.pt" ] || [ ! -f "${V22_MEM}/memory_meta.json" ]; then
     mkdir -p "$V22_MEM"
     for tier in junkie_stage1 junkie_knowledge_2026 junkie_reasoning_2026; do
         tier_dir="data/junkie_v2_shards/${tier}"
         if [ -d "$tier_dir" ] && compgen -G "${tier_dir}/*.bin" >/dev/null 2>&1; then
-            log "Stage 12b: Ingesting 350M canonical tokens for ${tier} on healed Junkie v2.2"
-            write_status "$CURRENT_STAGE" "running" "Ingesting ${tier} (350M tok, canonical_keys, table=8M) into ${V22_MEM}"
+            log "Stage 12b: Ingesting ALL SSD shards for ${tier} on healed Junkie v2.2"
+            write_status "$CURRENT_STAGE" "running" "Ingesting all SSD shards (20.7B tokens total) into ${V22_MEM} [tier=${tier}]"
             python3 -u scripts/ingest_memory.py \
                 --checkpoint "${V22_DIR}/healed_best.pt" \
                 --tokenizer_path triune_tokenizer.json \
                 --device cuda \
                 --nvfp4 \
                 --fineweb_bin "$tier_dir" \
-                --max_memmap_tokens 350000000 \
+                --max_memmap_tokens 0 \
+                --save_every_shards 25 \
                 --fast_engram \
                 --canonical_keys \
                 --ngram_sizes 3,4 \
                 --flat_table_size 8388608 \
                 --normalize_flat_engrams \
                 --flat_max_load_factor 0.70 \
-                --flat_min_purity 0.35 \
+                --flat_min_purity 0.38 \
                 --flat_max_stopword_count 2000 \
                 --neural_max_tokens 2000000 \
                 --batch_size 8 \
@@ -132,7 +133,7 @@ if [ ! -f "${V22_MEM}/cartridge.pt" ] || [ ! -f "${V22_MEM}/memory_meta.json" ];
         fi
     done
 
-    log "Stage 12b: Blending domain DeltaNet cartridges (0.40 stage1 / 0.30 knowledge / 0.30 reasoning)"
+    log "Stage 12b: Blending domain DeltaNet cartridges (0.35 stage1 / 0.30 knowledge / 0.35 reasoning)"
     python3 - "$V22_MEM" <<'PY' 2>&1 | tee -a "$LOG_FILE"
 import pathlib, sys
 import numpy as np
@@ -140,9 +141,9 @@ from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngr
 
 mem_dir = pathlib.Path(sys.argv[1])
 specs = [
-    (mem_dir / "cartridge_junkie_stage1.pt", 0.40),
+    (mem_dir / "cartridge_junkie_stage1.pt", 0.35),
     (mem_dir / "cartridge_junkie_knowledge_2026.pt", 0.30),
-    (mem_dir / "cartridge_junkie_reasoning_2026.pt", 0.30),
+    (mem_dir / "cartridge_junkie_reasoning_2026.pt", 0.35),
 ]
 carts, weights = [], []
 for p, w in specs:
@@ -190,7 +191,7 @@ if [ ! -f "benchmarks/junkie_v2_2_no_memory.json" ]; then
 fi
 
 if [ ! -f "benchmarks/junkie_v2_2_with_memory.json" ]; then
-    log "Stage 12c (2/3): Evaluating Junkie v2.2 + canonical 1.05B-token memory_pack_v2_2"
+    log "Stage 12c (2/3): Evaluating Junkie v2.2 + canonical full-SSD (20.7B-token) memory_pack_v2_2"
     write_status "$CURRENT_STAGE" "running" "Evaluating Junkie v2.2 with memory_pack_v2_2 across 8 public benchmarks"
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V22_DIR}/healed_best.pt" \
