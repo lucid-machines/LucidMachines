@@ -8,6 +8,8 @@ import operator
 import re
 from typing import Any, Callable, Optional
 
+from lucid_machines.trainer.tool_reasoning import SafeMathCodeSandbox
+
 _BIN_OPS: dict[type[ast.AST], Callable[[float, float], float]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -87,11 +89,18 @@ def safe_verify_math_trace(text: str) -> tuple[bool, float]:
     return (passed > 0), float(passed) / float(checked)
 
 
+def _cluster_answer_key(ans: str, existing_keys: list[str]) -> str:
+    for prev_k in existing_keys:
+        if ans == prev_k or SafeMathCodeSandbox.symbolic_answers_equal(ans, prev_k):
+            return prev_k
+    return ans
+
+
 def select_verifier_guided_trace(
     traces: list[dict[str, Any]],
     extractor: Optional[Callable[[str], Optional[str]]] = None,
 ) -> str:
-    """Rank candidate traces combining JEV surprise drop, token log-prob, and AST math verification."""
+    """Rank candidate traces combining JEV surprise, token log-prob, symbolic AST math, and tool feedback."""
     if not traces:
         return ""
     extract_fn = extractor
@@ -102,14 +111,24 @@ def select_verifier_guided_trace(
         txt = str(tr.get("text", ""))
         has_eq, eq_score = safe_verify_math_trace(txt)
         verify_term = (1.0 * eq_score) if has_eq else (-0.75 if eq_score == 0.0 else 0.0)
-        raw_log = float(tr.get("mean_logp", -10.0)) - 0.5 * float(tr.get("mean_surprise", 0.0)) + verify_term
+        t_succ = int(tr.get("tool_successes", 0) or 0)
+        t_fail = int(tr.get("tool_failures", 0) or 0)
+        t_tot = t_succ + t_fail
+        tool_term = (0.5 * (float(t_succ) / float(t_tot)) if t_succ > 0 and t_tot > 0 else 0.0) - (0.4 * float(t_fail))
+        raw_log = (
+            float(tr.get("mean_logp", -10.0))
+            - 0.5 * float(tr.get("mean_surprise", 0.0))
+            + verify_term
+            + tool_term
+        )
         score = math.exp(max(-20.0, min(6.0, raw_log)))
         ans = extract_fn(txt) if callable(extract_fn) else None
         if ans is not None:
-            votes[ans] = votes.get(ans, 0.0) + score
-            prev = best_by_ans.get(ans)
+            canon_ans = _cluster_answer_key(ans, list(votes.keys()))
+            votes[canon_ans] = votes.get(canon_ans, 0.0) + score
+            prev = best_by_ans.get(canon_ans)
             if prev is None or score > prev[0]:
-                best_by_ans[ans] = (score, txt)
+                best_by_ans[canon_ans] = (score, txt)
 
     if votes:
         win_ans = max(votes.items(), key=lambda kv: kv[1])[0]
@@ -119,6 +138,7 @@ def select_verifier_guided_trace(
         traces,
         key=lambda tr: (
             safe_verify_math_trace(str(tr.get("text", "")))[1],
+            int(tr.get("tool_successes", 0) or 0) - int(tr.get("tool_failures", 0) or 0),
             float(tr.get("mean_logp", -10.0)) - 0.5 * float(tr.get("mean_surprise", 0.0)),
         ),
     )

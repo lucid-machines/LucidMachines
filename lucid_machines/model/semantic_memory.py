@@ -1,0 +1,850 @@
+"""NVMe-backed dense semantic retrieval, variable-length suffix memory, and domain cartridge routing for Lucid Machines."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections import Counter
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+import torch
+
+from .engram_memory import DeltaNetMemoryCartridge
+from .memory_cpu import DeltaNetCartridgeBank
+
+_FNV64_OFFSET = np.uint64(14695981039346656037)
+_FNV64_PRIME = np.uint64(1099511628211)
+_SPLITMIX64_GAMMA = np.uint64(0x9E3779B97F4A7C15)
+_MASK64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as fp:
+        np.save(fp, arr, allow_pickle=False)
+    os.replace(tmp, path)
+
+
+def _unit_normalize_rows(vecs: np.ndarray) -> np.ndarray:
+    arr = np.asarray(vecs, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    safe = np.where(norms > 1e-8, arr / np.maximum(norms, 1e-8), 0.0)
+    return safe.astype(np.float32, copy=False)
+
+
+def _hash_ngram_64(seq: Sequence[int] | np.ndarray, n: int) -> int:
+    """Deterministic 64-bit FNV-1a + length-salted mix for integer token spans."""
+    h = int(_FNV64_OFFSET) ^ (int(n) * 0x517CC1B727220A95)
+    for tok in seq:
+        t = int(tok) & 0xFFFFFFFF
+        h = ((h ^ (t + 0x9E3779B9)) * int(_FNV64_PRIME)) & 0xFFFFFFFFFFFFFFFF
+    h ^= (h >> 30)
+    h = (h * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    h ^= (h >> 27)
+    h = (h * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    h ^= (h >> 31)
+    return int(h & 0xFFFFFFFFFFFFFFFF)
+
+
+class NVMeDenseSemanticIndex:
+    """Disk-backed IVF-Flat / CSR dense passage index using read-only NumPy memmaps.
+
+    Designed for multi-million passage semantic search on constrained host RAM:
+    cluster centroids remain in memory while float16 vectors reside on NVMe in CSR
+    cluster-contiguous order and text snippets are indexed via byte offsets.
+    """
+
+    def __init__(self, rank: int = 64, *, next_k: int = 4) -> None:
+        self.rank = max(4, int(rank))
+        self.next_k = max(0, int(next_k))
+        self.root_dir: Optional[Path] = None
+
+        # Unfinalized staging buffers (used during ingestion before finalize_and_save)
+        self._stage_vecs: list[np.ndarray] = []
+        self._stage_texts: list[str] = []
+        self._stage_next_ids: list[np.ndarray] = []
+        self._stage_next_probs: list[np.ndarray] = []
+
+        # Finalized / memmap-backed structures
+        self.num_entries: int = 0
+        self.num_clusters: int = 0
+        self.centroids: Optional[np.ndarray] = None  # [C, R] float32 unit norm
+        self.cluster_offsets: Optional[np.ndarray] = None  # [C + 1] int64
+        self._vectors: Optional[np.ndarray] = None  # memmap/ndarray [N, R] float16
+        self._text_offsets: Optional[np.ndarray] = None  # [N] int64 byte offset in texts.jsonl
+        self._next_tok_ids: Optional[np.ndarray] = None  # [N, K] int32
+        self._next_tok_probs: Optional[np.ndarray] = None  # [N, K] float16
+
+    def __len__(self) -> int:
+        if self.num_entries > 0 or self._vectors is not None:
+            return int(self.num_entries)
+        return int(sum(int(v.shape[0]) for v in self._stage_vecs))
+
+    def add_batch(
+        self,
+        vecs: np.ndarray,
+        texts: Optional[Sequence[str]] = None,
+        *,
+        next_tok_ids: Optional[np.ndarray] = None,
+        next_tok_probs: Optional[np.ndarray] = None,
+    ) -> int:
+        """Stage a batch of latent vectors (projected to rank R) and optional metadata."""
+        arr = _unit_normalize_rows(vecs)
+        if arr.shape[1] != self.rank:
+            raise ValueError(f"Expected vector rank {self.rank}, got {arr.shape[1]}")
+        n = int(arr.shape[0])
+        if n == 0:
+            return 0
+        self._stage_vecs.append(arr.astype(np.float16, copy=False))
+        if texts is not None:
+            if len(texts) != n:
+                raise ValueError(f"texts length {len(texts)} does not match vecs count {n}")
+            self._stage_texts.extend(str(t) for t in texts)
+        else:
+            self._stage_texts.extend("" for _ in range(n))
+
+        if next_tok_ids is not None and next_tok_probs is not None and self.next_k > 0:
+            ids_a = np.asarray(next_tok_ids, dtype=np.int32)
+            probs_a = np.asarray(next_tok_probs, dtype=np.float16)
+            if ids_a.ndim == 1:
+                ids_a = ids_a[:, None]
+                probs_a = probs_a[:, None]
+            k_in = int(ids_a.shape[1])
+            if k_in < self.next_k:
+                pad_w = self.next_k - k_in
+                ids_a = np.pad(ids_a, ((0, 0), (0, pad_w)), constant_values=-1)
+                probs_a = np.pad(probs_a, ((0, 0), (0, pad_w)), constant_values=0.0)
+            elif k_in > self.next_k:
+                ids_a = ids_a[:, : self.next_k]
+                probs_a = probs_a[:, : self.next_k]
+            self._stage_next_ids.append(ids_a)
+            self._stage_next_probs.append(probs_a)
+        elif self._stage_next_ids and self.next_k > 0:
+            self._stage_next_ids.append(np.full((n, self.next_k), -1, dtype=np.int32))
+            self._stage_next_probs.append(np.zeros((n, self.next_k), dtype=np.float16))
+        return n
+
+    def finalize_and_save(
+        self,
+        dir_path: str | Path,
+        *,
+        num_clusters: int = 256,
+        kmeans_iters: int = 8,
+        seed: int = 42,
+    ) -> Path:
+        """Cluster staged vectors via spherical k-means, sort into CSR order, and persist to NVMe."""
+        root = Path(dir_path)
+        root.mkdir(parents=True, exist_ok=True)
+        self.root_dir = root
+
+        if self._stage_vecs:
+            all_vecs_f16 = np.concatenate(self._stage_vecs, axis=0).astype(np.float16, copy=False)
+            all_texts = list(self._stage_texts)
+            has_next = bool(self._stage_next_ids)
+            if has_next and len(self._stage_next_ids) < len(self._stage_vecs):
+                # Pad earlier batches that omitted next-token distributions
+                padded_ids: list[np.ndarray] = []
+                padded_probs: list[np.ndarray] = []
+                idx_n = 0
+                for v_chunk in self._stage_vecs:
+                    if idx_n < len(self._stage_next_ids) and self._stage_next_ids[idx_n].shape[0] == v_chunk.shape[0]:
+                        padded_ids.append(self._stage_next_ids[idx_n])
+                        padded_probs.append(self._stage_next_probs[idx_n])
+                        idx_n += 1
+                    else:
+                        padded_ids.append(np.full((v_chunk.shape[0], self.next_k), -1, dtype=np.int32))
+                        padded_probs.append(np.zeros((v_chunk.shape[0], self.next_k), dtype=np.float16))
+                all_next_ids = np.concatenate(padded_ids, axis=0)
+                all_next_probs = np.concatenate(padded_probs, axis=0)
+            elif has_next:
+                all_next_ids = np.concatenate(self._stage_next_ids, axis=0)
+                all_next_probs = np.concatenate(self._stage_next_probs, axis=0)
+            else:
+                all_next_ids = None
+                all_next_probs = None
+        elif self._vectors is not None and self.num_entries > 0:
+            all_vecs_f16 = np.asarray(self._vectors, dtype=np.float16)
+            all_texts = [self._read_text_at(i) for i in range(self.num_entries)]
+            all_next_ids = self._next_tok_ids
+            all_next_probs = self._next_tok_probs
+        else:
+            all_vecs_f16 = np.empty((0, self.rank), dtype=np.float16)
+            all_texts = []
+            all_next_ids = None
+            all_next_probs = None
+
+        N = int(all_vecs_f16.shape[0])
+        if N == 0:
+            centroids = np.empty((0, self.rank), dtype=np.float32)
+            offsets = np.zeros((1,), dtype=np.int64)
+            vec_path = root / "vectors.bin"
+            vec_path.write_bytes(b"")
+            texts_path = root / "texts.jsonl"
+            texts_path.write_text("", encoding="utf-8")
+            text_offsets = np.empty((0,), dtype=np.int64)
+            _atomic_save_npy(root / "centroids.npy", centroids)
+            _atomic_save_npy(root / "cluster_offsets.npy", offsets)
+            _atomic_save_npy(root / "text_offsets.npy", text_offsets)
+            self.num_entries = 0
+            self.num_clusters = 0
+            self.centroids = centroids
+            self.cluster_offsets = offsets
+            self._vectors = None
+            self._text_offsets = text_offsets
+            _atomic_write_json(
+                root / "index_meta.json",
+                {"rank": self.rank, "num_entries": 0, "num_clusters": 0, "next_k": 0},
+            )
+            return root
+
+        rng = np.random.default_rng(int(seed))
+        C = max(1, min(int(num_clusters), N))
+        vecs_f32 = _unit_normalize_rows(all_vecs_f16.astype(np.float32))
+        init_idx = rng.choice(N, size=C, replace=False)
+        centroids = vecs_f32[init_idx].copy()
+
+        # Spherical mini-batch / chunked k-means in pure NumPy
+        chunk = max(4096, min(65536, N))
+        assign = np.zeros((N,), dtype=np.int32)
+        for _ in range(max(1, int(kmeans_iters))):
+            for i0 in range(0, N, chunk):
+                i1 = min(N, i0 + chunk)
+                sims = vecs_f32[i0:i1] @ centroids.T
+                assign[i0:i1] = np.argmax(sims, axis=1).astype(np.int32, copy=False)
+            new_cent = np.zeros_like(centroids)
+            np.add.at(new_cent, assign, vecs_f32)
+            norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
+            empty = (norms[:, 0] <= 1e-8)
+            if np.any(empty):
+                refill = rng.choice(N, size=int(empty.sum()), replace=True)
+                new_cent[empty] = vecs_f32[refill]
+                norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
+            centroids = (new_cent / np.maximum(norms, 1e-8)).astype(np.float32, copy=False)
+
+        # Final assignment + reorder everything contiguously by cluster ID
+        for i0 in range(0, N, chunk):
+            i1 = min(N, i0 + chunk)
+            assign[i0:i1] = np.argmax(vecs_f32[i0:i1] @ centroids.T, axis=1).astype(np.int32, copy=False)
+
+        order = np.argsort(assign, kind="stable")
+        sorted_assign = assign[order]
+        counts = np.bincount(sorted_assign, minlength=C).astype(np.int64)
+        offsets = np.zeros((C + 1,), dtype=np.int64)
+        offsets[1:] = np.cumsum(counts)
+
+        # Write vectors.bin as raw float16 memmap for zero-RAM-overhead streaming reads
+        vec_tmp = root / "vectors.bin.tmp"
+        mm = np.memmap(vec_tmp, dtype=np.float16, mode="w+", shape=(N, self.rank))
+        for i0 in range(0, N, chunk):
+            i1 = min(N, i0 + chunk)
+            mm[i0:i1] = vecs_f32[order[i0:i1]].astype(np.float16, copy=False)
+        mm.flush()
+        del mm
+        os.replace(vec_tmp, root / "vectors.bin")
+
+        # Write texts.jsonl + byte offsets
+        texts_tmp = root / "texts.jsonl.tmp"
+        text_offsets = np.zeros((N,), dtype=np.int64)
+        with open(texts_tmp, "wb") as fp:
+            pos = 0
+            for out_idx, src_idx in enumerate(order.tolist()):
+                text_offsets[out_idx] = pos
+                rec_bytes = (json.dumps({"text": all_texts[src_idx]}, ensure_ascii=False) + "\n").encode("utf-8")
+                fp.write(rec_bytes)
+                pos += len(rec_bytes)
+        os.replace(texts_tmp, root / "texts.jsonl")
+
+        next_k_eff = 0
+        if all_next_ids is not None and all_next_probs is not None:
+            next_k_eff = int(all_next_ids.shape[1])
+            _atomic_save_npy(root / "next_tok_ids.npy", all_next_ids[order].astype(np.int32, copy=False))
+            _atomic_save_npy(root / "next_tok_probs.npy", all_next_probs[order].astype(np.float16, copy=False))
+            self._next_tok_ids = np.load(root / "next_tok_ids.npy", mmap_mode="r", allow_pickle=False)
+            self._next_tok_probs = np.load(root / "next_tok_probs.npy", mmap_mode="r", allow_pickle=False)
+
+        _atomic_save_npy(root / "centroids.npy", centroids)
+        _atomic_save_npy(root / "cluster_offsets.npy", offsets)
+        _atomic_save_npy(root / "text_offsets.npy", text_offsets)
+
+        _atomic_write_json(
+            root / "index_meta.json",
+            {
+                "rank": self.rank,
+                "num_entries": N,
+                "num_clusters": C,
+                "next_k": next_k_eff,
+            },
+        )
+
+        # Clear staging RAM and mount read-only memmap immediately
+        self._stage_vecs.clear()
+        self._stage_texts.clear()
+        self._stage_next_ids.clear()
+        self._stage_next_probs.clear()
+        self.num_entries = N
+        self.num_clusters = C
+        self.centroids = centroids
+        self.cluster_offsets = offsets
+        self._text_offsets = text_offsets
+        self._vectors = np.memmap(root / "vectors.bin", dtype=np.float16, mode="r", shape=(N, self.rank))
+        return root
+
+    @classmethod
+    def load(cls, dir_path: str | Path) -> "NVMeDenseSemanticIndex":
+        root = Path(dir_path)
+        meta = json.loads((root / "index_meta.json").read_text(encoding="utf-8"))
+        rank = int(meta["rank"])
+        N = int(meta["num_entries"])
+        C = int(meta["num_clusters"])
+        next_k = int(meta.get("next_k", 0))
+        obj = cls(rank=rank, next_k=next_k if next_k > 0 else 4)
+        obj.root_dir = root
+        obj.num_entries = N
+        obj.num_clusters = C
+        obj.centroids = np.load(root / "centroids.npy", allow_pickle=False).astype(np.float32, copy=False)
+        obj.cluster_offsets = np.load(root / "cluster_offsets.npy", allow_pickle=False).astype(np.int64, copy=False)
+        if (root / "text_offsets.npy").is_file():
+            obj._text_offsets = np.load(root / "text_offsets.npy", allow_pickle=False).astype(np.int64, copy=False)
+        if N > 0 and (root / "vectors.bin").is_file():
+            obj._vectors = np.memmap(root / "vectors.bin", dtype=np.float16, mode="r", shape=(N, rank))
+        if next_k > 0 and (root / "next_tok_ids.npy").is_file() and (root / "next_tok_probs.npy").is_file():
+            obj._next_tok_ids = np.load(root / "next_tok_ids.npy", mmap_mode="r", allow_pickle=False)
+            obj._next_tok_probs = np.load(root / "next_tok_probs.npy", mmap_mode="r", allow_pickle=False)
+        return obj
+
+    def _read_text_at(self, row_idx: int) -> str:
+        if self.root_dir is None or self._text_offsets is None or row_idx < 0 or row_idx >= len(self._text_offsets):
+            return ""
+        txt_path = self.root_dir / "texts.jsonl"
+        if not txt_path.is_file():
+            return ""
+        offset = int(self._text_offsets[row_idx])
+        with open(txt_path, "rb") as fp:
+            fp.seek(offset)
+            line = fp.readline()
+        try:
+            return str(json.loads(line.decode("utf-8")).get("text", ""))
+        except Exception:
+            return ""
+
+    def search(
+        self,
+        query_vecs: np.ndarray,
+        *,
+        top_k: int = 8,
+        nprobe: int = 8,
+        min_similarity: float = 0.20,
+        fetch_texts: bool = False,
+    ) -> list[list[dict[str, Any]]]:
+        """Probe top CSR clusters on NVMe and return per-query top-K semantic hits."""
+        q_norm = _unit_normalize_rows(query_vecs)
+        B = int(q_norm.shape[0])
+        if (
+            self._vectors is None
+            or self.centroids is None
+            or self.cluster_offsets is None
+            or self.num_entries <= 0
+            or self.centroids.shape[0] == 0
+        ):
+            return [[] for _ in range(B)]
+
+        c_sims = q_norm @ self.centroids.T  # [B, C]
+        nprobe_eff = max(1, min(int(nprobe), int(self.centroids.shape[0])))
+        k_req = max(1, int(top_k))
+        results: list[list[dict[str, Any]]] = []
+
+        for b in range(B):
+            q_b = q_norm[b]
+            top_clusters = np.argsort(-c_sims[b])[:nprobe_eff]
+            cand_rows: list[int] = []
+            cand_sims: list[float] = []
+            for c_id in top_clusters.tolist():
+                s0 = int(self.cluster_offsets[c_id])
+                s1 = int(self.cluster_offsets[c_id + 1])
+                if s1 <= s0:
+                    continue
+                slice_vecs = self._vectors[s0:s1].astype(np.float32, copy=False)
+                sims = slice_vecs @ q_b
+                if sims.size == 0:
+                    continue
+                k_loc = min(k_req, int(sims.shape[0]))
+                loc_order = np.argsort(-sims)[:k_loc]
+                for li in loc_order.tolist():
+                    sv = float(sims[li])
+                    if sv >= float(min_similarity):
+                        cand_rows.append(s0 + li)
+                        cand_sims.append(sv)
+
+            if not cand_rows:
+                results.append([])
+                continue
+            order = np.argsort(-np.asarray(cand_sims, dtype=np.float32))[:k_req]
+            hits_b: list[dict[str, Any]] = []
+            for idx_pos in order.tolist():
+                row_i = cand_rows[idx_pos]
+                hit: dict[str, Any] = {
+                    "row_idx": int(row_i),
+                    "sim": float(cand_sims[idx_pos]),
+                    "vec": np.asarray(self._vectors[row_i], dtype=np.float32),
+                }
+                if fetch_texts:
+                    hit["text"] = self._read_text_at(row_i)
+                if self._next_tok_ids is not None and self._next_tok_probs is not None:
+                    hit["next_tok_ids"] = np.asarray(self._next_tok_ids[row_i], dtype=np.int64)
+                    hit["next_tok_probs"] = np.asarray(self._next_tok_probs[row_i], dtype=np.float32)
+                hits_b.append(hit)
+            results.append(hits_b)
+        return results
+
+    @torch.no_grad()
+    def retrieve_episodic_slots(
+        self,
+        query_hidden: torch.Tensor,
+        basis: torch.Tensor,
+        *,
+        top_k: int = 8,
+        nprobe: int = 8,
+        min_similarity: float = 0.20,
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        """Search NVMe dense index using projected query_hidden and decompress into [B, top_k, D]."""
+        B, _T, D = query_hidden.shape
+        dev = query_hidden.device
+        out_dtype = query_hidden.dtype
+        k_req = max(1, int(top_k))
+        if self.num_entries <= 0 or self._vectors is None:
+            return (
+                torch.zeros((B, k_req, D), device=dev, dtype=out_dtype),
+                torch.zeros((B, k_req), device=dev, dtype=torch.bool),
+                [],
+            )
+
+        pooled = query_hidden.detach().float().mean(dim=1)  # [B, D]
+        basis_f32 = basis.detach().to(device=dev, dtype=torch.float32)
+        q_r = torch.matmul(pooled, basis_f32).float().cpu().numpy()
+        batch_hits = self.search(q_r, top_k=k_req, nprobe=nprobe, min_similarity=min_similarity, fetch_texts=False)
+
+        out_latents = torch.zeros((B, k_req, D), device=dev, dtype=out_dtype)
+        out_mask = torch.zeros((B, k_req), device=dev, dtype=torch.bool)
+        summaries: list[dict[str, Any]] = []
+        basis_cpu = basis.detach().to(device="cpu", dtype=torch.float32)
+
+        for b, hits in enumerate(batch_hits):
+            if not hits:
+                continue
+            vecs_r = torch.from_numpy(np.stack([h["vec"] for h in hits], axis=0)).float()  # [k_h, R]
+            full = torch.matmul(vecs_r, basis_cpu.t()).to(device=dev, dtype=out_dtype)
+            k_h = int(full.size(0))
+            out_latents[b, :k_h] = full
+            out_mask[b, :k_h] = True
+            for h in hits:
+                summaries.append({"batch_idx": b, "row_idx": h["row_idx"], "similarity": round(h["sim"], 4)})
+        return out_latents, out_mask, summaries
+
+    @torch.no_grad()
+    def retrieve_knn_next_token_dist(
+        self,
+        query_hidden: torch.Tensor,
+        basis: torch.Tensor,
+        vocab_size: int,
+        *,
+        top_k: int = 8,
+        nprobe: int = 8,
+        temperature: float = 0.10,
+        min_similarity: float = 0.20,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute semantic kNN next-token sparse distribution (ids [B, T, K], probs [B, T, K], conf [B, T])."""
+        B, T, _D = query_hidden.shape
+        dev = query_hidden.device
+        v_lim = max(1, int(vocab_size))
+        k_next = max(1, int(self._next_tok_ids.shape[1]) if self._next_tok_ids is not None else 1)
+
+        if (
+            self.num_entries <= 0
+            or self._vectors is None
+            or self._next_tok_ids is None
+            or self._next_tok_probs is None
+            or T <= 0
+        ):
+            return (
+                torch.full((B, T, 1), -1, dtype=torch.long, device=dev),
+                torch.zeros((B, T, 1), dtype=torch.float32, device=dev),
+                torch.zeros((B, T), dtype=torch.float32, device=dev),
+            )
+
+        basis_f32 = basis.detach().to(device=dev, dtype=torch.float32)
+        flat_q = query_hidden.detach().float().reshape(B * T, -1)
+        q_r = torch.matmul(flat_q, basis_f32).float().cpu().numpy()
+        batch_hits = self.search(q_r, top_k=top_k, nprobe=nprobe, min_similarity=min_similarity, fetch_texts=False)
+
+        k_out = min(16, max(4, k_next * 2))
+        ids_out = torch.full((B * T, k_out), -1, dtype=torch.long)
+        probs_out = torch.zeros((B * T, k_out), dtype=torch.float32)
+        conf_out = torch.zeros((B * T,), dtype=torch.float32)
+        temp_eff = max(1e-3, float(temperature))
+
+        for pos, hits in enumerate(batch_hits):
+            if not hits:
+                continue
+            sims = np.asarray([h["sim"] for h in hits], dtype=np.float32)
+            max_sim = float(np.max(sims))
+            exps = np.exp((sims - max_sim) / temp_eff)
+            h_weights = exps / np.maximum(exps.sum(), 1e-8)
+
+            tok_mass: dict[int, float] = {}
+            for hw, h in zip(h_weights.tolist(), hits):
+                n_ids = h.get("next_tok_ids")
+                n_probs = h.get("next_tok_probs")
+                if n_ids is None or n_probs is None:
+                    continue
+                for tid_raw, tp_raw in zip(n_ids.tolist(), n_probs.tolist()):
+                    tid = int(tid_raw)
+                    tp = float(tp_raw)
+                    if 0 <= tid < v_lim and tp > 0.0:
+                        tok_mass[tid] = tok_mass.get(tid, 0.0) + hw * tp
+
+            if not tok_mass:
+                continue
+            top_items = sorted(tok_mass.items(), key=lambda kv: kv[1], reverse=True)[:k_out]
+            tot_m = sum(v for _, v in top_items)
+            if tot_m <= 1e-8:
+                continue
+            for j, (tid, val) in enumerate(top_items):
+                ids_out[pos, j] = tid
+                probs_out[pos, j] = float(val / tot_m)
+            conf_out[pos] = float(min(1.0, max(0.0, max_sim)))
+
+        return (
+            ids_out.view(B, T, k_out).to(dev),
+            probs_out.view(B, T, k_out).to(dev),
+            conf_out.view(B, T).to(dev),
+        )
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "rank": self.rank,
+            "num_entries": len(self),
+            "num_clusters": int(self.num_clusters),
+            "memmap_backed": self._vectors is not None,
+            "has_next_token_dist": self._next_tok_ids is not None,
+        }
+
+
+class VariableSuffixMemory:
+    """Variable-length suffix match table (3..12+ tokens) favoring longest canonical prefix spans."""
+
+    def __init__(self, *, min_n: int = 3, max_n: int = 12, topk: int = 4) -> None:
+        self.min_n = max(1, int(min_n))
+        self.max_n = max(self.min_n, int(max_n))
+        self.topk = max(1, int(topk))
+
+        # Staging counts during ingestion: (hash64, length) -> Counter(next_token)
+        self._stage_counters: dict[tuple[int, int], Counter[int]] = {}
+
+        # Compact sorted arrays built on compile()/save()/load()
+        self.keys: Optional[np.ndarray] = None  # [M] uint64 sorted ascending
+        self.lengths: Optional[np.ndarray] = None  # [M] uint8 matching key order
+        self.counts: Optional[np.ndarray] = None  # [M] uint32
+        self.topk_ids: Optional[np.ndarray] = None  # [M, K] int32
+        self.topk_counts: Optional[np.ndarray] = None  # [M, K] uint16
+
+    def __len__(self) -> int:
+        if self.keys is not None:
+            return int(self.keys.shape[0])
+        return len(self._stage_counters)
+
+    def ingest_token_sequence(
+        self,
+        tokens: Sequence[int] | np.ndarray,
+        *,
+        canonical_map: Optional[np.ndarray] = None,
+    ) -> int:
+        """Index variable-length token prefixes `[t-n : t]` -> `tokens[t]` for `n in [min_n..max_n]`."""
+        arr = np.asarray(tokens, dtype=np.int64).reshape(-1)
+        L = int(arr.shape[0])
+        if L <= self.min_n:
+            return 0
+        if canonical_map is not None and canonical_map.size > 0:
+            clip_ids = np.clip(arr, 0, canonical_map.shape[0] - 1)
+            key_seq = canonical_map[clip_ids]
+        else:
+            key_seq = arr
+
+        added = 0
+        key_list = key_seq.tolist()
+        raw_list = arr.tolist()
+        for t in range(self.min_n, L):
+            next_tok = int(raw_list[t])
+            if next_tok < 0:
+                continue
+            max_span = min(self.max_n, t)
+            for n in range(self.min_n, max_span + 1):
+                h = _hash_ngram_64(key_list[t - n : t], n)
+                bucket = self._stage_counters.get((h, n))
+                if bucket is None:
+                    self._stage_counters[(h, n)] = Counter({next_tok: 1})
+                else:
+                    bucket[next_tok] += 1
+                added += 1
+        return added
+
+    def compile(self) -> int:
+        """Compile staged counters into compact sorted arrays for fast longest-suffix lookup."""
+        if not self._stage_counters:
+            return len(self)
+        # Merge existing compiled entries back if incremental ingest happened
+        if self.keys is not None and self.lengths is not None and self.topk_ids is not None and self.topk_counts is not None:
+            for i in range(int(self.keys.shape[0])):
+                pair = (int(self.keys[i]), int(self.lengths[i]))
+                bucket = self._stage_counters.setdefault(pair, Counter())
+                for k_i in range(int(self.topk_ids.shape[1])):
+                    tid = int(self.topk_ids[i, k_i])
+                    tc = int(self.topk_counts[i, k_i])
+                    if tid >= 0 and tc > 0:
+                        bucket[tid] += tc
+
+        items = sorted(self._stage_counters.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+        M = len(items)
+        keys = np.zeros((M,), dtype=np.uint64)
+        lengths = np.zeros((M,), dtype=np.uint8)
+        counts = np.zeros((M,), dtype=np.uint32)
+        tk_ids = np.full((M, self.topk), -1, dtype=np.int32)
+        tk_cnts = np.zeros((M, self.topk), dtype=np.uint16)
+
+        for idx, ((h, n), cnt_map) in enumerate(items):
+            keys[idx] = np.uint64(h)
+            lengths[idx] = np.uint8(min(255, n))
+            tot = int(sum(cnt_map.values()))
+            counts[idx] = np.uint32(min(tot, 0xFFFFFFFF))
+            for j, (tid, tc) in enumerate(cnt_map.most_common(self.topk)):
+                tk_ids[idx, j] = int(tid)
+                tk_cnts[idx, j] = np.uint16(min(tc, 65535))
+
+        self.keys = keys
+        self.lengths = lengths
+        self.counts = counts
+        self.topk_ids = tk_ids
+        self.topk_counts = tk_cnts
+        self._stage_counters.clear()
+        return M
+
+    def save(self, dir_path: str | Path) -> Path:
+        root = Path(dir_path)
+        root.mkdir(parents=True, exist_ok=True)
+        self.compile()
+        keys = self.keys if self.keys is not None else np.empty((0,), dtype=np.uint64)
+        lengths = self.lengths if self.lengths is not None else np.empty((0,), dtype=np.uint8)
+        counts = self.counts if self.counts is not None else np.empty((0,), dtype=np.uint32)
+        tk_ids = self.topk_ids if self.topk_ids is not None else np.empty((0, self.topk), dtype=np.int32)
+        tk_cnts = self.topk_counts if self.topk_counts is not None else np.empty((0, self.topk), dtype=np.uint16)
+
+        _atomic_save_npy(root / "keys.npy", keys)
+        _atomic_save_npy(root / "lengths.npy", lengths)
+        _atomic_save_npy(root / "counts.npy", counts)
+        _atomic_save_npy(root / "topk_ids.npy", tk_ids)
+        _atomic_save_npy(root / "topk_counts.npy", tk_cnts)
+        _atomic_write_json(
+            root / "suffix_meta.json",
+            {
+                "min_n": self.min_n,
+                "max_n": self.max_n,
+                "topk": self.topk,
+                "num_entries": int(keys.shape[0]),
+            },
+        )
+        return root
+
+    @classmethod
+    def load(cls, dir_path: str | Path) -> "VariableSuffixMemory":
+        root = Path(dir_path)
+        meta = json.loads((root / "suffix_meta.json").read_text(encoding="utf-8"))
+        obj = cls(min_n=int(meta["min_n"]), max_n=int(meta["max_n"]), topk=int(meta["topk"]))
+        obj.keys = np.load(root / "keys.npy", allow_pickle=False).astype(np.uint64, copy=False)
+        obj.lengths = np.load(root / "lengths.npy", allow_pickle=False).astype(np.uint8, copy=False)
+        obj.counts = np.load(root / "counts.npy", allow_pickle=False).astype(np.uint32, copy=False)
+        obj.topk_ids = np.load(root / "topk_ids.npy", allow_pickle=False).astype(np.int32, copy=False)
+        obj.topk_counts = np.load(root / "topk_counts.npy", allow_pickle=False).astype(np.uint16, copy=False)
+        return obj
+
+    def _find_entry(self, key_hash: int, n: int) -> Optional[int]:
+        if self.keys is None or self.lengths is None or self.keys.shape[0] == 0:
+            return None
+        target = np.uint64(key_hash)
+        pos = int(np.searchsorted(self.keys, target, side="left"))
+        M = int(self.keys.shape[0])
+        while pos < M and self.keys[pos] == target:
+            if int(self.lengths[pos]) == n:
+                return pos
+            pos += 1
+        return None
+
+    @torch.no_grad()
+    def lookup_longest_match(
+        self,
+        input_ids: torch.Tensor,
+        vocab_size: int,
+        *,
+        start_pos: int = 0,
+        canonical_map: Optional[np.ndarray] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Find longest matching suffix [t-n : t] per position, returning (ids, probs, conf)."""
+        self.compile()
+        B, T_in = input_ids.shape
+        start = max(0, int(start_pos))
+        T_out = max(0, T_in - start)
+        dev = input_ids.device
+        v_lim = max(1, int(vocab_size))
+
+        if self.keys is None or self.keys.shape[0] == 0 or T_out == 0:
+            return (
+                torch.full((B, T_out, self.topk), -1, dtype=torch.long, device=dev),
+                torch.zeros((B, T_out, self.topk), dtype=torch.float32, device=dev),
+                torch.zeros((B, T_out), dtype=torch.float32, device=dev),
+            )
+
+        assert self.counts is not None and self.topk_ids is not None and self.topk_counts is not None
+        ids_cpu = input_ids.detach().cpu().numpy().astype(np.int64, copy=False)
+        if canonical_map is not None and canonical_map.size > 0:
+            clip_ids = np.clip(ids_cpu, 0, canonical_map.shape[0] - 1)
+            key_arr = canonical_map[clip_ids]
+        else:
+            key_arr = ids_cpu
+
+        out_ids = torch.full((B, T_out, self.topk), -1, dtype=torch.long)
+        out_probs = torch.zeros((B, T_out, self.topk), dtype=torch.float32)
+        out_conf = torch.zeros((B, T_out), dtype=torch.float32)
+        norm_len = float(max(6, self.max_n))
+
+        for b in range(B):
+            row_keys = key_arr[b].tolist()
+            for t in range(start, T_in):
+                # Predict next token given prefix ending at index t (window input_ids[b, :t+1])
+                avail = t + 1
+                if avail < self.min_n:
+                    continue
+                pos_out = t - start
+                max_span = min(self.max_n, avail)
+                for n in range(max_span, self.min_n - 1, -1):
+                    h = _hash_ngram_64(row_keys[avail - n : avail], n)
+                    idx = self._find_entry(h, n)
+                    if idx is None:
+                        continue
+                    total_c = max(1, int(self.counts[idx]))
+                    tk_i = self.topk_ids[idx]
+                    tk_c = self.topk_counts[idx]
+                    valid_mask = (tk_i >= 0) & (tk_i < v_lim) & (tk_c > 0)
+                    if not np.any(valid_mask):
+                        continue
+                    top1_c = int(np.max(tk_c[valid_mask]))
+                    purity = float(top1_c) / float(total_c)
+                    conf = min(1.0, (float(n) / norm_len) * max(0.25, purity))
+                    probs_row = np.where(valid_mask, tk_c.astype(np.float32), 0.0)
+                    p_sum = float(probs_row.sum())
+                    if p_sum <= 0.0:
+                        continue
+                    probs_row = probs_row / p_sum
+                    out_ids[b, pos_out] = torch.from_numpy(np.where(valid_mask, tk_i, -1).astype(np.int64))
+                    out_probs[b, pos_out] = torch.from_numpy(probs_row.astype(np.float32))
+                    out_conf[b, pos_out] = float(conf)
+                    break
+
+        return out_ids.to(dev), out_probs.to(dev), out_conf.to(dev)
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "min_n": self.min_n,
+            "max_n": self.max_n,
+            "topk": self.topk,
+            "num_entries": len(self),
+        }
+
+
+class DomainCartridgeRouter:
+    """Route queries across domain-isolated DeltaNetCartridgeBanks (stem, math, code, wiki)."""
+
+    def __init__(self) -> None:
+        self.banks: dict[str, DeltaNetCartridgeBank] = {}
+
+    def register_domain(self, name: str, bank: DeltaNetCartridgeBank) -> None:
+        key = str(name).strip().lower()
+        if not key:
+            raise ValueError("Domain name must be non-empty")
+        self.banks[key] = bank
+
+    def load_domains(self, root_dir: str | Path, *, max_loaded_per_domain: int = 8) -> dict[str, int]:
+        root = Path(root_dir)
+        loaded: dict[str, int] = {}
+        if not root.is_dir():
+            return loaded
+        for sub in sorted(root.iterdir()):
+            if sub.is_dir() and (sub / "bank_meta.json").is_file():
+                bank = DeltaNetCartridgeBank.load(sub, max_loaded=max_loaded_per_domain)
+                self.register_domain(sub.name, bank)
+                loaded[sub.name.lower()] = bank.num_clusters
+        return loaded
+
+    def select_and_blend(
+        self,
+        prelude_hidden: torch.Tensor,
+        basis: torch.Tensor,
+        *,
+        domain: Optional[str] = None,
+        top_k: int = 2,
+        min_sim: float = 0.15,
+        temperature: float = 0.10,
+    ) -> tuple[Optional[DeltaNetMemoryCartridge], dict[str, Any]]:
+        """Blend top cartridges within a pinned domain or from the highest-aligned domain bank."""
+        if not self.banks:
+            return None, {"domain": None, "routes": []}
+
+        if domain is not None:
+            key = str(domain).strip().lower()
+            bank = self.banks.get(key)
+            if bank is None:
+                return None, {"domain": key, "routes": [], "missing": True}
+            cart, routes = bank.select_and_blend(
+                prelude_hidden,
+                basis,
+                top_k=top_k,
+                min_sim=min_sim,
+                temperature=temperature,
+            )
+            return cart, {"domain": key, "routes": routes}
+
+        best_score = -1e9
+        best_domain: Optional[str] = None
+        best_cart: Optional[DeltaNetMemoryCartridge] = None
+        best_routes: list[dict[str, Any]] = []
+        for dom_name, bank in self.banks.items():
+            cart, routes = bank.select_and_blend(
+                prelude_hidden,
+                basis,
+                top_k=top_k,
+                min_sim=min_sim,
+                temperature=temperature,
+            )
+            if cart is None or not routes:
+                continue
+            top_sim = max(float(r.get("sim", 0.0)) for r in routes)
+            if top_sim > best_score:
+                best_score = top_sim
+                best_domain = dom_name
+                best_cart = cart
+                best_routes = routes
+
+        return best_cart, {"domain": best_domain, "routes": best_routes}
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "domains": {name: bank.stats() for name, bank in self.banks.items()},
+            "num_domains": len(self.banks),
+        }

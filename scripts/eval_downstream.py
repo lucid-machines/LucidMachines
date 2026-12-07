@@ -47,6 +47,8 @@ from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer
 from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank
 from lucid_machines.runtime.capabilities import PrecisionCapabilities
+from lucid_machines.trainer.jev_tree_search import JEVSurpriseTreeSearcher
+from lucid_machines.trainer.tool_reasoning import ToolIntegratedReasoningEngine
 from lucid_machines.trainer.verifier_search import select_verifier_guided_trace
 
 
@@ -975,6 +977,11 @@ def evaluate_model_on_tasks(
     gsm8k_samples: int = 1,
     gsm8k_temperature: float = 0.4,
     verifier_guided_gsm8k: bool = False,
+    use_tir: bool = False,
+    jev_tree_search: bool = False,
+    tree_beam_width: int = 4,
+    tree_branch_factor: int = 2,
+    tree_max_steps: int = 6,
     eval_batch_size: int = 0,
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
@@ -1024,7 +1031,65 @@ def evaluate_model_on_tasks(
             is_generative = bool(items and items[0].get("kind") == "generative")
             if is_generative:
                 eff_gen_bs = int(eval_batch_size) if int(eval_batch_size) > 0 else (8 if dev.type == "cuda" else 1)
-                if int(gsm8k_samples) > 1:
+                if (use_tir or jev_tree_search) and isinstance(model, JunkieV2Transformer):
+                    tir_engine = ToolIntegratedReasoningEngine(
+                        model,
+                        tokenizer,
+                        device=dev,
+                        memory=memory,
+                        cartridge=memory_cartridge,
+                        cartridge_bank=cartridge_bank,
+                        memory_alpha=memory_alpha,
+                        enable_calm_logit_fusion=enable_calm_logit_fusion,
+                        calm_fusion_max_lambda=calm_fusion_max_lambda,
+                    )
+                    gen_out = []
+                    if jev_tree_search:
+                        searcher = JEVSurpriseTreeSearcher(
+                            tir_engine,
+                            beam_width=int(tree_beam_width),
+                            branch_factor=int(tree_branch_factor),
+                            max_steps=int(tree_max_steps),
+                            step_tokens=max(16, int(gsm8k_max_new_tokens) // max(1, int(tree_max_steps))),
+                            temperature=float(gsm8k_temperature) if float(gsm8k_temperature) > 0.0 else 0.6,
+                            base_loops=2,
+                            deep_loops=4,
+                        )
+                        for it in items:
+                            s_res = searcher.search(str(it["context"]))
+                            l_sum = 2 * int(s_res["base_loop_steps"]) + 4 * int(s_res["deep_loop_steps"])
+                            gen_out.append((str(s_res["best_text"]), l_sum))
+                    else:
+                        n_samp = max(1, int(gsm8k_samples))
+                        loops_n = 4 if ("4" in mode or "cortex" in mode) else 2
+                        use_calm_m = "calm" in mode
+                        for it in items:
+                            traces_tir: list[dict[str, Any]] = []
+                            for r_idx in range(n_samp):
+                                t_r = 0.0 if r_idx == 0 else float(gsm8k_temperature)
+                                tr_res = tir_engine.generate(
+                                    str(it["context"]),
+                                    max_new_tokens=gsm8k_max_new_tokens,
+                                    num_loops=loops_n,
+                                    temperature=t_r,
+                                    adaptive_calm=use_calm_m,
+                                )
+                                traces_tir.append(
+                                    {
+                                        "text": tr_res["generated_text"],
+                                        "mean_logp": tr_res["mean_logp"],
+                                        "mean_surprise": tr_res["mean_surprise"],
+                                        "tool_successes": tr_res["tool_successes"],
+                                        "tool_failures": tr_res["tool_failures"],
+                                    }
+                                )
+                            chosen_txt = (
+                                traces_tir[0]["text"]
+                                if len(traces_tir) == 1
+                                else select_verifier_guided_trace(traces_tir, extractor=_extract_numeric_answer)
+                            )
+                            gen_out.append((str(chosen_txt), loops_n * gsm8k_max_new_tokens))
+                elif int(gsm8k_samples) > 1:
                     gen_out = _generate_surprise_guided_eval(
                         model,
                         tokenizer,
@@ -1332,6 +1397,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gsm8k_samples", type=int, default=1, help="Number of traces per GSM8K prompt (>1 uses JEV surprise-guided voting)")
     p.add_argument("--gsm8k_temperature", type=float, default=0.4, help="Sampling temperature for candidate traces when --gsm8k_samples > 1")
     p.add_argument("--verifier_guided_gsm8k", action="store_true", help="Include AST math verification when scoring multi-sample GSM8K traces")
+    p.add_argument("--use_tir", action="store_true", help="Enable <calc>/<python> Tool-Integrated Reasoning during GSM8K generation")
+    p.add_argument("--jev_tree_search", action="store_true", help="Enable step-level JEVSurpriseTreeSearcher during GSM8K evaluation")
+    p.add_argument("--tree_beam_width", type=int, default=4)
+    p.add_argument("--tree_branch_factor", type=int, default=2)
+    p.add_argument("--tree_max_steps", type=int, default=6)
     p.add_argument(
         "--eval_batch_size",
         type=int,
@@ -1519,6 +1589,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         gsm8k_samples=args.gsm8k_samples,
         gsm8k_temperature=args.gsm8k_temperature,
         verifier_guided_gsm8k=bool(args.verifier_guided_gsm8k),
+        use_tir=bool(args.use_tir),
+        jev_tree_search=bool(args.jev_tree_search),
+        tree_beam_width=int(args.tree_beam_width),
+        tree_branch_factor=int(args.tree_branch_factor),
+        tree_max_steps=int(args.tree_max_steps),
         eval_batch_size=args.eval_batch_size,
         dynamic_tokenizer=dyn_tok,
         compress_mode=str(args.compress_mode),

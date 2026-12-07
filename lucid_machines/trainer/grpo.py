@@ -17,6 +17,8 @@ import torch.nn.functional as F
 
 from lucid_machines.runtime.sandbox import PythonSandbox
 from lucid_machines.trainer.evaluation import forward_causal_lm
+from lucid_machines.trainer.tool_reasoning import SafeMathCodeSandbox, execute_closed_tool_tags
+from lucid_machines.trainer.verifier_search import safe_verify_math_trace
 
 
 @dataclass
@@ -166,8 +168,13 @@ def _nums_equal(pred: str, expected: str) -> bool:
     if p_clean == e_clean:
         return True
     try:
-        return math.isclose(float(p_clean), float(e_clean), rel_tol=1e-6, abs_tol=1e-9)
+        if math.isclose(float(p_clean), float(e_clean), rel_tol=1e-6, abs_tol=1e-9):
+            return True
     except ValueError:
+        pass
+    try:
+        return SafeMathCodeSandbox.symbolic_answers_equal(p_clean, e_clean)
+    except Exception:
         return False
 
 
@@ -178,8 +185,16 @@ def verify_rollout(task: VerifiableTask, completion: str, *, sandbox_timeout: in
         ans = _extract_math_answer(completion)
         fmt_ok = ans is not None
         corr_ok = bool(ans is not None and task.expected is not None and _nums_equal(ans, task.expected))
-        reward = (0.2 if fmt_ok else 0.0) + (0.8 if corr_ok else 0.0)
-        return reward, {"format_ok": fmt_ok, "correct": corr_ok, "extracted": ans}
+        tool_credit = 0.0
+        has_eq, eq_score = safe_verify_math_trace(completion)
+        if has_eq and eq_score >= 0.99:
+            tool_credit = 0.1
+        elif "</calc>" in completion or "</python>" in completion:
+            t_info, _ = execute_closed_tool_tags(completion, sandbox_timeout=sandbox_timeout)
+            if t_info is not None and t_info.get("success"):
+                tool_credit = 0.1
+        reward = min(1.0, (0.2 if fmt_ok else 0.0) + (0.8 if corr_ok else 0.0) + (0.0 if corr_ok else tool_credit))
+        return reward, {"format_ok": fmt_ok, "correct": corr_ok, "extracted": ans, "tool_credit": tool_credit}
 
     if cat == "python":
         has_fence = "```" in completion
@@ -213,6 +228,22 @@ def verify_rollout(task: VerifiableTask, completion: str, *, sandbox_timeout: in
             corr_ok = name_ok and keys_ok and vals_ok
         reward = (0.2 if fmt_ok else 0.0) + (0.8 if corr_ok else 0.0)
         return reward, {"format_ok": fmt_ok, "correct": corr_ok, "parsed_tool": payload}
+
+    if cat == "open_book_qa":
+        norm_comp = re.sub(r"\s+", " ", str(completion or "").strip().lower())
+        exp_norm = re.sub(r"\s+", " ", str(task.expected or "").strip().lower())
+        dist_raw = str(task.arg_substrings.get("distractor_answer", "")).strip()
+        dist_norm = re.sub(r"\s+", " ", dist_raw.lower())
+        matched_expected = bool(exp_norm and (norm_comp == exp_norm or re.search(rf"\b{re.escape(exp_norm)}\b", norm_comp)))
+        copied_distractor = bool(dist_norm and (norm_comp == dist_norm or re.search(rf"\b{re.escape(dist_norm)}\b", norm_comp)))
+        reward = 1.0 if matched_expected else 0.0
+        if copied_distractor:
+            reward = max(0.0, reward - 0.5)
+        return reward, {
+            "format_ok": bool(norm_comp),
+            "correct": matched_expected and not copied_distractor,
+            "copied_distractor": copied_distractor,
+        }
 
     raise ValueError(f"Unknown verifiable task category: {task.category!r}")
 

@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""100% Original Self-Play RLVR + Tool-Integrated Reasoning trainer for Junkie v4."""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import random
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from evolve_junkie_v2 import _atomic_torch_save, _atomic_write_json, _export_standard_state_dict  # noqa: E402
+from heal_and_grpo_junkie_v2_1 import _configure_trainable_params, _pack_frozen_experts_nvfp4  # noqa: E402
+
+from lucid_machines.data import load_tokenizer  # noqa: E402
+from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
+from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
+from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
+from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank  # noqa: E402
+from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
+from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
+from lucid_machines.trainer.grpo import VerifiableTask  # noqa: E402
+from lucid_machines.trainer.rlvr_selfplay import (  # noqa: E402
+    ProgrammaticOriginalTaskGenerator,
+    SelfBootstrappingRLVRTrainer,
+)
+
+
+def _load_gsm8k_train_tasks(path: Optional[Path], limit: int) -> list[VerifiableTask]:
+    if path is None or not Path(path).is_file():
+        return []
+    tasks: list[VerifiableTask] = []
+    for idx, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
+        if len(tasks) >= int(limit):
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        obj = json.loads(raw)
+        if str(obj.get("source", "")).startswith("openai/gsm8k"):
+            ans = obj.get("gold_answer")
+            prompt = str(obj.get("prompt") or obj.get("question") or "").strip()
+            if prompt and ans is not None:
+                tasks.append(
+                    VerifiableTask(
+                        task_id=f"gsm8k_train_{idx}",
+                        category="math",
+                        prompt=f"<user>\n{prompt}\nUse <calc>...</calc> if helpful and put your final integer in \\boxed{{...}}.\n</user>\n<assistant>\n",
+                        expected=str(ans),
+                    )
+                )
+    return tasks
+
+
+def main() -> dict[str, Any]:
+    parser = argparse.ArgumentParser(description="Junkie v4 100% Original Self-Play RLVR trainer.")
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--output_dir", type=Path, default=Path("checkpoints/junkie_v4_original"))
+    parser.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    parser.add_argument("--memory_dir", type=Path, default=None)
+    parser.add_argument("--cartridge_bank", type=Path, default=None)
+    parser.add_argument("--memory_alpha", type=float, default=0.12)
+    parser.add_argument("--calm_logit_fusion", action="store_true")
+    parser.add_argument("--gsm8k_train_jsonl", type=Path, default=None, help="Optional train-split-only SFT/math JSONL")
+    parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--num_programmatic_tasks", type=int, default=120)
+    parser.add_argument("--group_size", type=int, default=4)
+    parser.add_argument("--max_new_tokens", type=int, default=96)
+    parser.add_argument("--lr", type=float, default=3.0e-5)
+    parser.add_argument("--kl_coef", type=float, default=0.04)
+    parser.add_argument("--rft_every", type=int, default=4)
+    parser.add_argument("--use_tir", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--max_trainable_plastic_experts", type=int, default=8)
+    parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--use_8bit_base", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if args.device == "auto"
+        else torch.device(args.device)
+    )
+
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if device.type == "cuda":
+        set_turbo_mode(True)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    caps = PrecisionCapabilities.detect(device)
+    load_dtype = torch.bfloat16 if (device.type == "cuda" and caps.bf16_supported) else torch.float32
+    print(
+        f"[Junkie v4 SelfPlay RLVR] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
+        f"bf16={caps.bf16_supported} fp4={caps.fp4_gemm} use_tir={args.use_tir}",
+        flush=True,
+    )
+
+    try:
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    except Exception:
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+
+    model = build_junkie_v2_from_checkpoint(
+        ckpt,
+        device=(torch.device("cpu") if (args.nvfp4_frozen_logic_experts and device.type == "cuda") else device),
+        dtype=load_dtype,
+        low_cpu_mem=True,
+    )
+    del ckpt
+    gc.collect()
+
+    if args.nvfp4_frozen_logic_experts and device.type == "cuda":
+        packed, f_params = _pack_frozen_experts_nvfp4(
+            model, device, max_trainable_plastic=int(args.max_trainable_plastic_experts)
+        )
+        print(f"[NVFP4 Pack] packed={packed} frozen experts ({f_params / 1e6:.1f}M params)", flush=True)
+    model = model.to(device)
+    if hasattr(model, "enable_gradient_checkpointing"):
+        model.enable_gradient_checkpointing(args.grad_ckpt_mode)
+
+    tok = load_tokenizer(args.tokenizer_path)
+    engram_mem = (
+        HashEngramMemory.load(args.memory_dir)
+        if args.memory_dir is not None and (Path(args.memory_dir) / "memory_meta.json").is_file()
+        else None
+    )
+    cart_bank = (
+        DeltaNetCartridgeBank.load(args.cartridge_bank)
+        if args.cartridge_bank is not None and (Path(args.cartridge_bank) / "bank_meta.json").is_file()
+        else None
+    )
+
+    _configure_trainable_params(
+        model,
+        max_plastic_experts=int(args.max_trainable_plastic_experts),
+        freeze_embeddings=bool(args.freeze_embeddings),
+    )
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = CentroidSteerOptimizer(
+        trainable,
+        lr=float(args.lr),
+        weight_decay=0.01,
+        use_muon=True,
+        use_triangular_core=True,
+        surprise_orth_blend=True,
+        use_8bit_base=bool(args.use_8bit_base),
+    )
+
+    gen = ProgrammaticOriginalTaskGenerator(seed=int(args.seed))
+    tasks = gen.generate_mixed_tasks(int(args.num_programmatic_tasks))
+    tasks.extend(_load_gsm8k_train_tasks(args.gsm8k_train_jsonl, limit=max(0, int(args.num_programmatic_tasks) // 3)))
+    random.shuffle(tasks)
+
+    trainer = SelfBootstrappingRLVRTrainer(
+        model=model,
+        optimizer=optimizer,
+        tokenizer=tok,
+        device=device,
+        output_dir=out_dir,
+        memory=engram_mem,
+        cartridge_bank=cart_bank,
+        memory_alpha=float(args.memory_alpha),
+        enable_calm_logit_fusion=bool(args.calm_logit_fusion),
+        group_size=int(args.group_size),
+        max_new_tokens=int(args.max_new_tokens),
+        kl_coef=float(args.kl_coef),
+        rft_every=int(args.rft_every),
+        use_tir=bool(args.use_tir),
+    )
+    summary = trainer.train(int(args.steps), tasks)
+
+    ckpt_payload = {
+        "model": _export_standard_state_dict(model),
+        "config": getattr(model, "config", None).__dict__ if hasattr(model, "config") else {},
+        "stage": "junkie_v4_original_rlvr",
+        "steps": int(args.steps),
+        "verified_traces": int(summary["verified_traces"]),
+    }
+    _atomic_torch_save(ckpt_payload, out_dir / "junkie_v4_final.pt")
+    _atomic_torch_save(ckpt_payload, out_dir / "junkie_v4_best.pt")
+    _atomic_write_json(out_dir / "rlvr_run_summary.json", summary)
+    print(f"[Junkie v4] Saved checkpoint -> {out_dir / 'junkie_v4_best.pt'}", flush=True)
+    return summary
+
+
+if __name__ == "__main__":
+    main()

@@ -349,6 +349,16 @@ class HashEngramMemory:
         self._ep_vals: Optional[np.ndarray] = None  # [N, R] float16
         self._ep_hash_to_idx: dict[str, int] = {}
         self._next_entry_id: int = 1
+        self.semantic_index: Optional[Any] = None
+        self.suffix_memory: Optional[Any] = None
+
+    def attach_semantic_index(self, index: Any) -> None:
+        """Attach an optional NVMeDenseSemanticIndex for multi-million passage lookup."""
+        self.semantic_index = index
+
+    def attach_suffix_memory(self, suffix_mem: Any) -> None:
+        """Attach an optional VariableSuffixMemory for longest-span next-token prediction."""
+        self.suffix_memory = suffix_mem
 
     @staticmethod
     def _next_pow2(n: int) -> int:
@@ -1299,6 +1309,13 @@ class HashEngramMemory:
             or self._flat_next_tok is None
             or T_out == 0
         ):
+            if T_out > 0 and self.suffix_memory is not None and hasattr(self.suffix_memory, "lookup_longest_match"):
+                return self.suffix_memory.lookup_longest_match(
+                    input_ids,
+                    vocab_size,
+                    start_pos=start,
+                    canonical_map=self._canonical_map,
+                )
             return (
                 torch.full((B, T_out, 1), -1, dtype=torch.long, device=dev),
                 torch.zeros((B, T_out, 1), dtype=torch.float32, device=dev),
@@ -1385,6 +1402,13 @@ class HashEngramMemory:
                 cand_w_chunks.append(w_pad)
 
         if not cand_id_chunks:
+            if self.suffix_memory is not None and hasattr(self.suffix_memory, "lookup_longest_match"):
+                return self.suffix_memory.lookup_longest_match(
+                    input_ids,
+                    vocab_size,
+                    start_pos=start,
+                    canonical_map=self._canonical_map,
+                )
             return (
                 torch.full((B, T_out, 1), -1, dtype=torch.long, device=dev),
                 torch.zeros((B, T_out, 1), dtype=torch.float32, device=dev),
@@ -1396,6 +1420,29 @@ class HashEngramMemory:
         w_sum = all_w.sum(dim=-1, keepdim=True).clamp_min(1e-8)
         probs = torch.where(all_w.sum(dim=-1, keepdim=True) > 0, all_w / w_sum, 0.0)
         conf = slot_conf_acc[:, start:].clamp(0.0, 1.0)
+        if self.suffix_memory is not None and hasattr(self.suffix_memory, "lookup_longest_match"):
+            s_ids, s_probs, s_conf = self.suffix_memory.lookup_longest_match(
+                input_ids,
+                vocab_size,
+                start_pos=start,
+                canonical_map=self._canonical_map,
+            )
+            k_f = int(all_ids.size(-1))
+            k_s = int(s_ids.size(-1))
+            if k_s < k_f:
+                pad_i = torch.full((B, T_out, k_f - k_s), -1, dtype=s_ids.dtype, device=dev)
+                pad_p = torch.zeros((B, T_out, k_f - k_s), dtype=s_probs.dtype, device=dev)
+                s_ids = torch.cat([s_ids, pad_i], dim=-1)
+                s_probs = torch.cat([s_probs, pad_p], dim=-1)
+            elif k_f < k_s:
+                pad_i = torch.full((B, T_out, k_s - k_f), -1, dtype=all_ids.dtype, device=dev)
+                pad_p = torch.zeros((B, T_out, k_s - k_f), dtype=probs.dtype, device=dev)
+                all_ids = torch.cat([all_ids, pad_i], dim=-1)
+                probs = torch.cat([probs, pad_p], dim=-1)
+            prefer_suffix = s_conf > conf
+            all_ids = torch.where(prefer_suffix.unsqueeze(-1), s_ids, all_ids)
+            probs = torch.where(prefer_suffix.unsqueeze(-1), s_probs, probs)
+            conf = torch.maximum(conf, s_conf)
         return all_ids, probs, conf
 
     @torch.no_grad()
@@ -1411,7 +1458,20 @@ class HashEngramMemory:
         dev = query_hidden.device
         out_dtype = query_hidden.dtype
         k_req = max(1, int(top_k))
+        sem_lat: Optional[torch.Tensor] = None
+        sem_msk: Optional[torch.Tensor] = None
+        sem_hits: list[dict[str, Any]] = []
+        if self.semantic_index is not None and hasattr(self.semantic_index, "retrieve_episodic_slots"):
+            sem_lat, sem_msk, sem_hits = self.semantic_index.retrieve_episodic_slots(
+                query_hidden,
+                self.basis,
+                top_k=k_req,
+                min_similarity=min_similarity,
+            )
+
         if not self._episodic or self._ep_keys is None or self._ep_vals is None:
+            if sem_lat is not None and sem_msk is not None:
+                return sem_lat, sem_msk, sem_hits
             return (
                 torch.zeros((B, k_req, D), device=dev, dtype=out_dtype),
                 torch.zeros((B, k_req), device=dev, dtype=torch.bool),
@@ -1443,6 +1503,10 @@ class HashEngramMemory:
                 pad_m = torch.zeros((B, k_req - k_eff), device=dev, dtype=torch.bool)
                 decompressed = torch.cat([decompressed, pad_l], dim=1)
                 mask_eff = torch.cat([mask_eff, pad_m], dim=1)
+            if sem_lat is not None and sem_msk is not None:
+                fill_mask = (~mask_eff) & sem_msk
+                decompressed = torch.where(fill_mask.unsqueeze(-1), sem_lat, decompressed)
+                mask_eff = mask_eff | sem_msk
             if torch.is_grad_enabled():
                 return decompressed, mask_eff, []
             hit_summaries: list[dict[str, Any]] = []
@@ -1476,6 +1540,11 @@ class HashEngramMemory:
                     rec = self._episodic[i]
                     rec.recall_count += 1
                     hit_summaries.append({"batch_idx": b, "entry_id": rec.entry_id, "similarity": round(float(row_sims[i]), 4)})
+        if sem_lat is not None and sem_msk is not None:
+            fill_mask = (~out_mask) & sem_msk
+            out_latents = torch.where(fill_mask.unsqueeze(-1), sem_lat, out_latents)
+            out_mask = out_mask | sem_msk
+            hit_summaries.extend(sem_hits)
         return out_latents, out_mask, hit_summaries
 
     def retrieve_episodic_residual(
@@ -1858,13 +1927,24 @@ class HashEngramMemory:
         if cmap_path.is_file():
             mem.set_canonical_token_map(np.load(cmap_path, allow_pickle=False))
 
+        sem_dir = root / "semantic_index"
+        if (sem_dir / "index_meta.json").is_file():
+            from .semantic_memory import NVMeDenseSemanticIndex
+
+            mem.semantic_index = NVMeDenseSemanticIndex.load(sem_dir)
+        suf_dir = root / "suffix_memory"
+        if (suf_dir / "suffix_meta.json").is_file():
+            from .semantic_memory import VariableSuffixMemory
+
+            mem.suffix_memory = VariableSuffixMemory.load(suf_dir)
+
         return mem
 
     def stats(self) -> dict[str, Any]:
         has_flat = self._flat_keys is not None
         table_sz = int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0
         active_slots = int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0
-        return {
+        out: dict[str, Any] = {
             "hidden_dim": self.hidden_dim,
             "rank": self.rank,
             "ngram_sizes": list(self.ngram_sizes),
@@ -1880,6 +1960,11 @@ class HashEngramMemory:
             "verified_episodic": sum(1 for r in self._episodic if r.verified),
             "total_recalls": sum(r.recall_count for r in self._episodic),
         }
+        if self.semantic_index is not None:
+            out["semantic_index_entries"] = len(self.semantic_index)
+        if self.suffix_memory is not None:
+            out["suffix_memory_entries"] = len(self.suffix_memory)
+        return out
 
     def close(self) -> None:
         """Clear cached GPU flat-table handles cleanly."""
