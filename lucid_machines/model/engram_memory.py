@@ -1097,9 +1097,14 @@ class HashEngramMemory:
                 )
             pos = end
 
-        flat_vecs_cpu = (
-            fvs_gpu / fc_gpu.clamp(min=1, max=int(max_count)).unsqueeze(-1).float()
-        ).to(torch.float16).cpu().numpy()
+        flat_vecs_cpu = np.empty((pow2_sz, self.rank), dtype=np.float16)
+        row_step = 1_048_576
+        max_c_int = int(max_count)
+        for r0 in range(0, pow2_sz, row_step):
+            r1 = min(pow2_sz, r0 + row_step)
+            denom = fc_gpu[r0:r1].clamp(min=1, max=max_c_int).unsqueeze(-1).float()
+            fvs_gpu[r0:r1].div_(denom)
+            flat_vecs_cpu[r0:r1] = fvs_gpu[r0:r1].to(torch.float16).cpu().numpy()
         self._flat_keys = fk_gpu.cpu().numpy()
         self._flat_vecs = flat_vecs_cpu
         self._flat_counts = fc_gpu.cpu().numpy()
@@ -1107,6 +1112,13 @@ class HashEngramMemory:
         if ftk_ids_gpu is not None and ftk_cnts_gpu is not None:
             self._flat_topk_ids = ftk_ids_gpu.cpu().numpy()
             self._flat_topk_counts = ftk_cnts_gpu.clamp(0, 65535).cpu().numpy().astype(np.uint16)
+        del fk_gpu, fc_gpu, fnt_gpu, fvs_gpu, e_proj
+        if ftk_ids_gpu is not None:
+            del ftk_ids_gpu
+        if ftk_cnts_gpu is not None:
+            del ftk_cnts_gpu
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
         self._invalidate_gpu_cache()
 
         active_slots = int((self._flat_keys != 0).sum())
