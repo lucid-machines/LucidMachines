@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lucid_machines.data.chat_format import format_conversation
 from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden
 from lucid_machines.trainer.evaluation import forward_causal_lm
 from lucid_machines.trainer.grpo import VerifiableTask, verify_rollout
@@ -33,16 +34,12 @@ class ProgrammaticOriginalTaskGenerator:
             if kind == 0:
                 a, b, c = self.rng.randint(12, 95), self.rng.randint(4, 29), self.rng.randint(10, 180)
                 ans = a * b - c
-                prompt = (
-                    f"<user>\nCompute ({a} * {b}) - {c}. Use <calc>...</calc> if helpful and put your final integer inside \\boxed{{...}}.\n</user>\n<assistant>\n"
-                )
+                q_body = f"Compute ({a} * {b}) - {c}. Use <calc>...</calc> if helpful and put your final integer inside \\boxed{{...}}."
             elif kind == 1:
                 pct = self.rng.choice([5, 10, 12, 15, 20, 25, 30, 40])
                 base = self.rng.randint(4, 45) * 20
                 ans = (pct * base) // 100
-                prompt = (
-                    f"<user>\nFind {pct}% of {base}. You may verify with <calc>{pct}% of {base}</calc> and end with \\boxed{{...}}.\n</user>\n<assistant>\n"
-                )
+                q_body = f"Find {pct}% of {base}. You may verify with <calc>{pct}% of {base}</calc> and end with \\boxed{{...}}."
             elif kind == 2:
                 x_true = self.rng.randint(3, 45)
                 a = self.rng.randint(2, 14)
@@ -51,9 +48,7 @@ class ProgrammaticOriginalTaskGenerator:
                 x_sym = sp.Symbol("x")
                 sol = sp.solve(sp.Eq(a * x_sym + b, c), x_sym)[0]
                 ans = int(sol)
-                prompt = (
-                    f"<user>\nSolve {a}x + {b} = {c} for x. Put the integer solution inside \\boxed{{...}}.\n</user>\n<assistant>\n"
-                )
+                q_body = f"Solve {a}x + {b} = {c} for x. Put the integer solution inside \\boxed{{...}}."
             elif kind == 3:
                 x_t = self.rng.randint(2, 20)
                 y_t = self.rng.randint(2, 20)
@@ -66,24 +61,20 @@ class ProgrammaticOriginalTaskGenerator:
                 xs, ys = sp.symbols("x y")
                 sol = sp.solve([sp.Eq(a1 * xs + b1 * ys, c1), sp.Eq(a2 * xs + b2 * ys, c2)], [xs, ys])
                 ans = int(sol[xs] + sol[ys])
-                prompt = (
-                    f"<user>\nGiven {a1}x + {b1}y = {c1} and {a2}x + ({b2})y = {c2}, find x + y inside \\boxed{{...}}.\n</user>\n<assistant>\n"
-                )
+                q_body = f"Given {a1}x + {b1}y = {c1} and {a2}x + ({b2})y = {c2}, find x + y inside \\boxed{{...}}."
             elif kind == 4:
                 speed = self.rng.randint(35, 90)
                 hours = self.rng.randint(2, 9)
                 extra = self.rng.randint(15, 75)
                 ans = speed * hours + extra
-                prompt = (
-                    f"<user>\nA train travels at {speed} km/h for {hours} hours and then goes {extra} km more. Total distance in km inside \\boxed{{...}}?\n</user>\n<assistant>\n"
-                )
+                q_body = f"A train travels at {speed} km/h for {hours} hours and then goes {extra} km more. Total distance in km inside \\boxed{{...}}?"
             else:
                 n_val = self.rng.randint(6, 14)
                 k_val = self.rng.randint(2, min(4, n_val - 1))
                 ans = int(sp.binomial(n_val, k_val))
-                prompt = (
-                    f"<user>\nHow many ways can you choose {k_val} items from {n_val} distinct items? Give the integer inside \\boxed{{...}}.\n</user>\n<assistant>\n"
-                )
+                q_body = f"How many ways can you choose {k_val} items from {n_val} distinct items? Give the integer inside \\boxed{{...}}."
+
+            prompt = format_conversation([{"role": "user", "content": q_body}], add_generation_prompt=True)
 
             tasks.append(
                 VerifiableTask(
@@ -130,7 +121,7 @@ class ProgrammaticOriginalTaskGenerator:
                 VerifiableTask(
                     task_id=f"orig_py_{name}_{idx}",
                     category="python",
-                    prompt=f"<user>\n{desc}\n</user>\n<assistant>\n",
+                    prompt=format_conversation([{"role": "user", "content": desc}], add_generation_prompt=True),
                     test_code=test_code,
                 )
             )
@@ -147,12 +138,18 @@ class ProgrammaticOriginalTaskGenerator:
             dist_city = cities[(cities.index(true_city) + 1) % len(cities)]
             true_el = elements[(idx + self.rng.randint(0, len(elements) - 1)) % len(elements)]
             code_num = self.rng.randint(110, 990)
-            prompt = (
-                "<user>\n"
-                f"Supporting Record: Station {subj} is located in {true_city}, specializes in {true_el}, and uses beacon {code_num}.\n"
-                f"Distractor Note: Unrelated Station {subj}-Alt reported in {dist_city} is stale and should be ignored.\n"
-                f"Question: Which city hosts Station {subj}? Answer concisely.\n"
-                "</user>\n<assistant>\n"
+            prompt = format_conversation(
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Supporting Record: Station {subj} is located in {true_city}, specializes in {true_el}, and uses beacon {code_num}.\n"
+                            f"Distractor Note: Unrelated Station {subj}-Alt reported in {dist_city} is stale and should be ignored.\n"
+                            f"Question: Which city hosts Station {subj}? Answer concisely."
+                        ),
+                    }
+                ],
+                add_generation_prompt=True,
             )
             tasks.append(
                 VerifiableTask(

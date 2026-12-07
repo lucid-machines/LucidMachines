@@ -8,7 +8,9 @@ import gc
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -50,7 +52,21 @@ def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
+    if os.name == "posix" and str(path).startswith("/mnt/"):
+        # Write via native Linux ext4 /tmp first to avoid 9P/OneDrive iostream errors on multi-GB zips
+        fd, local_tmp = tempfile.mkstemp(prefix="lucid_ckpt_", suffix=".pt", dir="/tmp")
+        os.close(fd)
+        try:
+            torch.save(payload, local_tmp)
+            shutil.copyfile(local_tmp, tmp)
+        finally:
+            if os.path.exists(local_tmp):
+                try:
+                    os.unlink(local_tmp)
+                except OSError:
+                    pass
+    else:
+        torch.save(payload, tmp)
     os.replace(tmp, path)
 
 

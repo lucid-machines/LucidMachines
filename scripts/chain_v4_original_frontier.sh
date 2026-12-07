@@ -15,11 +15,13 @@ V3_CKPT="${V3_DIR}/healed_best.pt"
 V3_MEM="${V3_DIR}/memory_pack_v3"
 V3_BANK="${V3_DIR}/cartridge_bank_v3"
 SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
+CHAT_JSONL="data/junkie_v4_chat/human_chat_sft_train.jsonl"
+V4_CHAT_DIR="checkpoints/junkie_v4_chat"
 V4_DIR="checkpoints/junkie_v4_original"
 STATUS_JSON="${V4_DIR}/v4_chain_status.json"
 LOG_FILE="${V4_DIR}/v4_chain.log"
 CURRENT_STAGE="init"
-mkdir -p "$V4_DIR" benchmarks release
+mkdir -p "$V4_CHAT_DIR" "$V4_DIR" benchmarks release
 
 log() {
     printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" | tee -a "$LOG_FILE"
@@ -76,13 +78,43 @@ if [ ! -f "${V3_MEM}/semantic_index/index_meta.json" ]; then
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14b: 100% Original Self-Play RLVR + Tool-Integrated Reasoning
-CURRENT_STAGE="stage_14b_selfplay_rlvr"
+# Stage 14b (1/2): Build 100% Human-Authored + Programmatic Multi-Turn Chat & Instruction Corpus
+CURRENT_STAGE="stage_14b_chat_sft"
+if [ ! -f "$CHAT_JSONL" ]; then
+    log "Stage 14b (1/2): Building human-authored multi-turn chat & instruction corpus -> ${CHAT_JSONL}"
+    write_status "$CURRENT_STAGE" "running" "Building human-authored chat & instruction corpus (zero LLM distillation)"
+    CUDA_VISIBLE_DEVICES='' python3 -u scripts/build_human_chat_sft.py 2>&1 | tee -a "$LOG_FILE"
+fi
+
+# Stage 14b (2/2): Multi-Turn Assistant-Only Chat & Instruction SFT
+if [ ! -f "${V4_CHAT_DIR}/junkie_v4_chat_best.pt" ]; then
+    log "Stage 14b (2/2): Training multi-turn Assistant-Only Chat & Instruction SFT -> ${V4_CHAT_DIR}"
+    write_status "$CURRENT_STAGE" "running" "Multi-turn assistant-only Chat & Instruction SFT (400 steps)"
+    python3 -u scripts/train_junkie_v4_chat_sft.py \
+        --checkpoint "$V3_CKPT" \
+        --output_dir "$V4_CHAT_DIR" \
+        --tokenizer_path triune_tokenizer.json \
+        --chat_jsonl "$CHAT_JSONL" \
+        --reasoning_jsonl "$SFT_JSONL" \
+        --reasoning_ratio 0.25 \
+        --memory_dir "$V3_MEM" \
+        --cartridge_bank "$V3_BANK" \
+        --calm_logit_fusion \
+        --steps 400 \
+        --eval_every 100 \
+        --batch_size 2 \
+        --grad_accum 2 \
+        --grad_ckpt_mode full \
+        --device cuda 2>&1 | tee -a "$LOG_FILE"
+fi
+
+# Stage 14c: 100% Original Self-Play RLVR + Tool-Integrated Reasoning (starting from Chat-tuned checkpoint)
+CURRENT_STAGE="stage_14c_selfplay_rlvr"
 if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
-    log "Stage 14b: Running 100% Original Self-Play RLVR + TIR (${V4_DIR})"
+    log "Stage 14c: Running 100% Original Self-Play RLVR + TIR (${V4_DIR})"
     write_status "$CURRENT_STAGE" "running" "Self-Play RLVR + TIR across programmatic tasks and GSM8K train split"
     python3 -u scripts/train_junkie_v4_rlvr.py \
-        --checkpoint "$V3_CKPT" \
+        --checkpoint "${V4_CHAT_DIR}/junkie_v4_chat_best.pt" \
         --output_dir "$V4_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --memory_dir "$V3_MEM" \
@@ -96,10 +128,10 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14c (1/2): Evaluate 7 MC Benchmarks across all 3 loop/CALM modes
-CURRENT_STAGE="stage_14c_eval"
+# Stage 14d (1/2): Evaluate 7 MC Benchmarks across all 3 loop/CALM modes
+CURRENT_STAGE="stage_14d_eval"
 if [ ! -f "benchmarks/junkie_v4_original_mc.json" ]; then
-    log "Stage 14c (1/2): Evaluating Junkie v4 Original on 7 MC benchmarks"
+    log "Stage 14d (1/2): Evaluating Junkie v4 Original on 7 MC benchmarks"
     write_status "$CURRENT_STAGE" "running" "Evaluating Junkie v4 Original across 7 MC tasks (n=150)"
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V4_DIR}/junkie_v4_best.pt" \
@@ -117,9 +149,9 @@ if [ ! -f "benchmarks/junkie_v4_original_mc.json" ]; then
         --output_json benchmarks/junkie_v4_original_mc.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14c (2/2): Evaluate GSM8K with TIR + Step-Level JEV Tree Search + Symbolic Verifier
+# Stage 14d (2/2): Evaluate GSM8K with TIR + Step-Level JEV Tree Search + Symbolic Verifier
 if [ ! -f "benchmarks/junkie_v4_original_gsm8k.json" ]; then
-    log "Stage 14c (2/2): Evaluating Junkie v4 Original on GSM8K with TIR + JEV Tree Search"
+    log "Stage 14d (2/2): Evaluating Junkie v4 Original on GSM8K with TIR + JEV Tree Search"
     write_status "$CURRENT_STAGE" "running" "Evaluating Junkie v4 Original GSM8K (TIR + JEV Tree Search, n=150)"
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V4_DIR}/junkie_v4_best.pt" \
@@ -143,10 +175,10 @@ if [ ! -f "benchmarks/junkie_v4_original_gsm8k.json" ]; then
         --output_json benchmarks/junkie_v4_original_gsm8k.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14d: Export standalone HF package + offline verification
-CURRENT_STAGE="stage_14d_hf_export"
+# Stage 14e: Export standalone HF package + offline verification
+CURRENT_STAGE="stage_14e_hf_export"
 if [ ! -f "release/hf_junkie_v4_original/README.md" ]; then
-    log "Stage 14d: Exporting Junkie v4 Original HF package"
+    log "Stage 14e: Exporting Junkie v4 Original HF package"
     write_status "$CURRENT_STAGE" "running" "Exporting standalone HF bundle to release/hf_junkie_v4_original"
     python3 -u scripts/export_junkie_hf.py \
         --checkpoint "${V4_DIR}/junkie_v4_best.pt" \

@@ -23,6 +23,7 @@ from evolve_junkie_v2 import _atomic_torch_save, _atomic_write_json, _export_sta
 from heal_and_grpo_junkie_v2_1 import _configure_trainable_params, _pack_frozen_experts_nvfp4  # noqa: E402
 
 from lucid_machines.data import load_tokenizer  # noqa: E402
+from lucid_machines.data.chat_format import format_conversation  # noqa: E402
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
@@ -55,7 +56,15 @@ def _load_gsm8k_train_tasks(path: Optional[Path], limit: int) -> list[Verifiable
                     VerifiableTask(
                         task_id=f"gsm8k_train_{idx}",
                         category="math",
-                        prompt=f"<user>\n{prompt}\nUse <calc>...</calc> if helpful and put your final integer in \\boxed{{...}}.\n</user>\n<assistant>\n",
+                        prompt=format_conversation(
+                            [
+                                {
+                                    "role": "user",
+                                    "content": f"{prompt}\nUse <calc>...</calc> if helpful and put your final integer in \\boxed{{...}}.",
+                                }
+                            ],
+                            add_generation_prompt=True,
+                        ),
                         expected=str(ans),
                     )
                 )
@@ -187,8 +196,8 @@ def main() -> dict[str, Any]:
     summary = trainer.train(int(args.steps), tasks)
 
     ckpt_payload = {
-        "model": _export_standard_state_dict(model),
-        "config": getattr(model, "config", None).__dict__ if hasattr(model, "config") else {},
+        "model_state_dict": _export_standard_state_dict(model),
+        "model_config": dict(model.config.__dict__),
         "stage": "junkie_v4_original_rlvr",
         "steps": int(args.steps),
         "verified_traces": int(summary["verified_traces"]),
