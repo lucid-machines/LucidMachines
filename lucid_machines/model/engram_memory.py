@@ -28,6 +28,7 @@ from lucid_machines.kernels.fast_engram_hash import (
     compute_ngram_hashes,
     fast_engram_ingest_chunk,
     fast_engram_lookup_batch,
+    fast_engram_update_topk_chunk,
 )
 
 
@@ -1001,80 +1002,6 @@ class HashEngramMemory:
             upd = float(alpha) * weight.to(dtype=h_sel.dtype) * decompressed
         return _clamp_delta(upd, h_sel, max_rel_norm=float(alpha))
 
-    def _update_flat_topk_chunk(
-        self,
-        chunk_keys_np: np.ndarray,
-        chunk_toks_np: np.ndarray,
-        *,
-        vocab_size: int,
-        max_probes: int = 4,
-    ) -> None:
-        if (
-            self._flat_keys is None
-            or self._flat_topk_ids is None
-            or self._flat_topk_counts is None
-            or self.flat_topk <= 0
-        ):
-            return
-        table_mask = int(self._flat_keys.shape[0]) - 1
-        n_tok = int(chunk_toks_np.shape[0])
-        k_width = int(self.flat_topk)
-        tk_ids = self._flat_topk_ids
-        tk_cnts = self._flat_topk_counts
-
-        for n in self.ngram_sizes:
-            n_int = int(n)
-            if n_tok <= n_int:
-                continue
-            n_items = n_tok - n_int
-            key_t = torch.from_numpy(chunk_keys_np[: n_tok - 1].astype(np.int64, copy=False))
-            hashes = compute_ngram_hashes(key_t, n_int).numpy()
-            next_toks = chunk_toks_np[n_int : n_int + n_items].astype(np.int32, copy=False)
-
-            matched = np.zeros((n_items,), dtype=bool)
-            slots_out = np.zeros((n_items,), dtype=np.int64)
-            for probe in range(max(1, int(max_probes))):
-                rem = np.flatnonzero(~matched)
-                if rem.size == 0:
-                    break
-                cand = (hashes[rem] + probe) & table_mask
-                hit = self._flat_keys[cand] == hashes[rem]
-                if hit.any():
-                    h_idx = rem[hit]
-                    slots_out[h_idx] = cand[hit]
-                    matched[h_idx] = True
-
-            valid = np.flatnonzero(matched & (next_toks >= 0) & (next_toks < vocab_size))
-            for idx in valid.tolist():
-                sl = int(slots_out[idx])
-                nt = int(next_toks[idx])
-                row_i = tk_ids[sl]
-                row_c = tk_cnts[sl]
-                hit_pos = -1
-                empty_pos = -1
-                min_pos = 0
-                min_val = int(row_c[0])
-                for j in range(k_width):
-                    cur_id = int(row_i[j])
-                    cur_c = int(row_c[j])
-                    if cur_id == nt:
-                        hit_pos = j
-                        break
-                    if cur_id < 0 and empty_pos < 0:
-                        empty_pos = j
-                    if cur_c < min_val:
-                        min_val = cur_c
-                        min_pos = j
-                if hit_pos >= 0:
-                    if int(row_c[hit_pos]) < 65535:
-                        row_c[hit_pos] = int(row_c[hit_pos]) + 1
-                elif empty_pos >= 0:
-                    row_i[empty_pos] = nt
-                    row_c[empty_pos] = 1
-                elif min_val <= 2:
-                    row_i[min_pos] = nt
-                    row_c[min_pos] = 1
-
     @torch.no_grad()
     def ingest_tokens_fast_engram(
         self,
@@ -1116,6 +1043,13 @@ class HashEngramMemory:
             * fc_gpu.clamp(min=0, max=int(max_count)).unsqueeze(-1).float()
         ).contiguous()
 
+        want_topk = (int(store_topk_next) > 0 or (self._flat_topk_ids is not None and self.flat_topk > 0))
+        ftk_ids_gpu: Optional[torch.Tensor] = None
+        ftk_cnts_gpu: Optional[torch.Tensor] = None
+        if want_topk and self._flat_topk_ids is not None and self._flat_topk_counts is not None:
+            ftk_ids_gpu = torch.from_numpy(self._flat_topk_ids).to(dev, dtype=torch.int32).contiguous()
+            ftk_cnts_gpu = torch.from_numpy(self._flat_topk_counts.astype(np.int32)).to(dev, dtype=torch.int32).contiguous()
+
         is_t = torch.is_tensor(token_ids_or_memmap)
         is_np = isinstance(token_ids_or_memmap, np.ndarray)
         total_len = int(token_ids_or_memmap.numel()) if is_t else int(len(token_ids_or_memmap))
@@ -1138,6 +1072,7 @@ class HashEngramMemory:
                 chunk_np = np.asarray(token_ids_or_memmap[slice_start:end], dtype=np.int32)
                 chunk_dev = torch.from_numpy(chunk_np).to(dev)
 
+            key_chunk_dev = self._canonicalize_tensor(chunk_dev) if self._canonical_map is not None else None
             res = fast_engram_ingest_chunk(
                 chunk_dev,
                 e_proj,
@@ -1145,11 +1080,21 @@ class HashEngramMemory:
                 fvs_gpu,
                 fc_gpu,
                 fnt_gpu,
-                key_tokens=self._canonicalize_tensor(chunk_dev) if self._canonical_map is not None else None,
+                key_tokens=key_chunk_dev,
                 ngram_sizes=self.ngram_sizes,
                 max_count=max_count,
             )
             backend_used = str(res.get("backend", backend_used))
+            if ftk_ids_gpu is not None and ftk_cnts_gpu is not None:
+                fast_engram_update_topk_chunk(
+                    chunk_dev,
+                    fk_gpu,
+                    ftk_ids_gpu,
+                    ftk_cnts_gpu,
+                    key_tokens=key_chunk_dev,
+                    vocab_size=int(e_proj.size(0)),
+                    ngram_sizes=self.ngram_sizes,
+                )
             pos = end
 
         flat_vecs_cpu = (
@@ -1159,27 +1104,10 @@ class HashEngramMemory:
         self._flat_vecs = flat_vecs_cpu
         self._flat_counts = fc_gpu.cpu().numpy()
         self._flat_next_tok = fnt_gpu.cpu().numpy()
+        if ftk_ids_gpu is not None and ftk_cnts_gpu is not None:
+            self._flat_topk_ids = ftk_ids_gpu.cpu().numpy()
+            self._flat_topk_counts = ftk_cnts_gpu.clamp(0, 65535).cpu().numpy().astype(np.uint16)
         self._invalidate_gpu_cache()
-
-        if int(store_topk_next) > 0 or (self._flat_topk_ids is not None and self.flat_topk > 0):
-            vocab_sz = int(e_proj.size(0))
-            pos_tk = 0
-            tk_step = min(step, 524_288)
-            while pos_tk < total_len:
-                end_tk = min(total_len, pos_tk + tk_step)
-                s0 = max(0, pos_tk - overlap) if pos_tk > 0 else 0
-                if is_t:
-                    raw_np = token_ids_or_memmap.reshape(-1)[s0:end_tk].cpu().numpy().astype(np.int32, copy=False)
-                else:
-                    raw_np = np.asarray(token_ids_or_memmap[s0:end_tk], dtype=np.int32)
-                if self._canonical_map is not None:
-                    cmap = self._canonical_map
-                    valid_k = (raw_np >= 0) & (raw_np < int(cmap.shape[0]))
-                    key_np = np.where(valid_k, cmap[np.where(valid_k, raw_np, 0)], raw_np)
-                else:
-                    key_np = raw_np
-                self._update_flat_topk_chunk(key_np, raw_np, vocab_size=vocab_sz)
-                pos_tk = end_tk
 
         active_slots = int((self._flat_keys != 0).sum())
         comp_stats: Optional[dict[str, Any]] = None

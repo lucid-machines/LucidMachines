@@ -156,6 +156,67 @@ if is_triton_available():
         prev_c = tl.load(hit_counts_ptr + pos_idx, mask=hit, other=0)
         tl.store(hit_counts_ptr + pos_idx, prev_c + 1, mask=hit)
 
+    @triton.jit
+    def _triton_fused_engram_topk_kernel(
+        key_tokens_ptr,
+        tokens_ptr,
+        flat_keys_ptr,
+        flat_topk_ids_ptr,
+        flat_topk_counts_ptr,
+        n_items,
+        table_mask,
+        vocab_size,
+        stride_tk,
+        NGRAM: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        MAX_PROBES: tl.constexpr,
+        TOPK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        t_off = pid * BLOCK_T + tl.arange(0, BLOCK_T)
+        active = t_off < n_items
+
+        h = tl.full([BLOCK_T], NGRAM, dtype=tl.int64) * _GOLDEN_TL + _GOLDEN_TL
+        for k in tl.static_range(NGRAM):
+            tok_k = tl.load(key_tokens_ptr + t_off + k, mask=active, other=0).to(tl.int64)
+            h = h ^ ((tok_k + _GOLDEN_TL) * _MIX_C1_TL)
+            h = h ^ ((h >> 30) & _MASK34_TL)
+            h = h * _MIX_C1_TL
+        h = h ^ ((h >> 27) & _MASK37_TL)
+        h = h * _MIX_C2_TL
+        h = h ^ ((h >> 31) & _MASK33_TL)
+        keys = tl.where(h == 0, 1, h)
+
+        found = tl.zeros([BLOCK_T], dtype=tl.int1)
+        best_slot = tl.zeros([BLOCK_T], dtype=tl.int64)
+        for probe in tl.static_range(MAX_PROBES):
+            need = active & (~found)
+            slot = tl.where(need, (keys + probe) & table_mask, 0)
+            stored = tl.load(flat_keys_ptr + slot, mask=need, other=0)
+            is_match = need & (stored == keys)
+            best_slot = tl.where(is_match, slot, best_slot)
+            found = found | is_match
+
+        next_tok = tl.load(tokens_ptr + t_off + NGRAM, mask=found, other=-1).to(tl.int32)
+        active_tok = found & (next_tok >= 0) & (next_tok < vocab_size)
+        done = tl.zeros([BLOCK_T], dtype=tl.int1)
+        neg_one = tl.full([BLOCK_T], -1, dtype=tl.int32)
+        never_val = tl.full([BLOCK_T], -999, dtype=tl.int32)
+
+        for j in tl.static_range(TOPK):
+            need_j = active_tok & (~done)
+            ptr_j = flat_topk_ids_ptr + best_slot * stride_tk + j
+            cur_j = tl.load(ptr_j, mask=need_j, other=-999)
+            matched_j = need_j & (cur_j == next_tok)
+            try_claim = need_j & (cur_j == -1)
+            cmp_v = tl.where(try_claim, neg_one, never_val)
+            new_v = tl.where(try_claim, next_tok, never_val)
+            prev_j = tl.atomic_cas(ptr_j, cmp_v, new_v, sem="relaxed")
+            claimed_j = try_claim & ((prev_j == -1) | (prev_j == next_tok))
+            hit_j = matched_j | claimed_j
+            tl.atomic_add(flat_topk_counts_ptr + best_slot * stride_tk + j, 1, mask=hit_j, sem="relaxed")
+            done = done | hit_j
+
 
 def _next_power_of_two(n: int) -> int:
     val = 1
@@ -469,6 +530,150 @@ def fast_engram_lookup_batch(
         input_ids,
         flat_keys,
         flat_vecs,
+        ngram_sizes=ngram_sizes,
+        max_probes=max_probes,
+    )
+
+
+def _torch_engram_topk_fallback(
+    tokens: torch.Tensor,
+    flat_keys: torch.Tensor,
+    flat_topk_ids: torch.Tensor,
+    flat_topk_counts: torch.Tensor,
+    *,
+    key_tokens: torch.Tensor | None = None,
+    vocab_size: int,
+    ngram_sizes: Sequence[int] = (2, 3),
+    max_probes: int = 4,
+) -> dict[str, object]:
+    """PyTorch fallback updating top-K next-token IDs & counts on CPU or CUDA."""
+    table_mask = int(flat_keys.size(0)) - 1
+    n_tok = int(tokens.numel())
+    k_src = tokens if key_tokens is None else key_tokens.reshape(-1)
+    k_width = int(flat_topk_ids.size(1))
+    fk_cpu = flat_keys.detach().cpu().numpy()
+    tok_cpu = tokens.detach().cpu().numpy()
+    tk_ids_cpu = flat_topk_ids.detach().cpu().numpy()
+    tk_cnts_cpu = flat_topk_counts.detach().cpu().numpy()
+
+    updated = 0
+    for n in ngram_sizes:
+        n_int = int(n)
+        if n_tok <= n_int:
+            continue
+        n_items = n_tok - n_int
+        hashes = compute_ngram_hashes(k_src[: n_tok - 1].detach().cpu(), n_int).numpy()
+        next_toks = tok_cpu[n_int : n_int + n_items]
+        matched = fk_cpu[(hashes + 0) & table_mask] == hashes
+        slots = (hashes + 0) & table_mask
+        for probe in range(1, max(1, int(max_probes))):
+            rem = (~matched).nonzero()[0]
+            if rem.size == 0:
+                break
+            cand = (hashes[rem] + probe) & table_mask
+            hit = fk_cpu[cand] == hashes[rem]
+            if hit.any():
+                h_idx = rem[hit]
+                slots[h_idx] = cand[hit]
+                matched[h_idx] = True
+
+        valid_idx = (matched & (next_toks >= 0) & (next_toks < int(vocab_size))).nonzero()[0]
+        for idx in valid_idx.tolist():
+            sl = int(slots[idx])
+            nt = int(next_toks[idx])
+            row_i = tk_ids_cpu[sl]
+            row_c = tk_cnts_cpu[sl]
+            hit_pos = -1
+            empty_pos = -1
+            for j in range(k_width):
+                cur_id = int(row_i[j])
+                if cur_id == nt:
+                    hit_pos = j
+                    break
+                if cur_id < 0 and empty_pos < 0:
+                    empty_pos = j
+            if hit_pos >= 0:
+                row_c[hit_pos] = int(row_c[hit_pos]) + 1
+                updated += 1
+            elif empty_pos >= 0:
+                row_i[empty_pos] = nt
+                row_c[empty_pos] = 1
+                updated += 1
+
+    flat_topk_ids.copy_(torch.from_numpy(tk_ids_cpu).to(device=flat_topk_ids.device, dtype=flat_topk_ids.dtype))
+    flat_topk_counts.copy_(torch.from_numpy(tk_cnts_cpu).to(device=flat_topk_counts.device, dtype=flat_topk_counts.dtype))
+    return {"topk_updated": updated, "backend": "pytorch_vectorized"}
+
+
+def fast_engram_update_topk_chunk(
+    tokens: torch.Tensor,
+    flat_keys: torch.Tensor,
+    flat_topk_ids: torch.Tensor,
+    flat_topk_counts: torch.Tensor,
+    *,
+    key_tokens: torch.Tensor | None = None,
+    vocab_size: int,
+    ngram_sizes: Sequence[int] = (2, 3),
+    max_probes: int = 4,
+) -> dict[str, object]:
+    """Track Top-K next-token IDs & counts in GPU flat hash table (Triton on CUDA, PyTorch fallback)."""
+    tok_1d = tokens.reshape(-1).contiguous()
+    key_1d = tok_1d if key_tokens is None else key_tokens.reshape(-1).contiguous()
+    table_size = int(flat_keys.size(0))
+    if table_size <= 0 or (table_size & (table_size - 1)) != 0:
+        raise ValueError(f"flat_keys length must be a positive power of two, got {table_size}")
+
+    top_k = int(flat_topk_ids.size(1))
+    use_triton = (
+        is_turbo_mode_enabled()
+        and is_triton_available()
+        and tok_1d.is_cuda
+        and key_1d.is_cuda
+        and flat_keys.is_cuda
+        and flat_topk_ids.is_cuda
+        and flat_topk_counts.is_cuda
+        and top_k >= 1
+    )
+    if use_triton:
+        try:
+            n_tok = int(tok_1d.numel())
+            BLOCK_T = 64
+            table_mask = table_size - 1
+            stride_tk = int(flat_topk_ids.stride(0))
+            updated = 0
+            for n in ngram_sizes:
+                n_int = int(n)
+                if n_tok <= n_int:
+                    continue
+                n_items = n_tok - n_int
+                grid = (triton.cdiv(n_items, BLOCK_T),)
+                _triton_fused_engram_topk_kernel[grid](
+                    key_1d,
+                    tok_1d,
+                    flat_keys,
+                    flat_topk_ids,
+                    flat_topk_counts,
+                    n_items,
+                    table_mask,
+                    int(vocab_size),
+                    stride_tk,
+                    NGRAM=n_int,
+                    BLOCK_T=BLOCK_T,
+                    MAX_PROBES=max(1, int(max_probes)),
+                    TOPK=top_k,
+                )
+                updated += n_items
+            return {"topk_updated": updated, "backend": "triton"}
+        except Exception:
+            pass
+
+    return _torch_engram_topk_fallback(
+        tok_1d,
+        flat_keys,
+        flat_topk_ids,
+        flat_topk_counts,
+        key_tokens=key_1d,
+        vocab_size=vocab_size,
         ngram_sizes=ngram_sizes,
         max_probes=max_probes,
     )

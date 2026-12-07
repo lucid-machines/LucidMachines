@@ -24,7 +24,7 @@ V3_BANK="${V3_DIR}/cartridge_bank_v3"
 SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
 STATUS_JSON="${V3_DIR}/v3_chain_status.json"
 LOG_FILE="${V3_DIR}/v3_chain.log"
-V3_STEPS="${V3_STEPS:-1000}"
+V3_STEPS="${V3_STEPS:-400}"
 CURRENT_STAGE="init"
 mkdir -p "$V3_DIR" benchmarks release
 
@@ -61,31 +61,21 @@ on_err() {
 }
 trap 'on_err $LINENO' ERR
 
-CURRENT_STAGE="waiting_for_v2_2"
-write_status "$CURRENT_STAGE" "waiting" "Waiting for Junkie v2.2 Stages 12a-12d (${V22_DIR}/healed_best.pt & benchmarks/junkie_v2_2_with_memory.json) to finish"
-log "Armed Junkie v3 Memory-CPU pipeline watcher (waiting for Junkie v2.2 to finish)"
+if [ ! -f "${V22_DIR}/healed_best.pt" ]; then
+    echo "ERROR: Missing base checkpoint ${V22_DIR}/healed_best.pt" >&2
+    exit 1
+fi
+log "Starting Fast-Track Junkie v3 Memory-CPU pipeline directly from ${V22_DIR}/healed_best.pt"
 
-while true; do
-    if [ -f "${V22_DIR}/healed_best.pt" ] \
-        && [ -f "benchmarks/junkie_v2_2_with_memory.json" ] \
-        && ! pgrep -f '[c]hain_v2_2_scale_and_sft.sh' >/dev/null 2>&1 \
-        && ! pgrep -f '[h]eal_and_grpo_junkie_v2_1.py' >/dev/null 2>&1 \
-        && ! pgrep -f '[i]ngest_memory.py' >/dev/null 2>&1 \
-        && ! pgrep -f '[e]val_downstream.py' >/dev/null 2>&1; then
-        break
-    fi
-    sleep 30
-done
-
-# Stage 13a: Build Junkie v3 Top-4 Next-Token Canonical Engram Table + 64-Cluster Topic Cartridge Bank
+# Stage 13a: Single-pass Triton GPU ingestion of ALL 20.7B SSD tokens (Top-4 canonical table + 64-topic CartridgeBank)
 CURRENT_STAGE="stage_13a_memory_cpu_ingest"
 if [ ! -f "${V3_MEM}/memory_meta.json" ] || [ ! -f "${V3_BANK}/bank_meta.json" ]; then
     mkdir -p "$V3_MEM" "$V3_BANK"
     for tier in junkie_stage1 junkie_knowledge_2026 junkie_reasoning_2026; do
         tier_dir="data/junkie_v2_shards/${tier}"
         if [ -d "$tier_dir" ] && compgen -G "${tier_dir}/*.bin" >/dev/null 2>&1; then
-            log "Stage 13a: Ingesting ALL SSD shards (${tier}) with canonical Top-4 next-token table + 64-topic CartridgeBank"
-            write_status "$CURRENT_STAGE" "running" "Ingesting ${tier} into ${V3_MEM} + ${V3_BANK}"
+            log "Stage 13a: Single-pass Triton ingest of ALL SSD shards (${tier}) -> canonical Top-4 table + 64-topic CartridgeBank"
+            write_status "$CURRENT_STAGE" "running" "Ingesting ${tier} (all shards, Triton Top-4) into ${V3_MEM} + ${V3_BANK}"
             python3 -u scripts/ingest_memory.py \
                 --checkpoint "${V22_DIR}/healed_best.pt" \
                 --tokenizer_path triune_tokenizer.json \
@@ -93,7 +83,7 @@ if [ ! -f "${V3_MEM}/memory_meta.json" ] || [ ! -f "${V3_BANK}/bank_meta.json" ]
                 --nvfp4 \
                 --fineweb_bin "$tier_dir" \
                 --max_memmap_tokens 0 \
-                --save_every_shards 25 \
+                --save_every_shards 40 \
                 --fast_engram \
                 --canonical_keys \
                 --flat_topk_next 4 \
@@ -103,7 +93,7 @@ if [ ! -f "${V3_MEM}/memory_meta.json" ] || [ ! -f "${V3_BANK}/bank_meta.json" ]
                 --flat_max_load_factor 0.70 \
                 --flat_min_purity 0.38 \
                 --flat_max_stopword_count 2000 \
-                --neural_max_tokens 2000000 \
+                --neural_max_tokens 1500000 \
                 --batch_size 8 \
                 --chunk_size 512 \
                 --max_engrams 500000 \
@@ -136,11 +126,25 @@ if carts:
 PY
 fi
 
-# Stage 13b: Milestone 1 Zero-Training A/B Evaluation (CALM Logit Fusion + 64-Topic Cartridge Bank on v2.2 weights)
+# Stage 13b: Clean A/B Eval on Step 750 v2.2 Weights (no-memory baseline vs Milestone 1 CALM Logit Fusion + 64-Topic CartridgeBank)
 CURRENT_STAGE="stage_13b_m1_zero_train_eval"
+if [ ! -f "benchmarks/junkie_v2_2_no_memory.json" ]; then
+    log "Stage 13b (1/2): Evaluating Step 750 Junkie v2.2 baseline (no memory)"
+    write_status "$CURRENT_STAGE" "running" "Evaluating Step 750 Junkie v2.2 (no memory)"
+    python3 -u scripts/eval_downstream.py \
+        --checkpoint "${V22_DIR}/healed_best.pt" \
+        --tokenizer triune_tokenizer.json \
+        --device cuda \
+        --nvfp4 \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --modes "loops_2,loops_4,adaptive_calm" \
+        --max_samples 150 \
+        --output_json benchmarks/junkie_v2_2_no_memory.json 2>&1 | tee -a "$LOG_FILE"
+fi
+
 if [ ! -f "benchmarks/junkie_v3_m1_zero_train.json" ]; then
-    log "Stage 13b: Milestone 1 zero-training A/B eval (CALMMemoryLogitFuser + DeltaNetCartridgeBank)"
-    write_status "$CURRENT_STAGE" "running" "Evaluating CALM logit fusion + CartridgeBank directly on Junkie v2.2 weights"
+    log "Stage 13b (2/2): Evaluating Milestone 1 zero-training A/B (CALMMemoryLogitFuser + 64-Topic CartridgeBank)"
+    write_status "$CURRENT_STAGE" "running" "Evaluating CALM logit fusion + CartridgeBank directly on Step 750 Junkie v2.2 weights"
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V22_DIR}/healed_best.pt" \
         --tokenizer triune_tokenizer.json \
@@ -176,7 +180,7 @@ if [ ! -f "${V3_DIR}/healed_best.pt" ]; then
         --lookahead_weight 0.10 \
         --infonce_weight 0.15 \
         --steps "$V3_STEPS" \
-        --eval_every 200 \
+        --eval_every 100 \
         --batch_size 2 \
         --grad_accum 2 \
         --seq_len 512 \
@@ -238,8 +242,21 @@ python3 -u scripts/export_junkie_hf.py \
     --tokenizer triune_tokenizer.json \
     --memory_dir "$V3_MEM" \
     --dtype bfloat16 \
-    --benchmarks_json benchmarks/junkie_v3_m1_zero_train.json benchmarks/junkie_v3_memory_cpu.json \
+    --benchmarks_json benchmarks/junkie_v2_2_no_memory.json benchmarks/junkie_v3_m1_zero_train.json benchmarks/junkie_v3_memory_cpu.json \
     --model_name LucidMachines/Junkie-v3-MemoryCPU-1.5B 2>&1 | tee -a "$LOG_FILE"
+
+python3 - release/hf_junkie_v3_1.5b <<'PY' 2>&1 | tee -a "$LOG_FILE"
+import sys, torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+bundle = sys.argv[1]
+tok = AutoTokenizer.from_pretrained(bundle, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(bundle, trust_remote_code=True, torch_dtype=torch.bfloat16)
+inp = tok("Question: What is 12 + 30?\nAnswer:", return_tensors="pt")
+with torch.no_grad():
+    out = model(**inp)
+assert torch.isfinite(out.logits).all(), "Non-finite HF export logits"
+print(f"[HF Verify] OK shape={tuple(out.logits.shape)} max_abs={float(out.logits.abs().max()):.3f}")
+PY
 
 CURRENT_STAGE="completed"
 log "Junkie v3 Memory-CPU Pipeline (Stages 13a-13d) completed cleanly!"
