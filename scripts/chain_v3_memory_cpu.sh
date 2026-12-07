@@ -69,7 +69,7 @@ log "Starting Fast-Track Junkie v3 Memory-CPU pipeline directly from ${V22_DIR}/
 
 # Stage 13a: Single-pass Triton GPU ingestion of ALL 20.7B SSD tokens (Top-4 canonical table + 64-topic CartridgeBank)
 CURRENT_STAGE="stage_13a_memory_cpu_ingest"
-if [ ! -f "${V3_MEM}/memory_meta.json" ] || [ ! -f "${V3_BANK}/bank_meta.json" ]; then
+if [ ! -f "${V3_MEM}/stage_13a_done.flag" ]; then
     mkdir -p "$V3_MEM" "$V3_BANK"
     for tier in junkie_stage1 junkie_knowledge_2026 junkie_reasoning_2026; do
         tier_dir="data/junkie_v2_shards/${tier}"
@@ -124,6 +124,7 @@ if carts:
     DeltaNetMemoryCartridge.blend(carts, weights=weights).save(mem_dir / "cartridge.pt")
     print(f"[Stage 13a] Blended fallback cartridge -> {mem_dir / 'cartridge.pt'}")
 PY
+    touch "${V3_MEM}/stage_13a_done.flag"
 fi
 
 # Stage 13b: Clean A/B Eval on Step 750 v2.2 Weights (no-memory baseline vs Milestone 1 CALM Logit Fusion + 64-Topic CartridgeBank)

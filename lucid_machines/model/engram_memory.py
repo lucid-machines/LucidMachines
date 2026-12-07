@@ -551,7 +551,7 @@ class HashEngramMemory:
     def compress(self, h: torch.Tensor) -> np.ndarray:
         h_cpu = h.detach().float().cpu()
         proj = torch.matmul(h_cpu, self.basis)
-        return proj.numpy().astype(np.float16, copy=False)
+        return proj.float().numpy().astype(np.float16, copy=False)
 
     def decompress(self, comp: np.ndarray, *, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         t = torch.from_numpy(np.asarray(comp, dtype=np.float32)).float()

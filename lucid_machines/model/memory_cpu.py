@@ -121,7 +121,10 @@ class DeltaNetCartridgeBank:
         cart = DeltaNetMemoryCartridge.load(c_path)
         self._cache[idx] = cart
         while len(self._cache) > self.max_loaded:
-            self._cache.popitem(last=False)
+            ev_idx, ev_cart = self._cache.popitem(last=False)
+            if self.bank_dir is not None and 0 <= ev_idx < len(self.filenames):
+                self.bank_dir.mkdir(parents=True, exist_ok=True)
+                ev_cart.save(self.bank_dir / self.filenames[ev_idx])
         return cart
 
     def register_cartridge(
@@ -209,7 +212,9 @@ class DeltaNetCartridgeBank:
             return None, []
         with torch.no_grad():
             pooled = prelude_hidden.detach().float().mean(dim=(0, 1))  # [D]
-            q_r = torch.matmul(pooled, basis.to(device=pooled.device, dtype=torch.float32)).cpu().numpy()
+            q_r = torch.matmul(
+                pooled, basis.to(device=pooled.device, dtype=torch.float32)
+            ).float().cpu().numpy()
         q_u = self._unit_vec(q_r)
         sims = self.centroids @ q_u
         k_eff = min(max(1, int(top_k)), int(sims.shape[0]))

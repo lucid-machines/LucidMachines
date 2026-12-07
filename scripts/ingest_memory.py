@@ -722,6 +722,7 @@ def main(
                 skipped_shards = len(shards) - len(uncompleted)
                 p1_save_interval = max(save_every, 10) if len(uncompleted) > 10 else save_every
                 p1_since_save = 0
+                p1_ran_any = False
                 for s_idx, shard in enumerate(shards, start=1):
                     if full_mode and shard.name in pass1_set:
                         continue
@@ -741,6 +742,7 @@ def main(
                         store_topk_next=int(args.flat_topk_next),
                         device=device,
                     )
+                    p1_ran_any = True
                     memmap_tokens += int(fast_res["tokens_ingested"])
                     total_tokens += int(fast_res["tokens_ingested"])
                     total_engrams_added += int(fast_res["active_slots"])
@@ -764,7 +766,7 @@ def main(
                         _save_cursor()
                         p1_since_save = 0
 
-                if float(args.flat_min_purity) > 0.0 and float(args.flat_max_load_factor) > 0.0:
+                if p1_ran_any and float(args.flat_min_purity) > 0.0 and float(args.flat_max_load_factor) > 0.0:
                     comp_final = memory.compact_flat_table(
                         max_load_factor=float(args.flat_max_load_factor),
                         min_purity=float(args.flat_min_purity),
@@ -773,7 +775,7 @@ def main(
                     print(f"[FastEngram Final Compaction] {comp_final}", flush=True)
                     memory.save(mem_dir)
                     _save_cursor()
-                elif p1_since_save > 0 or uncompleted:
+                elif p1_since_save > 0 or (p1_ran_any and uncompleted):
                     memory.save(mem_dir)
                     _save_cursor()
 
@@ -801,9 +803,12 @@ def main(
                             compressed_tokens += len(ingest_ids)
                             target_cart = cartridge
                             if cartridge_bank is not None and ingest_ids:
-                                emb_w = model.token_embed.weight.detach().float()
+                                emb_w = model.token_embed.weight.detach()
                                 idx_t = torch.tensor(ingest_ids[: min(256, len(ingest_ids))], dtype=torch.long, device=emb_w.device)
-                                topic_vec = torch.matmul(emb_w[idx_t].mean(dim=0), memory.basis.to(device=emb_w.device, dtype=torch.float32)).cpu().numpy()
+                                pooled_emb = emb_w[idx_t].float().mean(dim=0)
+                                topic_vec = torch.matmul(
+                                    pooled_emb, memory.basis.to(device=emb_w.device, dtype=torch.float32)
+                                ).float().cpu().numpy()
                                 c_id = cartridge_bank.assign_or_create_cluster(
                                     topic_vec,
                                     max_cartridges=int(args.num_topic_cartridges),
