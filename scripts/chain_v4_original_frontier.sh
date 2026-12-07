@@ -11,16 +11,48 @@ export MALLOC_MMAP_THRESHOLD_="131072"
 export HF_HUB_DISABLE_XET="1"
 
 V3_DIR="checkpoints/junkie_v3_memory_cpu"
-V3_CKPT="${V3_DIR}/junkie_v3_best.pt"
+V3_CKPT="${V3_DIR}/healed_best.pt"
 V3_MEM="${V3_DIR}/memory_pack_v3"
 V3_BANK="${V3_DIR}/cartridge_bank_v3"
+SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
 V4_DIR="checkpoints/junkie_v4_original"
+STATUS_JSON="${V4_DIR}/v4_chain_status.json"
 LOG_FILE="${V4_DIR}/v4_chain.log"
+CURRENT_STAGE="init"
 mkdir -p "$V4_DIR" benchmarks release
 
 log() {
     printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" | tee -a "$LOG_FILE"
 }
+
+write_status() {
+    local stage="$1"
+    local state="$2"
+    local detail="${3:-}"
+    python3 - "$STATUS_JSON" "$stage" "$state" "$detail" <<'PY'
+import json, os, sys, time
+path, stage, state, detail = sys.argv[1:5]
+payload = {
+    "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "stage": stage,
+    "state": state,
+    "detail": detail,
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fp:
+    json.dump(payload, fp, indent=2)
+os.replace(tmp, path)
+PY
+}
+
+on_err() {
+    local rc=$?
+    local line=${1:-unknown}
+    write_status "$CURRENT_STAGE" "failed" "Failed at line ${line} (exit code ${rc})"
+    log "Junkie v4 Original Frontier FAILED during ${CURRENT_STAGE} at line ${line} (exit code ${rc})"
+    exit "$rc"
+}
+trap 'on_err $LINENO' ERR
 
 if [ ! -f "$V3_CKPT" ]; then
     echo "ERROR: Expected Stage 13c checkpoint $V3_CKPT before starting v4 chain." >&2
@@ -28,8 +60,10 @@ if [ ! -f "$V3_CKPT" ]; then
 fi
 
 # Stage 14a: Build NVMeDenseSemanticIndex + VariableSuffixMemory from original shards
+CURRENT_STAGE="stage_14a_semantic_memory_pack"
 if [ ! -f "${V3_MEM}/semantic_index/index_meta.json" ]; then
     log "Stage 14a: Building NVMe Dense Semantic Index + Variable Suffix Memory into ${V3_MEM}"
+    write_status "$CURRENT_STAGE" "running" "Building NVMeDenseSemanticIndex + VariableSuffixMemory from data/junkie_v2_shards"
     python3 -u scripts/build_semantic_memory_pack.py \
         --checkpoint "$V3_CKPT" \
         --memory_dir "$V3_MEM" \
@@ -43,8 +77,10 @@ if [ ! -f "${V3_MEM}/semantic_index/index_meta.json" ]; then
 fi
 
 # Stage 14b: 100% Original Self-Play RLVR + Tool-Integrated Reasoning
+CURRENT_STAGE="stage_14b_selfplay_rlvr"
 if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
     log "Stage 14b: Running 100% Original Self-Play RLVR + TIR (${V4_DIR})"
+    write_status "$CURRENT_STAGE" "running" "Self-Play RLVR + TIR across programmatic tasks and GSM8K train split"
     python3 -u scripts/train_junkie_v4_rlvr.py \
         --checkpoint "$V3_CKPT" \
         --output_dir "$V4_DIR" \
@@ -52,6 +88,7 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --memory_dir "$V3_MEM" \
         --cartridge_bank "$V3_BANK" \
         --calm_logit_fusion \
+        --gsm8k_train_jsonl "$SFT_JSONL" \
         --steps 200 \
         --group_size 4 \
         --max_new_tokens 96 \
@@ -59,9 +96,11 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14c: Evaluate Junkie v4 Original Frontier (Semantic Memory + TIR + JEV Tree Search + Symbolic Verifier)
-if [ ! -f "benchmarks/junkie_v4_original_eval.json" ]; then
-    log "Stage 14c: Evaluating Junkie v4 Original Frontier"
+# Stage 14c (1/2): Evaluate 7 MC Benchmarks across all 3 loop/CALM modes
+CURRENT_STAGE="stage_14c_eval"
+if [ ! -f "benchmarks/junkie_v4_original_mc.json" ]; then
+    log "Stage 14c (1/2): Evaluating Junkie v4 Original on 7 MC benchmarks"
+    write_status "$CURRENT_STAGE" "running" "Evaluating Junkie v4 Original across 7 MC tasks (n=150)"
     python3 -u scripts/eval_downstream.py \
         --checkpoint "${V4_DIR}/junkie_v4_best.pt" \
         --tokenizer triune_tokenizer.json \
@@ -72,25 +111,66 @@ if [ ! -f "benchmarks/junkie_v4_original_eval.json" ]; then
         --calm_logit_fusion \
         --calm_fusion_max_lambda 0.35 \
         --memory_alpha 0.12 \
-        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu,gsm8k" \
+        --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu" \
         --modes "loops_2,loops_4,adaptive_calm" \
         --max_samples 150 \
-        --gsm8k_samples 4 \
+        --output_json benchmarks/junkie_v4_original_mc.json 2>&1 | tee -a "$LOG_FILE"
+fi
+
+# Stage 14c (2/2): Evaluate GSM8K with TIR + Step-Level JEV Tree Search + Symbolic Verifier
+if [ ! -f "benchmarks/junkie_v4_original_gsm8k.json" ]; then
+    log "Stage 14c (2/2): Evaluating Junkie v4 Original on GSM8K with TIR + JEV Tree Search"
+    write_status "$CURRENT_STAGE" "running" "Evaluating Junkie v4 Original GSM8K (TIR + JEV Tree Search, n=150)"
+    python3 -u scripts/eval_downstream.py \
+        --checkpoint "${V4_DIR}/junkie_v4_best.pt" \
+        --tokenizer triune_tokenizer.json \
+        --device cuda \
+        --nvfp4 \
+        --memory_dir "$V3_MEM" \
+        --cartridge_bank "$V3_BANK" \
+        --calm_logit_fusion \
+        --calm_fusion_max_lambda 0.35 \
+        --memory_alpha 0.12 \
+        --tasks "gsm8k" \
+        --modes "adaptive_calm" \
+        --max_samples 150 \
         --verifier_guided_gsm8k \
         --use_tir \
         --jev_tree_search \
-        --output_json benchmarks/junkie_v4_original_eval.json 2>&1 | tee -a "$LOG_FILE"
+        --tree_beam_width 2 \
+        --tree_branch_factor 2 \
+        --tree_max_steps 4 \
+        --output_json benchmarks/junkie_v4_original_gsm8k.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14d: Export standalone HF package
+# Stage 14d: Export standalone HF package + offline verification
+CURRENT_STAGE="stage_14d_hf_export"
 if [ ! -f "release/hf_junkie_v4_original/README.md" ]; then
     log "Stage 14d: Exporting Junkie v4 Original HF package"
+    write_status "$CURRENT_STAGE" "running" "Exporting standalone HF bundle to release/hf_junkie_v4_original"
     python3 -u scripts/export_junkie_hf.py \
         --checkpoint "${V4_DIR}/junkie_v4_best.pt" \
+        --output_dir release/hf_junkie_v4_original \
         --tokenizer triune_tokenizer.json \
         --memory_dir "$V3_MEM" \
-        --cartridge_bank "$V3_BANK" \
-        --output_dir release/hf_junkie_v4_original 2>&1 | tee -a "$LOG_FILE"
+        --dtype bfloat16 \
+        --benchmarks_json benchmarks/junkie_v2_2_no_memory.json benchmarks/junkie_v3_m1_zero_train.json benchmarks/junkie_v4_original_mc.json benchmarks/junkie_v4_original_gsm8k.json \
+        --model_name LucidMachines/Junkie-v4-Original-1.5B 2>&1 | tee -a "$LOG_FILE"
+
+    python3 - release/hf_junkie_v4_original <<'PY' 2>&1 | tee -a "$LOG_FILE"
+import sys, torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+bundle = sys.argv[1]
+tok = AutoTokenizer.from_pretrained(bundle, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(bundle, trust_remote_code=True, torch_dtype=torch.bfloat16)
+inp = tok("Question: What is 12 + 30?\nAnswer:", return_tensors="pt")
+with torch.no_grad():
+    out = model(**inp)
+assert torch.isfinite(out.logits).all(), "Non-finite HF export logits"
+print(f"[HF Verify] OK shape={tuple(out.logits.shape)} max_abs={float(out.logits.abs().max()):.3f}")
+PY
 fi
 
+CURRENT_STAGE="completed"
+write_status "$CURRENT_STAGE" "completed" "Junkie v4 Original Frontier pipeline (Stages 14a-14d) completed cleanly."
 log "Junkie v4 Original Frontier pipeline COMPLETE."
