@@ -177,14 +177,14 @@ if [ ! -f "${V3_DIR}/healed_best.pt" ]; then
         --infonce_weight 0.15 \
         --steps "$V3_STEPS" \
         --eval_every 200 \
-        --batch_size 1 \
-        --grad_accum 4 \
+        --batch_size 2 \
+        --grad_accum 2 \
         --seq_len 512 \
         --lr 8.0e-5 \
         --max_trainable_plastic_experts 8 \
         --freeze_embeddings \
         --nvfp4_frozen_logic_experts \
-        --grad_ckpt_mode half \
+        --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 

@@ -1269,6 +1269,17 @@ class HashEngramMemory:
             if start > 0:
                 avg_vecs = avg_vecs[:, start:]
                 hit_mask = hit_mask[:, start:]
+            if current_hidden.is_cuda and torch.is_grad_enabled() and not self._engram_vecs:
+                decompressed = torch.matmul(avg_vecs, self._gpu_basis.t()).to(dtype=current_hidden.dtype)
+                upd = self._gate_and_clamp_engram(
+                    current_hidden,
+                    decompressed,
+                    alpha=alpha,
+                    min_cosine=min_cosine,
+                    gate=gate,
+                )
+                delta = torch.where(hit_mask.unsqueeze(-1), upd, torch.zeros_like(upd))
+                return delta, int(B * current_hidden.size(1))
             n_flat_hits = int(hit_mask.sum().item())
             if n_flat_hits > 0:
                 b_idx, t_idx = hit_mask.nonzero(as_tuple=True)
@@ -1492,6 +1503,8 @@ class HashEngramMemory:
                 pad_m = torch.zeros((B, k_req - k_eff), device=dev, dtype=torch.bool)
                 decompressed = torch.cat([decompressed, pad_l], dim=1)
                 mask_eff = torch.cat([mask_eff, pad_m], dim=1)
+            if torch.is_grad_enabled():
+                return decompressed, mask_eff, []
             hit_summaries: list[dict[str, Any]] = []
             idxs_cpu = idxs.cpu().tolist()
             vals_cpu = vals.cpu().tolist()
@@ -1539,12 +1552,68 @@ class HashEngramMemory:
             return torch.zeros_like(current_hidden), []
 
         B, T, _D = current_hidden.shape
+        k_eff = min(max(1, int(top_k)), len(self._episodic))
+        dev = current_hidden.device
+        if dev.type == "cuda":
+            if (
+                self._gpu_device != dev
+                or self._gpu_basis is None
+                or self._gpu_ep_keys is None
+                or self._gpu_ep_vals is None
+            ):
+                self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
+                self._gpu_ep_keys = torch.from_numpy(self._ep_keys).to(device=dev, dtype=torch.float32)
+                self._gpu_ep_vals = torch.from_numpy(self._ep_vals).to(device=dev, dtype=torch.float32)
+                self._gpu_device = dev
+            q_r = F.normalize(
+                torch.matmul(current_hidden.detach().float().mean(dim=1), self._gpu_basis),
+                p=2,
+                dim=-1,
+                eps=1e-6,
+            )
+            sims_g = torch.matmul(q_r, self._gpu_ep_keys.t())  # [B, N]
+            vals, idxs = torch.topk(sims_g, k=k_eff, dim=-1)  # [B, k_eff]
+            kept_mask = vals >= float(min_similarity)
+            has_hit = kept_mask.any(dim=-1)  # [B]
+            masked_scores = vals.masked_fill(~kept_mask, -1e4)
+            attn = F.softmax(masked_scores, dim=-1)
+            attn = torch.where(has_hit.unsqueeze(-1), attn, torch.zeros_like(attn))
+            v_mix = (attn.unsqueeze(-1) * self._gpu_ep_vals[idxs]).sum(dim=1)  # [B, R]
+            v_full = torch.matmul(v_mix, self._gpu_basis.t()).to(dtype=current_hidden.dtype).unsqueeze(1).expand(-1, T, -1)
+            if gate is not None:
+                upd = gate(current_hidden, v_full)
+            else:
+                max_sim = vals[:, :1].clamp(0.0, 1.0).unsqueeze(-1).to(dtype=current_hidden.dtype)
+                upd = (float(alpha) * max_sim) * v_full
+            upd = torch.where(has_hit.view(B, 1, 1), upd, torch.zeros_like(upd))
+            delta_g = _clamp_delta(upd, current_hidden, max_rel_norm=float(alpha))
+            if torch.is_grad_enabled():
+                return delta_g, [{"gpu_fast": True}]
+            hit_summaries_g: list[dict[str, Any]] = []
+            idxs_cpu = idxs.cpu().tolist()
+            vals_cpu = vals.cpu().tolist()
+            for b in range(B):
+                for j, sim_v in enumerate(vals_cpu[b]):
+                    if sim_v >= float(min_similarity):
+                        rec = self._episodic[idxs_cpu[b][j]]
+                        rec.recall_count += 1
+                        hit_summaries_g.append(
+                            {
+                                "batch_idx": b,
+                                "entry_id": rec.entry_id,
+                                "similarity": round(float(sim_v), 4),
+                                "verified": rec.verified,
+                                "lesson_kind": rec.lesson_kind,
+                                "source": rec.source,
+                            }
+                        )
+            return delta_g, hit_summaries_g
+
         q_raw = self.compress(current_hidden.float().mean(dim=1)).astype(np.float32)  # [B, R]
         q_norms = np.linalg.norm(q_raw, axis=-1, keepdims=True)
         q_norm = np.where(q_norms > 1e-8, q_raw / np.maximum(q_norms, 1e-8), 0.0)
         sims = q_norm @ self._ep_keys.T  # [B, N]
 
-        k_eff = min(max(1, int(top_k)), len(self._episodic))
         delta = torch.zeros_like(current_hidden)
         hit_summaries: list[dict[str, Any]] = []
 
