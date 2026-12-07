@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--streaming",
         action="store_true",
-        help="Enable AirLLM-style layer streaming to train large models on consumer GPUs with <1.5 GB VRAM",
+        help="Enable on-demand layer streaming to train large models on consumer GPUs with <1.5 GB VRAM",
     )
     parser.add_argument(
         "--streaming_chunk_size",

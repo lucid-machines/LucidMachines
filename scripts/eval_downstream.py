@@ -319,11 +319,14 @@ def _forward_with_mode(
                 compress_mode=str(compress_mode),
             )
         used = int(getattr(out, "loops_used", num_loops) or num_loops)
+        margins = getattr(out, "calm_margins", None) or []
         return out.logits, {
             "exit_counts": [0, n_tok, 0] if used <= 2 else [0, 0, n_tok],
             "effective_threshold": calm_tau,
             "reflex_entropy_mean": None,
             "loops_used": used,
+            "mean_surprise": float(getattr(out, "mean_surprise", 0.0) or 0.0),
+            "calm_margin": (float(margins[-1]) if margins else None),
             "past_key_values": getattr(out, "past_key_values", None),
         }
 
@@ -389,6 +392,50 @@ def _pick_next_token(logits_row: torch.Tensor, base_vocab_limit: Optional[int]) 
     if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
         next_logits[int(base_vocab_limit) :] = float("-inf")
     return int(next_logits.argmax(dim=-1).item())
+
+
+def _sample_next_token_with_logp(
+    logits_row: torch.Tensor,
+    base_vocab_limit: Optional[int],
+    *,
+    temperature: float = 0.0,
+) -> tuple[int, float]:
+    next_logits = logits_row.float().clone()
+    if base_vocab_limit is not None and 0 < int(base_vocab_limit) < next_logits.size(0):
+        next_logits[int(base_vocab_limit) :] = float("-inf")
+    log_probs = F.log_softmax(next_logits, dim=-1)
+    if float(temperature) <= 0.0:
+        tok = int(log_probs.argmax(dim=-1).item())
+    else:
+        probs = F.softmax(next_logits / float(temperature), dim=-1)
+        tok = int(torch.multinomial(probs, num_samples=1).item())
+    return tok, float(log_probs[tok].item())
+
+
+def _select_surprise_guided_answer(
+    traces: list[dict[str, Any]],
+    extractor: Any = None,
+) -> str:
+    """Pick the answer candidate maximizing surprise-adjusted confidence vote across traces."""
+    if not traces:
+        return ""
+    extract_fn = extractor or _extract_numeric_answer
+    votes: dict[str, float] = {}
+    best_by_ans: dict[str, tuple[float, str]] = {}
+    for tr in traces:
+        txt = str(tr.get("text", ""))
+        ans = extract_fn(txt)
+        score = math.exp(max(-20.0, min(5.0, float(tr.get("mean_logp", -10.0)) - 0.5 * float(tr.get("mean_surprise", 0.0)))))
+        if ans is not None:
+            votes[ans] = votes.get(ans, 0.0) + score
+            prev = best_by_ans.get(ans)
+            if prev is None or score > prev[0]:
+                best_by_ans[ans] = (score, txt)
+    if votes:
+        win_ans = max(votes.items(), key=lambda kv: kv[1])[0]
+        return best_by_ans[win_ans][1]
+    lowest_surp = min(traces, key=lambda tr: (float(tr.get("mean_surprise", 0.0)), -float(tr.get("mean_logp", -10.0))))
+    return str(lowest_surp.get("text", ""))
 
 
 @torch.no_grad()
@@ -742,6 +789,148 @@ def _generate_greedy_eval_batch(
 
 
 @torch.no_grad()
+def _generate_surprise_guided_eval(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    prompts: list[str],
+    mode: str,
+    *,
+    num_samples: int = 4,
+    temperature: float = 0.4,
+    batch_size: int = 8,
+    max_new_tokens: int,
+    max_seq_len: int,
+    device: torch.device,
+    calm_tau: float,
+    calm_entropy_beta: float,
+    calm_calib_entropy: float,
+    memory: Optional[HashEngramMemory] = None,
+    memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
+    memory_alpha: float = 0.12,
+    base_vocab_limit: Optional[int] = None,
+    dynamic_tokenizer: Optional[Any] = None,
+    compress_mode: str = "order_pool",
+) -> list[tuple[str, int]]:
+    """Generate K candidate traces per prompt (1 greedy + K-1 sampled) and vote via JEV surprise + log-prob."""
+    k_samp = max(1, int(num_samples))
+    if k_samp <= 1 or not isinstance(model, JunkieV2Transformer):
+        return _generate_greedy_eval_batch(
+            model,
+            tokenizer,
+            prompts,
+            mode,
+            batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            max_seq_len=max_seq_len,
+            device=device,
+            calm_tau=calm_tau,
+            calm_entropy_beta=calm_entropy_beta,
+            calm_calib_entropy=calm_calib_entropy,
+            memory=memory,
+            memory_cartridge=memory_cartridge,
+            memory_alpha=memory_alpha,
+            base_vocab_limit=base_vocab_limit,
+            dynamic_tokenizer=dynamic_tokenizer,
+            compress_mode=compress_mode,
+        )
+
+    keep = max(8, int(max_seq_len) - int(max_new_tokens))
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    n_steps = max(1, int(max_new_tokens))
+    out_results: list[tuple[str, int]] = []
+
+    for p in prompts:
+        ids = list(tokenizer.encode(p).ids)
+        if dynamic_tokenizer is not None:
+            ids = dynamic_tokenizer.compress_tokens(ids, allow_new_merges=False)
+        if base_vocab_limit is not None and int(base_vocab_limit) > 0:
+            ids = [int(t) % int(base_vocab_limit) for t in ids]
+        ids = (ids or [1])[-keep:]
+
+        prefill = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0).expand(k_samp, -1).contiguous()
+        logits, st = _forward_with_mode(
+            model,
+            prefill,
+            mode,
+            calm_tau=calm_tau,
+            calm_entropy_beta=calm_entropy_beta,
+            calm_calib_entropy=calm_calib_entropy,
+            memory=memory,
+            memory_cartridge=memory_cartridge,
+            memory_alpha=memory_alpha,
+            past_key_values=None,
+            use_cache=True,
+            dynamic_tokenizer=dynamic_tokenizer,
+            compress_mode=compress_mode,
+        )
+        cache = st.get("past_key_values")
+        gen_ids: list[list[int]] = [[] for _ in range(k_samp)]
+        logp_sums = [0.0] * k_samp
+        surp_sums = [float(st.get("mean_surprise", 0.0) or 0.0)] * k_samp
+        surp_counts = [1] * k_samp
+        loops_acc = [int(st.get("loops_used", 0))] * k_samp
+        done = [False] * k_samp
+
+        for r in range(k_samp):
+            temp_r = 0.0 if r == 0 else float(temperature)
+            tok, lp = _sample_next_token_with_logp(logits[r, -1], base_vocab_limit, temperature=temp_r)
+            gen_ids[r].append(tok)
+            logp_sums[r] += lp
+            if tok == 3 or (eos_id is not None and tok == int(eos_id)) or len(gen_ids[r]) >= n_steps:
+                done[r] = True
+
+        while not all(done):
+            last_col = [gen_ids[r][-1] for r in range(k_samp)]
+            step_inp = torch.tensor(last_col, dtype=torch.long, device=device).unsqueeze(1)
+            logits, st = _forward_with_mode(
+                model,
+                step_inp,
+                mode,
+                calm_tau=calm_tau,
+                calm_entropy_beta=calm_entropy_beta,
+                calm_calib_entropy=calm_calib_entropy,
+                memory=memory,
+                memory_cartridge=memory_cartridge,
+                memory_alpha=memory_alpha,
+                past_key_values=cache,
+                use_cache=True,
+                dynamic_tokenizer=dynamic_tokenizer,
+                compress_mode=compress_mode,
+            )
+            cache = st.get("past_key_values")
+            step_loops = int(st.get("loops_used", 0))
+            step_surp = float(st.get("mean_surprise", 0.0) or 0.0)
+            for r in range(k_samp):
+                if done[r]:
+                    continue
+                temp_r = 0.0 if r == 0 else float(temperature)
+                tok, lp = _sample_next_token_with_logp(logits[r, -1], base_vocab_limit, temperature=temp_r)
+                gen_ids[r].append(tok)
+                logp_sums[r] += lp
+                surp_sums[r] += step_surp
+                surp_counts[r] += 1
+                loops_acc[r] += step_loops
+                if tok == 3 or (eos_id is not None and tok == int(eos_id)) or len(gen_ids[r]) >= n_steps:
+                    done[r] = True
+
+        traces: list[dict[str, Any]] = []
+        for r in range(k_samp):
+            dec_ids = dynamic_tokenizer.decompress_tokens(gen_ids[r]) if dynamic_tokenizer is not None else gen_ids[r]
+            txt = tokenizer.decode(dec_ids).strip()
+            traces.append(
+                {
+                    "text": txt,
+                    "mean_logp": logp_sums[r] / max(1, len(gen_ids[r])),
+                    "mean_surprise": surp_sums[r] / max(1, surp_counts[r]),
+                }
+            )
+        chosen_txt = _select_surprise_guided_answer(traces)
+        chosen_loops = next((loops_acc[i] for i, tr in enumerate(traces) if tr["text"] == chosen_txt), loops_acc[0])
+        out_results.append((chosen_txt, chosen_loops))
+    return out_results
+
+
+@torch.no_grad()
 def evaluate_model_on_tasks(
     model: torch.nn.Module,
     tokenizer: Any,
@@ -758,6 +947,8 @@ def evaluate_model_on_tasks(
     memory_cartridge: Optional[DeltaNetMemoryCartridge] = None,
     memory_alpha: float = 0.12,
     gsm8k_max_new_tokens: int = 96,
+    gsm8k_samples: int = 1,
+    gsm8k_temperature: float = 0.4,
     eval_batch_size: int = 0,
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
@@ -807,25 +998,48 @@ def evaluate_model_on_tasks(
             is_generative = bool(items and items[0].get("kind") == "generative")
             if is_generative:
                 eff_gen_bs = int(eval_batch_size) if int(eval_batch_size) > 0 else (8 if dev.type == "cuda" else 1)
-                gen_out = _generate_greedy_eval_batch(
-                    model,
-                    tokenizer,
-                    [str(it["context"]) for it in items],
-                    mode,
-                    batch_size=eff_gen_bs,
-                    max_new_tokens=gsm8k_max_new_tokens,
-                    max_seq_len=max_seq_len,
-                    device=dev,
-                    calm_tau=calm_tau,
-                    calm_entropy_beta=calm_entropy_beta,
-                    calm_calib_entropy=calm_calib_entropy,
-                    memory=memory,
-                    memory_cartridge=memory_cartridge,
-                    memory_alpha=memory_alpha,
-                    base_vocab_limit=base_vocab_sz,
-                    dynamic_tokenizer=dynamic_tokenizer,
-                    compress_mode=compress_mode,
-                )
+                if int(gsm8k_samples) > 1:
+                    gen_out = _generate_surprise_guided_eval(
+                        model,
+                        tokenizer,
+                        [str(it["context"]) for it in items],
+                        mode,
+                        num_samples=int(gsm8k_samples),
+                        temperature=float(gsm8k_temperature),
+                        batch_size=eff_gen_bs,
+                        max_new_tokens=gsm8k_max_new_tokens,
+                        max_seq_len=max_seq_len,
+                        device=dev,
+                        calm_tau=calm_tau,
+                        calm_entropy_beta=calm_entropy_beta,
+                        calm_calib_entropy=calm_calib_entropy,
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        memory_alpha=memory_alpha,
+                        base_vocab_limit=base_vocab_sz,
+                        dynamic_tokenizer=dynamic_tokenizer,
+                        compress_mode=compress_mode,
+                    )
+                else:
+                    gen_out = _generate_greedy_eval_batch(
+                        model,
+                        tokenizer,
+                        [str(it["context"]) for it in items],
+                        mode,
+                        batch_size=eff_gen_bs,
+                        max_new_tokens=gsm8k_max_new_tokens,
+                        max_seq_len=max_seq_len,
+                        device=dev,
+                        calm_tau=calm_tau,
+                        calm_entropy_beta=calm_entropy_beta,
+                        calm_calib_entropy=calm_calib_entropy,
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        memory_alpha=memory_alpha,
+                        base_vocab_limit=base_vocab_sz,
+                        dynamic_tokenizer=dynamic_tokenizer,
+                        compress_mode=compress_mode,
+                    )
                 for item, (pred_txt, loops_sum) in zip(items, gen_out):
                     if loops_sum > 0:
                         loops_vals.append(float(loops_sum) / max(1, gsm8k_max_new_tokens))
@@ -1079,6 +1293,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
     p.add_argument("--memory_alpha", type=float, default=0.12)
     p.add_argument("--gsm8k_max_new_tokens", type=int, default=96)
+    p.add_argument("--gsm8k_samples", type=int, default=1, help="Number of traces per GSM8K prompt (>1 uses JEV surprise-guided voting)")
+    p.add_argument("--gsm8k_temperature", type=float, default=0.4, help="Sampling temperature for candidate traces when --gsm8k_samples > 1")
     p.add_argument(
         "--eval_batch_size",
         type=int,
@@ -1257,6 +1473,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         memory_cartridge=mem_cartridge,
         memory_alpha=args.memory_alpha,
         gsm8k_max_new_tokens=args.gsm8k_max_new_tokens,
+        gsm8k_samples=args.gsm8k_samples,
+        gsm8k_temperature=args.gsm8k_temperature,
         eval_batch_size=args.eval_batch_size,
         dynamic_tokenizer=dyn_tok,
         compress_mode=str(args.compress_mode),

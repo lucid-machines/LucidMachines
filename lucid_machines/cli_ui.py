@@ -170,7 +170,7 @@ def render_workspace_header(
     branch: str | None = None,
     merkle_hash: str | None = None,
 ) -> None:
-    """Render a compact Claude-Code/Hermes-style workspace + runtime status header."""
+    """Render a compact Polysom workspace + runtime status header."""
     ws_name = os.path.basename(os.path.normpath(workspace)) or workspace
     git_tag = f" git:{branch}" if branch and branch != "-" else ""
     idx_tag = f" merkle:{merkle_hash[:8]}" if merkle_hash else ""

@@ -37,6 +37,7 @@ _SKIP_TOP_PREFIXES = (
     "ema_target.",
     "halting_gate.",
     "jev_objective.",
+    "engram_gate.",
 )
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)

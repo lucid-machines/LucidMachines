@@ -165,9 +165,9 @@ Drawing from the Pareto-frontier analyses in Jamba (Lieber et al., 2024: 1:7 att
 
 ---
 
-## 3. SOTA MoE Optimizations: DeepSeek-V3, MLA & Dynamic Pruning
+## 3. SOTA MoE Optimizations: Auxiliary-Loss-Free Routing, MLA & Dynamic Pruning
 
-### 3.1 DeepSeek-V3 Auxiliary-Loss-Free Load Balancing
+### 3.1 Auxiliary-Loss-Free Load Balancing
 In conventional MoE models, routing collapse is prevented using an auxiliary load-balancing loss:
 $$\mathcal{L}_{\text{aux}} = \alpha \cdot E \sum_{e=1}^E f_e P_e$$
 where $f_e$ is the fraction of tokens routed to expert $e$ and $P_e$ is the average routing probability.
@@ -175,7 +175,7 @@ where $f_e$ is the fraction of tokens routed to expert $e$ and $P_e$ is the aver
 **Failure Mode**: The auxiliary loss forces routing logits to balance experts at the expense of primary language modeling performance. The conflicting gradient $\nabla_\theta \mathcal{L}_{\text{aux}}$ directly opposes the task loss $\nabla_\theta \mathcal{L}_{\text{LM}}$, causing up to a $1.5\%$ degradation in downstream reasoning accuracy.
 
 #### Mathematical Formulation for Lucid Machines:
-Following DeepSeek-V3 (arXiv:2412.19437; arXiv:2408.15664), we decouple token selection from token mixing:
+Decoupling token selection from token mixing:
 
 ```
 Token x_t ──► Router Logits: s_e = W_r x_t
@@ -251,7 +251,7 @@ The query is projected once into the latent space ($\tilde{q}_t^C = W^{UK \top} 
   $$\text{Cache} = 2 \times 32 \times 128 \times 16384 \times 2 = \mathbf{268.4\text{ MB per stream}}$$
 - **GQA (8 KV heads, $d_h=128$, BF16)**:
   $$\text{Cache} = 2 \times 8 \times 128 \times 16384 \times 2 = \mathbf{67.1\text{ MB per stream}}$$
-- **DeepSeek MLA ($d_c=512$, $d_R=64$, BF16)**:
+- **Low-Rank Latent Attention / MLA ($d_c=512$, $d_R=64$, BF16)**:
   $$\text{Cache} = (512 + 64) \times 16384 \times 2 = \mathbf{18.8\text{ MB per stream}} \quad (\mathbf{14.2\times\text{ smaller than MHA}})$$
 - **Lucid Machines Gated DeltaNet (Reflex & Limbic)**:
   $$\text{Cache} = H \times d_k \times d_v \times 4 = 6 \times 64 \times 64 \times 4 = \mathbf{98.3\text{ KiB strictly constant}} \quad (\mathbf{2,730\times\text{ smaller}})$$
@@ -315,7 +315,7 @@ A single 16 GB GPU can store **over 160,000 cached prompts simultaneously** in L
 - **Drafting (Reflex Tier, Layer 2)**: Proposes $K$ candidate tokens at high throughput.
 - **Verification (Cortex Tier, Layer $N$)**: Verifies all $K$ tokens simultaneously in a single batched parallel forward pass.
 
-With calibrated **Sequential Multi-Token Prediction (MTP)** (DeepSeek-V3 / Gloeckle et al., Meta 2024) on top of Lucid Machines' exact self-speculative decoder (`T=0` greedy exact match and `T>0` Leviathan et al. rejection sampling), candidate acceptance probability improves substantially:
+With calibrated **Sequential Multi-Token Prediction (MTP)** on top of Lucid Machines' exact self-speculative decoder (`T=0` greedy exact match and `T>0` rejection sampling), candidate acceptance probability improves substantially:
 $$\mathbb{E}[\text{tokens per step}] = 1 + \sum_{k=1}^K \prod_{j=1}^k p_j \ge 2.65\text{ tokens/step}$$
 targeting **$2.4\times–3.1\times$ wall-clock decoding acceleration** while preserving exact Cortex parity/distribution.
 
@@ -335,7 +335,7 @@ targeting **$2.4\times–3.1\times$ wall-clock decoding acceleration** while pre
 │                   │ • Implement RoPE precomputed      │   model/rotary.py   │
 │                   │   cache buffer for 8192 tokens    │                     │
 ├───────────────────┼───────────────────────────────────┼─────────────────────┤
-│ Sprint 2          │ • DeepSeek-V3 dynamic bias routing│ lucid_machines/     │
+│ Sprint 2          │ • Auxiliary-loss-free bias routing │ lucid_machines/     │
 │ (MoE & Auxiliary- │   (zero auxiliary loss gradient)  │   model/moe.py      │
 │  Loss-Free)       │ • Fine-grained expert expansion   │   model/router.py   │
 │                   │   (16 routed + 1 shared)          │   model/config.py   │

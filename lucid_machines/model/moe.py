@@ -348,7 +348,7 @@ class MoE_FFN(nn.Module):
 
         self.experts = nn.ModuleList([_make_expert() for _ in range(num_experts)])
 
-        # DeepSeek-V3 inspired Shared Expert: always processes every token with fixed scale
+        # Shared Expert: always processes every token with fixed scale
         if self.shared_expert:
             self.shared = _make_expert()
         else:
@@ -1113,7 +1113,7 @@ class MoE_FFN(nn.Module):
         else:
             gate_weights = F.softmax(bias_free_logits, dim=-1)
 
-        # DeepSeek-V3 style load-balancing: biased_logits selects top-k experts for balanced
+        # Auxiliary-loss-free load balancing: biased_logits selects top-k experts for balanced
         # assignment, while unbiased bias_free_logits provides pure token mixing weights.
         top_idx, selected_vals = self._select_top_k(biased_logits, gate_weights)
         flat_idx = top_idx.reshape(N_tok, self.top_k)
@@ -1749,7 +1749,7 @@ class MoE_FFN(nn.Module):
     ):
         target = max(1.0, float((flat_x.size(0) * self.top_k) / self.num_experts))
 
-        # DeepSeek-V3 style continuous proportional bias steering:
+        # Continuous proportional bias steering:
         # Decouples load-balancing from LM loss gradients while eliminating bang-bang chattering
         counts_f = result.requested_counts.float().to(device=self.expert_bias.device)
         error_ratio = (counts_f - target) / target

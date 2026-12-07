@@ -49,10 +49,10 @@ def _clamp_delta(delta: torch.Tensor, ref: torch.Tensor, max_rel_norm: float) ->
     """Bound injected memory residual relative to hidden RMS norm so forward dynamics stay stable."""
     if max_rel_norm <= 0.0:
         return torch.zeros_like(delta)
-    ref_norm = ref.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-6)
-    d_norm = delta.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+    ref_norm = (ref.float().pow(2).mean(dim=-1, keepdim=True) + 1e-12).sqrt()
+    d_norm = (delta.float().pow(2).mean(dim=-1, keepdim=True) + 1e-12).sqrt()
     cap = float(max_rel_norm) * ref_norm
-    scale = torch.clamp(cap / d_norm, max=1.0)
+    scale = torch.clamp(cap / d_norm, max=1.0).detach()
     return (delta.float() * scale).to(dtype=delta.dtype)
 
 
@@ -192,6 +192,38 @@ class DeltaNetMemoryCartridge:
         return blended
 
 
+def build_canonical_token_map(tokenizer: Any, vocab_size: int) -> np.ndarray:
+    """Map vocabulary IDs sharing whitespace/case-normalized surface text to one canonical ID."""
+    v = max(1, int(vocab_size))
+    cmap = np.arange(v, dtype=np.int32)
+    first_by_norm: dict[str, int] = {}
+    id_to_tok = getattr(tokenizer, "id_to_token", None)
+    decode_fn = getattr(tokenizer, "decode", None)
+
+    for tid in range(v):
+        piece = ""
+        if callable(id_to_tok):
+            try:
+                raw = id_to_tok(tid)
+                piece = "" if raw is None else str(raw)
+            except Exception:
+                piece = ""
+        if not piece and callable(decode_fn):
+            try:
+                piece = str(decode_fn([tid]))
+            except Exception:
+                piece = ""
+        norm = piece.replace("Ġ", " ").replace("▁", " ").strip().lower()
+        if not norm or (norm.startswith("<") and norm.endswith(">")) or (norm.startswith("[") and norm.endswith("]")):
+            continue
+        prev = first_by_norm.get(norm)
+        if prev is None:
+            first_by_norm[norm] = tid
+        else:
+            cmap[tid] = prev
+    return cmap
+
+
 class MemoryResidualGate(nn.Module):
     """Zero-initialized learnable gate for smooth fusion of non-parametric engram residuals."""
 
@@ -290,6 +322,8 @@ class HashEngramMemory:
         self._gpu_flat_keys: Optional[torch.Tensor] = None
         self._gpu_flat_vecs: Optional[torch.Tensor] = None
         self._gpu_basis: Optional[torch.Tensor] = None
+        self._canonical_map: Optional[np.ndarray] = None
+        self._gpu_canonical_map: Optional[torch.Tensor] = None
 
         # Tier 3: JEV Surprise-Gated Episodic Bank
         self._episodic: list[EpisodicRecord] = []
@@ -314,6 +348,36 @@ class HashEngramMemory:
         self._gpu_flat_keys = None
         self._gpu_flat_vecs = None
         self._gpu_basis = None
+        self._gpu_canonical_map = None
+
+    def set_canonical_token_map(self, cmap: Optional[np.ndarray]) -> None:
+        """Attach or clear a vocab canonicalization LUT (int32[V]) for HashEngram keys."""
+        if cmap is None:
+            self._canonical_map = None
+        else:
+            arr = np.asarray(cmap, dtype=np.int32).reshape(-1)
+            self._canonical_map = arr.copy()
+        self._gpu_canonical_map = None
+
+    def _canonicalize_seq(self, tokens: Sequence[int]) -> list[int]:
+        cmap = self._canonical_map
+        if cmap is None:
+            return [int(t) for t in tokens]
+        n = int(cmap.shape[0])
+        return [int(cmap[t]) if 0 <= int(t) < n else int(t) for t in tokens]
+
+    def _canonicalize_tensor(self, ids: torch.Tensor) -> torch.Tensor:
+        if self._canonical_map is None:
+            return ids
+        if self._gpu_canonical_map is None or self._gpu_canonical_map.device != ids.device:
+            self._gpu_canonical_map = torch.from_numpy(self._canonical_map).to(device=ids.device, dtype=torch.int64)
+        lut = self._gpu_canonical_map
+        n = int(lut.numel())
+        ids_i64 = ids.to(torch.int64)
+        valid = (ids_i64 >= 0) & (ids_i64 < n)
+        safe = torch.where(valid, ids_i64, 0)
+        mapped = lut[safe]
+        return torch.where(valid, mapped, ids_i64).to(dtype=ids.dtype)
 
     def _init_flat_table(self, table_size: int) -> int:
         pow2_sz = self._next_pow2(table_size)
@@ -675,12 +739,13 @@ class HashEngramMemory:
 
             for b_idx, chunk_toks in enumerate(chunk_group):
                 t_len = len(chunk_toks)
+                key_toks = self._canonicalize_seq(chunk_toks)
                 conv_comp = conv_comp_all[b_idx]
                 for n in self.ngram_sizes:
                     if t_len < n:
                         continue
                     for t_idx in range(n - 1, t_len):
-                        key = self._hash_ngram(chunk_toks[t_idx - n + 1 : t_idx + 1], n)
+                        key = self._hash_ngram(key_toks[t_idx - n + 1 : t_idx + 1], n)
                         next_tok = chunk_toks[t_idx + 1] if (t_idx + 1) < t_len else -1
                         self._write_engram(key, conv_comp[t_idx], surp, next_tok=next_tok)
                         engrams_written += 1
@@ -755,11 +820,12 @@ class HashEngramMemory:
         episodic_written = 0
         for b_idx, row in enumerate(ids_cpu):
             t_len = len(row)
+            key_row = self._canonicalize_seq(row)
             for n in self.ngram_sizes:
                 if t_len < n:
                     continue
                 for t_idx in range(n - 1, t_len):
-                    key = self._hash_ngram(row[t_idx - n + 1 : t_idx + 1], n)
+                    key = self._hash_ngram(key_row[t_idx - n + 1 : t_idx + 1], n)
                     next_tok = row[t_idx + 1] if (t_idx + 1) < t_len else -1
                     self._write_engram(key, comp_all[b_idx, t_idx], surp, next_tok=next_tok)
                     engrams_written += 1
@@ -834,10 +900,11 @@ class HashEngramMemory:
         lesson_surp = max(1.0, self.write_surprise_threshold, float(f_out.mean_surprise))
 
         fix_comp = self.compress(h_fix[-1:])[0]
+        p_clip_keys = self._canonicalize_seq(p_clip)
         engrams_written = 0
         for n in self.ngram_sizes:
-            if len(p_clip) >= n:
-                key = self._hash_ngram(p_clip[-n:], n)
+            if len(p_clip_keys) >= n:
+                key = self._hash_ngram(p_clip_keys[-n:], n)
                 self._write_engram(key, fix_comp, lesson_surp, next_tok=f_toks[0])
                 engrams_written += 1
 
@@ -950,6 +1017,7 @@ class HashEngramMemory:
                 fvs_gpu,
                 fc_gpu,
                 fnt_gpu,
+                key_tokens=self._canonicalize_tensor(chunk_dev) if self._canonical_map is not None else None,
                 ngram_sizes=self.ngram_sizes,
                 max_count=max_count,
             )
@@ -1043,8 +1111,9 @@ class HashEngramMemory:
                     self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
                 self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
                 self._gpu_device = dev
+            lookup_key_ids = self._canonicalize_tensor(input_ids)
             avg_vecs, hit_mask = fast_engram_lookup_batch(
-                input_ids,
+                lookup_key_ids,
                 self._gpu_flat_keys,
                 self._gpu_flat_vecs,
                 ngram_sizes=self.ngram_sizes,
@@ -1076,7 +1145,7 @@ class HashEngramMemory:
         matched_vecs: list[np.ndarray] = []
 
         for b in range(B):
-            row = ids_cpu[b]
+            row = self._canonicalize_seq(ids_cpu[b])
             for t in range(start, T_in):
                 hits_t: list[np.ndarray] = []
                 for n in self.ngram_sizes:
@@ -1260,6 +1329,9 @@ class HashEngramMemory:
             _atomic_save_npy(root / "flat_counts.npy", self._flat_counts.astype(np.int32, copy=False))
             _atomic_save_npy(root / "flat_next_tok.npy", self._flat_next_tok.astype(np.int32, copy=False))
 
+        if self._canonical_map is not None:
+            _atomic_save_npy(root / "canonical_token_map.npy", self._canonical_map.astype(np.int32, copy=False))
+
         db_path = root / "episodic_index.sqlite"
         db_tmp = root / "episodic_index.sqlite.tmp"
         if db_tmp.exists():
@@ -1320,6 +1392,7 @@ class HashEngramMemory:
             "flat_table_size": int(self._flat_keys.shape[0]) if has_flat and self._flat_keys is not None else 0,
             "flat_active_slots": int((self._flat_keys != 0).sum()) if has_flat and self._flat_keys is not None else 0,
             "flat_normalized": bool(self.flat_normalized),
+            "canonical_keys": bool(self._canonical_map is not None),
             "min_flat_purity": float(self.min_flat_purity),
             "min_flat_count": int(self.min_flat_count),
             "write_surprise_threshold": self.write_surprise_threshold,
@@ -1419,6 +1492,10 @@ class HashEngramMemory:
                 mem._episodic.append(rec)
                 mem._ep_hash_to_idx[rec.content_hash] = idx
 
+        cmap_path = root / "canonical_token_map.npy"
+        if cmap_path.is_file():
+            mem.set_canonical_token_map(np.load(cmap_path, allow_pickle=False))
+
         return mem
 
     def stats(self) -> dict[str, Any]:
@@ -1434,6 +1511,7 @@ class HashEngramMemory:
             "flat_active_slots": active_slots,
             "flat_load_factor": round(float(active_slots) / float(table_sz), 4) if table_sz > 0 else 0.0,
             "flat_normalized": bool(self.flat_normalized),
+            "canonical_keys": bool(self._canonical_map is not None),
             "min_flat_purity": float(self.min_flat_purity),
             "num_episodic": len(self._episodic),
             "verified_episodic": sum(1 for r in self._episodic if r.verified),

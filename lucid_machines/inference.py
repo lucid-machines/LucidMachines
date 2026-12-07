@@ -126,6 +126,8 @@ def build_junkie_v2_from_checkpoint(
     valid_fields = {f.name for f in dataclasses.fields(JunkieV2Config)}
     filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
     filtered["vocab_size"] = int(raw_cfg.get("vocab_size", vocab_size_fallback))
+    has_engram_gate = any(str(k).startswith("engram_gate.") for k in checkpoint["model_state_dict"])
+    filtered["use_memory_gate"] = bool(raw_cfg.get("use_memory_gate", False) or has_engram_gate)
     if device.type != "cuda":
         filtered["use_fp4"] = False
         filtered["use_fp8"] = False

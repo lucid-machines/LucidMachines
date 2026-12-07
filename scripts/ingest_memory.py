@@ -34,7 +34,11 @@ from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
 from lucid_machines.inference import _materialize_meta_buffers
 from lucid_machines.kernels.dispatcher import is_triton_available, set_turbo_mode
 from lucid_machines.model.base import get_model_spec
-from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
+from lucid_machines.model.engram_memory import (
+    DeltaNetMemoryCartridge,
+    HashEngramMemory,
+    build_canonical_token_map,
+)
 from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.junkie_v2 import (
     JunkieV2Config,
@@ -150,6 +154,9 @@ def _build_model_and_load(
     valid_fields = {f.name for f in dataclasses.fields(JunkieV2Config)}
     filtered = {k: v for k, v in spec_dict.items() if k in valid_fields}
     filtered["vocab_size"] = int(vocab_size if ckpt_payload is None else spec_dict.get("vocab_size", vocab_size))
+    if ckpt_payload is not None and "model_state_dict" in ckpt_payload:
+        has_gate = any(str(k).startswith("engram_gate.") for k in ckpt_payload["model_state_dict"])
+        filtered["use_memory_gate"] = bool(spec_dict.get("use_memory_gate", False) or has_gate)
     filtered["use_fp4"] = bool(use_fp4)
     filtered["use_fp8"] = bool(use_fp8 and not use_fp4)
     cfg = JunkieV2Config(**filtered)
@@ -348,6 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flat_max_load_factor", type=float, default=0.0, help="Auto-compact flat hash table when load factor exceeds this threshold (>0 enables compaction)")
     p.add_argument("--flat_min_purity", type=float, default=0.0, help="Minimum vector norm purity to retain and inject from normalized flat slots")
     p.add_argument("--flat_max_stopword_count", type=int, default=2000, help="Count threshold above which low-purity stopword slots are evicted during compaction")
+    p.add_argument("--canonical_keys", action=argparse.BooleanOptionalAction, default=False, help="Case/whitespace-canonicalize token IDs when hashing Tier 1 engram keys")
     p.add_argument("--cartridge_out", type=Path, default=None, help="Optional override path for saving/loading DeltaNetMemoryCartridge")
     return p
 
@@ -583,6 +591,8 @@ def main(
             write_surprise_threshold=float(args.write_surprise_threshold),
             recall_surprise_threshold=float(args.recall_surprise_threshold),
         )
+    if bool(args.canonical_keys) and memory._canonical_map is None:
+        memory.set_canonical_token_map(build_canonical_token_map(tok, model.vocab_size))
 
     if cart_path.is_file():
         cartridge = DeltaNetMemoryCartridge.load(cart_path)

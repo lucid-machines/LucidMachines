@@ -1,7 +1,7 @@
 """High-Performance Fused SwiGLU & GeLU Activation Kernels.
 
 Eliminates 50%+ of MLP activation VRAM overhead by computing analytical derivatives
-in-place, bypassing autograd's double-activation retention (Unsloth & Liger style).
+in-place, bypassing autograd's double-activation retention.
 """
 
 from __future__ import annotations

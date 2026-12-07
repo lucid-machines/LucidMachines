@@ -308,7 +308,7 @@ Non-generative Joint-Embedding Predictive Architecture (JEV) replaces vocabulary
 Non-generative Joint-Embedding Predictive Architecture (JEV) replaces vocabulary projections.
 Semantic Tube Prediction bounds prediction variance on Stiefel geodesic manifolds.
 Semantic Tube Prediction bounds prediction variance on Stiefel geodesic manifolds.
-DeepSeek-V3 load-balanced MoE routing executes with zero auxiliary loss gradients.
+Auxiliary-loss-free load-balanced MoE routing executes with zero auxiliary loss gradients.
 ================================================================================
 --------------------------------------------------------------------------------
 ================================================================================

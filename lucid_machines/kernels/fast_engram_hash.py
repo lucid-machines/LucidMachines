@@ -36,6 +36,7 @@ if is_triton_available():
 
     @triton.jit
     def _triton_fused_engram_ingest_kernel(
+        key_tokens_ptr,
         tokens_ptr,
         e_proj_ptr,
         flat_keys_ptr,
@@ -61,7 +62,7 @@ if is_triton_available():
         # Deterministic signed int64 SplitMix64 n-gram hash (0 remapped -> 1 sentinel).
         h = tl.full([BLOCK_T], NGRAM, dtype=tl.int64) * _GOLDEN_TL + _GOLDEN_TL
         for k in tl.static_range(NGRAM):
-            tok_k = tl.load(tokens_ptr + t_off + k, mask=active, other=0).to(tl.int64)
+            tok_k = tl.load(key_tokens_ptr + t_off + k, mask=active, other=0).to(tl.int64)
             h = h ^ ((tok_k + _GOLDEN_TL) * _MIX_C1_TL)
             h = h ^ ((h >> 30) & _MASK34_TL)
             h = h * _MIX_C1_TL
@@ -202,6 +203,7 @@ def _torch_engram_ingest_fallback(
     flat_counts: torch.Tensor,
     flat_next_tok: torch.Tensor,
     *,
+    key_tokens: torch.Tensor | None = None,
     ngram_sizes: Sequence[int] = (2, 3),
     max_probes: int = 4,
     max_count: int = 4096,
@@ -211,6 +213,7 @@ def _torch_engram_ingest_fallback(
     table_mask = table_size - 1
     vocab_size = int(e_proj.size(0))
     n_tok = int(tokens.numel())
+    k_src = tokens if key_tokens is None else key_tokens.reshape(-1)
     written = 0
 
     for n in ngram_sizes:
@@ -218,7 +221,7 @@ def _torch_engram_ingest_fallback(
         if n_tok <= n_int:
             continue
         n_items = n_tok - n_int
-        keys = compute_ngram_hashes(tokens[: n_tok - 1], n_int)  # [n_items]
+        keys = compute_ngram_hashes(k_src[: n_tok - 1], n_int)  # [n_items]
         next_toks = tokens[n_int : n_int + n_items].to(torch.int64)
         remaining = torch.ones((n_items,), dtype=torch.bool, device=tokens.device)
         best_slots = torch.zeros((n_items,), dtype=torch.int64, device=tokens.device)
@@ -315,12 +318,16 @@ def fast_engram_ingest_chunk(
     flat_counts: torch.Tensor,
     flat_next_tok: torch.Tensor,
     *,
+    key_tokens: torch.Tensor | None = None,
     ngram_sizes: Sequence[int] = (2, 3),
     max_probes: int = 4,
     max_count: int = 4096,
 ) -> dict[str, object]:
     """Index 1-D chunk of token IDs into open-addressed flat hash arrays (Triton on CUDA, PyTorch fallback)."""
     tok_1d = tokens.reshape(-1).contiguous()
+    key_1d = tok_1d if key_tokens is None else key_tokens.reshape(-1).contiguous()
+    if int(key_1d.numel()) != int(tok_1d.numel()):
+        raise ValueError(f"key_tokens length ({key_1d.numel()}) must match tokens ({tok_1d.numel()})")
     table_size = int(flat_keys.size(0))
     if table_size <= 0 or (table_size & (table_size - 1)) != 0:
         raise ValueError(f"flat_keys length must be a positive power of two, got {table_size}")
@@ -329,6 +336,7 @@ def fast_engram_ingest_chunk(
         is_turbo_mode_enabled()
         and is_triton_available()
         and tok_1d.is_cuda
+        and key_1d.is_cuda
         and e_proj.is_cuda
         and flat_keys.is_cuda
         and flat_vec_sums.is_cuda
@@ -354,6 +362,7 @@ def fast_engram_ingest_chunk(
                 n_items = n_tok - n_int
                 grid = (triton.cdiv(n_items, BLOCK_T),)
                 _triton_fused_engram_ingest_kernel[grid](
+                    key_1d,
                     tok_1d,
                     e_proj_c,
                     flat_keys,
@@ -384,6 +393,7 @@ def fast_engram_ingest_chunk(
         flat_vec_sums,
         flat_counts,
         flat_next_tok,
+        key_tokens=key_1d,
         ngram_sizes=ngram_sizes,
         max_probes=max_probes,
         max_count=max_count,

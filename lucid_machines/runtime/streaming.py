@@ -1,4 +1,4 @@
-"""High-Performance Layer Streaming Engine for Consumer GPUs (AirLLM / ZeRO-3 Style).
+"""High-Performance Layer Streaming Engine for Consumer GPUs (On-Demand CPU-RAM Offload).
 
 Enables training of models with billions of parameters (like triune-moe / junkie)
 on consumer GPUs with limited VRAM (e.g. 8GB RTX 5070) by virtualizing memory:

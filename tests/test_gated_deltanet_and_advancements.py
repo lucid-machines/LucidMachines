@@ -1,4 +1,4 @@
-"""Unit tests for Gated DeltaNet, DeepSeek-V3 router dynamic bias, and advanced optimizer features."""
+"""Unit tests for Gated DeltaNet, auxiliary-loss-free router dynamic bias, and optimizer features."""
 
 import math
 import unittest

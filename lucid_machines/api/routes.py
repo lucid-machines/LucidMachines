@@ -5847,7 +5847,7 @@ if HAS_FASTAPI:
             },
             "streaming": {
                 "id": "streaming",
-                "name": "🌊 AirLLM Streaming (<600 MB)",
+                "name": "🌊 Layer Streaming (<600 MB)",
                 "batch_size": 2,
                 "seq_len": 64,
                 "grad_accum_steps": 4,

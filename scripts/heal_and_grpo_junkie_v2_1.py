@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import json
 import math
 import random
 import sys
@@ -33,6 +34,7 @@ from lucid_machines.data import load_tokenizer  # noqa: E402
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer  # noqa: E402
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
+from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.fp4 import convert_to_nvfp4  # noqa: E402
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer  # noqa: E402
@@ -167,6 +169,27 @@ class _DomainBalancedShardSampler:
 _SFT_FAMILIES = ("modular_chain", "python_trace", "graph_shortest_path", "ast_bug_fix")
 
 
+def _load_sft_jsonl(path: Path) -> list[tuple[str, str]]:
+    """Load strictly train-split prompt/target SFT pairs from a JSONL file."""
+    rows: list[tuple[str, str]] = []
+    with open(path, "r", encoding="utf-8") as fp:
+        for raw in fp:
+            line = raw.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            p = str(obj.get("prompt", "")).strip()
+            t = str(obj.get("target", ""))
+            if p and t.strip():
+                rows.append((p, t))
+    return rows
+
+
+def _parse_loop_choices(spec: str) -> list[int]:
+    vals = [max(1, int(x.strip())) for x in str(spec).split(",") if x.strip()]
+    return vals or [2]
+
+
 def _sample_sft_batch(
     tokenizer: Any,
     task_gen: ProgrammaticTaskGenerator,
@@ -175,6 +198,8 @@ def _sample_sft_batch(
     seq_len: int,
     vocab_size: int,
     device: torch.device,
+    *,
+    sft_rows: Optional[list[tuple[str, str]]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack structured step-by-step QA / code reasoning samples with prompt loss masking."""
     eos_id = getattr(tokenizer, "eos_token_id", None)
@@ -186,10 +211,13 @@ def _sample_sft_batch(
         row_inp: list[int] = []
         row_lbl: list[int] = []
         while len(row_inp) < seq_len + 1:
-            fam = rng.choice(_SFT_FAMILIES)
-            samp = task_gen.generate_batch(fam, 1, difficulty=rng.choice([1, 2, 3]))[0]
-            prompt_txt = f"Question: {samp.prompt.strip()}\nLet's solve step by step.\nAnswer:"
-            target_txt = f" {samp.target.strip()}"
+            if sft_rows and rng.random() < 0.75:
+                prompt_txt, target_txt = rng.choice(sft_rows)
+            else:
+                fam = rng.choice(_SFT_FAMILIES)
+                samp = task_gen.generate_batch(fam, 1, difficulty=rng.choice([1, 2, 3]))[0]
+                prompt_txt = f"Question: {samp.prompt.strip()}\nLet's solve step by step.\nAnswer:"
+                target_txt = f" {samp.target.strip()}"
             p_ids = [int(t) % vocab_size for t in tokenizer.encode(prompt_txt).ids] or [1]
             t_ids = [int(t) % vocab_size for t in tokenizer.encode(target_txt).ids] or [sep_id]
             t_ids.append(sep_id)
@@ -240,6 +268,12 @@ def _evaluate_val_loss(
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     amp_ctx: Any,
     device: torch.device,
+    *,
+    num_loops: int = 2,
+    memory: Optional[HashEngramMemory] = None,
+    memory_alpha: float = 0.12,
+    dynamic_tokenizer: Optional[DynamicTokenizer] = None,
+    compress_mode: str = "order_pool",
 ) -> float:
     was_training = model.training
     model.eval()
@@ -251,13 +285,17 @@ def _evaluate_val_loss(
             with amp_ctx():
                 out = model(
                     inp,
-                    num_loops=2,
+                    num_loops=int(num_loops),
                     adaptive_halt=False,
                     return_dict=True,
                     update_stats=False,
                     targets=tgt,
                     use_chunked_ce=True,
                     ce_chunk_size=1024,
+                    memory=memory,
+                    memory_alpha=float(memory_alpha),
+                    dynamic_tokenizer=dynamic_tokenizer,
+                    compress_mode=compress_mode,
                 )
             if out.lm_loss is not None and math.isfinite(float(out.lm_loss.item())):
                 losses.append(float(out.lm_loss.item()))
@@ -309,6 +347,11 @@ def main() -> None:
         default="data/junkie_v2_shards/junkie_stage1:0.50,data/junkie_v2_shards/junkie_knowledge_2026:0.25,data/junkie_v2_shards/junkie_reasoning_2026:0.25",
     )
     parser.add_argument("--sft_ratio", type=float, default=0.15, help="Fraction of microbatches drawn from structured QA/CoT SFT mix")
+    parser.add_argument("--sft_jsonl", type=Path, default=None, help="Optional train-split-only math/reasoning SFT JSONL corpus")
+    parser.add_argument("--elastic_loops", type=str, default="2", help="Comma-separated loop depths sampled during healing (e.g. '2,3,4')")
+    parser.add_argument("--loop_aux_weight", type=float, default=0.0, help="Intermediate depth-2 hidden supervision weight when sampled loops > 2")
+    parser.add_argument("--lookahead_weight", type=float, default=0.0, help="Training-only 2-step lookahead auxiliary loss weight (0 inference params)")
+    parser.add_argument("--train_memory_gate", action="store_true", help="Enable & co-train Junkie MemoryResidualGate over Tier 1/3 memory")
     parser.add_argument("--eval_every", type=int, default=200)
     parser.add_argument("--val_batches", type=int, default=12)
     parser.add_argument("--allow_synthetic_fallback", action="store_true")
@@ -409,6 +452,27 @@ def main() -> None:
     if args.memory_dir is not None and (args.memory_dir / "memory_meta.json").is_file():
         engram_mem = HashEngramMemory.load(args.memory_dir)
 
+    param_roles: dict[str, str] = {}
+    if args.train_memory_gate:
+        gate = model.enable_memory_gate().to(device=device, dtype=load_dtype)
+        for p in gate.parameters():
+            p.requires_grad_(True)
+        for n, _ in gate.named_parameters():
+            param_roles[f"engram_gate.{n}"] = "base"
+
+    loop_choices = _parse_loop_choices(args.elastic_loops)
+    sft_rows = _load_sft_jsonl(args.sft_jsonl) if (args.sft_jsonl is not None and args.sft_jsonl.is_file()) else []
+    if sft_rows:
+        print(f"[SFT Mix] loaded {len(sft_rows):,} train-split rows from {args.sft_jsonl}", flush=True)
+
+    lookahead_proj: Optional[nn.Linear] = None
+    lookahead_opt: Optional[torch.optim.Optimizer] = None
+    if float(args.lookahead_weight) > 0.0:
+        lookahead_proj = nn.Linear(model.hidden_dim, model.hidden_dim, bias=False).to(device=device, dtype=load_dtype)
+        with torch.no_grad():
+            lookahead_proj.weight.zero_()
+        lookahead_opt = torch.optim.AdamW(lookahead_proj.parameters(), lr=args.lr, weight_decay=0.01)
+
     optimizer = CentroidSteerOptimizer(
         model,
         lr=args.lr,
@@ -418,6 +482,7 @@ def main() -> None:
         use_8bit_base=(device.type == "cuda"),
         surprise_orth_blend=True,
         transport_drift_clip=1.0,
+        param_roles=(param_roles or None),
     )
     if args.layer_streaming and device.type == "cuda":
         enable_layer_streaming(
@@ -439,11 +504,44 @@ def main() -> None:
     val_batches = sampler.sample_val_batches(args.val_batches, args.batch_size, device=torch.device("cpu"), seed=args.seed + 999)
     task_gen = ProgrammaticTaskGenerator(seed=args.seed + 101)
     sft_rng = random.Random(args.seed + 202)
+    loop_rng = random.Random(args.seed + 303)
     save_path = out_dir / "healed_best.pt"
+    eval_depth4 = max(loop_choices) >= 4
+
+    def _run_val() -> tuple[float, float, Optional[float]]:
+        v2 = _evaluate_val_loss(
+            model,
+            val_batches,
+            amp_ctx,
+            device,
+            num_loops=2,
+            memory=engram_mem,
+            memory_alpha=args.memory_alpha,
+            dynamic_tokenizer=dyn_tok,
+            compress_mode=args.compress_mode,
+        )
+        v4: Optional[float] = None
+        if eval_depth4:
+            v4 = _evaluate_val_loss(
+                model,
+                val_batches,
+                amp_ctx,
+                device,
+                num_loops=4,
+                memory=engram_mem,
+                memory_alpha=args.memory_alpha,
+                dynamic_tokenizer=dyn_tok,
+                compress_mode=args.compress_mode,
+            )
+            val_score = 0.5 * (v2 + v4) if (math.isfinite(v2) and math.isfinite(v4)) else v2
+        else:
+            val_score = v2
+        return val_score, v2, v4
 
     best_loss = float("inf")
-    best_val_loss = _evaluate_val_loss(model, val_batches, amp_ctx, device)
-    print(f"[Heal 0/{args.heal_steps}] init_val_loss={best_val_loss:.4f} coda_alpha={args.start_coda_alpha:.3f}", flush=True)
+    best_val_loss, init_v2, init_v4 = _run_val()
+    v4_str = f" val_l4={init_v4:.4f}" if init_v4 is not None else ""
+    print(f"[Heal 0/{args.heal_steps}] init_val={best_val_loss:.4f} val_l2={init_v2:.4f}{v4_str} coda_alpha={args.start_coda_alpha:.3f}", flush=True)
 
     def _save_best(cur_alpha: float, val_l: float, grpo_n: int = 0) -> None:
         prev_alpha = float(model.config.coda_sdpa_alpha)
@@ -483,22 +581,33 @@ def main() -> None:
             prog = (step - warmup) / max(1, args.heal_steps - warmup)
             cur_lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         optimizer.set_lr(cur_lr)
+        if lookahead_opt is not None:
+            for pg in lookahead_opt.param_groups:
+                pg["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
+        if lookahead_opt is not None:
+            lookahead_opt.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
         for _ in range(max(1, args.grad_accum)):
             if tokenizer is not None and float(args.sft_ratio) > 0.0 and sft_rng.random() < float(args.sft_ratio):
-                inp, tgt = _sample_sft_batch(tokenizer, task_gen, sft_rng, args.batch_size, args.seq_len, model.vocab_size, device)
+                inp, tgt = _sample_sft_batch(
+                    tokenizer, task_gen, sft_rng, args.batch_size, args.seq_len, model.vocab_size, device, sft_rows=sft_rows
+                )
             else:
                 inp, tgt = sampler.sample_batch(args.batch_size, device=device)
+            t_loops = loop_rng.choice(loop_choices)
+            want_loop_aux = (t_loops > 2 and float(args.loop_aux_weight) > 0.0)
+            want_la = (lookahead_proj is not None and float(args.lookahead_weight) > 0.0 and tgt.size(1) > 2)
             with amp_ctx():
                 out = model(
                     inp,
-                    num_loops=2,
+                    num_loops=t_loops,
                     adaptive_halt=False,
                     return_dict=True,
                     update_stats=True,
                     compute_jev_loss=True,
+                    collect_loop_hiddens=want_loop_aux,
                     targets=tgt,
                     use_chunked_ce=True,
                     ce_chunk_size=1024,
@@ -506,8 +615,25 @@ def main() -> None:
                     memory_alpha=args.memory_alpha,
                     dynamic_tokenizer=dyn_tok,
                     compress_mode=args.compress_mode,
+                    return_coda_hidden=want_la,
                 )
                 micro_loss = out.lm_loss + (0.05 * out.jev_loss if out.jev_loss is not None else 0.0)
+                if want_loop_aux and len(out.loop_hiddens) >= 2:
+                    h_mid_norm = model._run_coda_norm(out.loop_hiddens[1], update_stats=False)
+                    aux_loss = chunked_cross_entropy_from_hidden(
+                        h_mid_norm, model.final_head, tgt, chunk_size=1024, ignore_index=-100, force_chunked=True
+                    )
+                    micro_loss = micro_loss + float(args.loop_aux_weight) * aux_loss
+                if want_la and out.coda_hidden is not None:
+                    tgt_la = tgt[:, 1:].clone()
+                    tgt_la[tgt[:, :-1] == -100] = -100
+                    if bool((tgt_la != -100).any().item()):
+                        h_base = out.coda_hidden[:, :-1, :]
+                        h_la = model.final_norm(h_base + lookahead_proj(h_base))
+                        la_loss = chunked_cross_entropy_from_hidden(
+                            h_la, model.final_head, tgt_la, chunk_size=1024, ignore_index=-100, force_chunked=True
+                        )
+                        micro_loss = micro_loss + float(args.lookahead_weight) * la_loss
             scaled = micro_loss / float(max(1, args.grad_accum))
             scaled.backward()
             step_loss_sum += float(micro_loss.detach().item())
@@ -517,43 +643,64 @@ def main() -> None:
         if math.isfinite(avg_loss):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            if lookahead_opt is not None and lookahead_proj is not None:
+                torch.nn.utils.clip_grad_norm_(lookahead_proj.parameters(), 1.0)
+                lookahead_opt.step()
             if avg_loss < best_loss:
                 best_loss = avg_loss
         else:
             optimizer.zero_grad(set_to_none=True)
+            if lookahead_opt is not None:
+                lookahead_opt.zero_grad(set_to_none=True)
 
         val_l: Optional[float] = None
+        val_l2: Optional[float] = None
+        val_l4: Optional[float] = None
         if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.heal_steps):
-            val_l = _evaluate_val_loss(model, val_batches, amp_ctx, device)
+            val_l, val_l2, val_l4 = _run_val()
             if val_l < best_val_loss:
                 best_val_loss = val_l
                 _save_best(cur_alpha, best_val_loss, 0)
-                print(f"[Heal {step}/{args.heal_steps}] NEW BEST val_loss={best_val_loss:.4f} (saved)", flush=True)
+                extra_v = f" (l2={val_l2:.4f}, l4={val_l4:.4f})" if val_l4 is not None else ""
+                print(f"[Heal {step}/{args.heal_steps}] NEW BEST val_loss={best_val_loss:.4f}{extra_v} (saved)", flush=True)
 
         if step <= 3 or step % 10 == 0 or step == args.heal_steps:
             vram_mb = (torch.cuda.max_memory_allocated() / 1e6) if device.type == "cuda" else 0.0
             elapsed_s = time.time() - t0
+            gate_scale = (
+                round(float(torch.tanh(model.engram_gate.out_scale).item()), 4)
+                if model.engram_gate is not None
+                else None
+            )
             rec = {
                 "step": step,
                 "loss": round(avg_loss, 4),
                 "best_loss": round(best_loss, 4),
                 "val_loss": (round(val_l, 4) if val_l is not None else None),
+                "val_l2": (round(val_l2, 4) if val_l2 is not None else None),
+                "val_l4": (round(val_l4, 4) if val_l4 is not None else None),
                 "best_val_loss": (round(best_val_loss, 4) if math.isfinite(best_val_loss) else None),
                 "coda_sdpa_alpha": round(cur_alpha, 3),
+                "engram_gate_scale": gate_scale,
                 "lr": round(cur_lr, 7),
                 "peak_vram_mb": round(vram_mb, 1),
                 "elapsed_s": round(elapsed_s, 1),
             }
             heal_log.append(rec)
             vram_str = f" vram={vram_mb:.0f}MB" if device.type == "cuda" else ""
+            gate_str = f" mem_gate={gate_scale:+.4f}" if gate_scale is not None else ""
             print(
                 f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} "
-                f"coda_alpha={cur_alpha:.3f} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
+                f"coda_alpha={cur_alpha:.3f}{gate_str} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
                 flush=True,
             )
 
     # Free healing optimizer states cleanly before verifiable GRPO RL phase
     del optimizer
+    if lookahead_opt is not None:
+        del lookahead_opt
+    if lookahead_proj is not None:
+        del lookahead_proj
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -588,7 +735,7 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    post_grpo_val = _evaluate_val_loss(model, val_batches, amp_ctx, device) if grpo_log else best_val_loss
+    post_grpo_val = _run_val()[0] if grpo_log else best_val_loss
     if (not save_path.is_file()) or (not math.isfinite(best_val_loss)) or (post_grpo_val <= best_val_loss + 0.05):
         best_val_loss = min(best_val_loss, post_grpo_val) if math.isfinite(post_grpo_val) else best_val_loss
         _save_best(args.end_coda_alpha, best_val_loss, len(grpo_log))

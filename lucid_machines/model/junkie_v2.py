@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden, fast_cross_entropy
 
 from .block import TransformerBlock
+from .engram_memory import MemoryResidualGate
 from .jev import DualSignalHaltingGate, EMALatentTargetEncoder, JEVLatentPredictor, JEVObjective
 from .moe import MoE_FFN
 from .norms import RMSNorm, StepConditionedRMSNorm
@@ -52,6 +53,7 @@ class JunkieV2Config:
     coda_use_sdpa: bool = False
     coda_sdpa_alpha: float = 0.0
     per_token_halting: bool = False
+    use_memory_gate: bool = False
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -77,6 +79,7 @@ class JunkieV2Output:
     jev_loss: Optional[torch.Tensor] = None
     lm_loss: Optional[torch.Tensor] = None
     converged_hidden: Optional[torch.Tensor] = None
+    coda_hidden: Optional[torch.Tensor] = None
     loop_hiddens: list[torch.Tensor] = field(default_factory=list)
     prelude_hidden: Optional[torch.Tensor] = None
     calm_margins: list[float] = field(default_factory=list)
@@ -227,12 +230,20 @@ class JunkieV2Transformer(nn.Module):
 
         self.final_norm = RMSNorm(self.hidden_dim)
         self.final_head = nn.Linear(self.hidden_dim, self.vocab_size, bias=False)
+        self.engram_gate: Optional[MemoryResidualGate] = (
+            MemoryResidualGate(self.hidden_dim) if config.use_memory_gate else None
+        )
         self.apply(self._init_weights)
         self.token_embed.weight = self.final_head.weight
         # Re-apply identity & zero inits after apply(_init_weights)
         with torch.no_grad():
             nn.init.eye_(self.ema_target.proj.weight)
             self.recurrent_gate.zero_()
+            if self.engram_gate is not None:
+                nn.init.eye_(self.engram_gate.proj.weight)
+                nn.init.zeros_(self.engram_gate.gate[-1].weight)
+                nn.init.constant_(self.engram_gate.gate[-1].bias, -2.0)
+                self.engram_gate.out_scale.zero_()
             for sn in self.loop_step_norms:
                 nn.init.zeros_(sn.step_mlp[-1].weight)
                 nn.init.zeros_(sn.step_mlp[-1].bias)
@@ -252,6 +263,17 @@ class JunkieV2Transformer(nn.Module):
     @torch.no_grad()
     def set_recurrent_gate_value(self, value: float) -> None:
         self.recurrent_gate.fill_(float(value))
+
+    def enable_memory_gate(self) -> MemoryResidualGate:
+        """Enable and return the learnable MemoryResidualGate on matching device/dtype."""
+        self.config.use_memory_gate = True
+        if self.engram_gate is None:
+            gate = MemoryResidualGate(self.hidden_dim)
+            ref = getattr(self.final_norm, "weight", None)
+            if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
+                gate = gate.to(device=ref.device, dtype=ref.dtype)
+            self.engram_gate = gate
+        return self.engram_gate
 
     @torch.no_grad()
     def set_coda_sdpa_alpha(self, alpha: float) -> None:
@@ -533,6 +555,7 @@ class JunkieV2Transformer(nn.Module):
         compress_mode: str = "order_pool",
         past_key_values: Optional[dict[str, Any]] = None,
         use_cache: bool = False,
+        return_coda_hidden: bool = False,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
@@ -603,6 +626,7 @@ class JunkieV2Transformer(nn.Module):
                 lookup_ids,
                 x,
                 alpha=float(memory_alpha),
+                gate=self.engram_gate,
                 start_pos=engram_start_pos,
             )
             if engram_hits > 0:
@@ -713,7 +737,9 @@ class JunkieV2Transformer(nn.Module):
                 and t_idx < T_loops
                 and s_val >= float(getattr(memory, "recall_surprise_threshold", 0.08))
             ):
-                delta_ep, ep_hits = memory.retrieve_episodic_residual(h, alpha=float(memory_alpha))
+                delta_ep, ep_hits = memory.retrieve_episodic_residual(
+                    h, alpha=float(memory_alpha), gate=self.engram_gate
+                )
                 if ep_hits:
                     h = h + delta_ep.to(device=h.device, dtype=h.dtype)
                     episodic_recalls += len(ep_hits)
@@ -777,6 +803,7 @@ class JunkieV2Transformer(nn.Module):
                     memory_cartridge.set_state("loop_core", idx, st)
 
         lm_loss_val: Optional[torch.Tensor] = None
+        coda_hidden_val: Optional[torch.Tensor] = None
         if targets is not None and use_chunked_ce and precomputed_logits is None:
             coda_capture: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             h_norm = self._run_coda_norm(
@@ -789,6 +816,8 @@ class JunkieV2Transformer(nn.Module):
                 use_cache=caching,
                 out_coda_states=coda_capture,
             )
+            if return_coda_hidden:
+                coda_hidden_val = h_norm
             if caching and coda_capture is not None:
                 new_coda_states = coda_capture
             lm_loss_val = chunked_cross_entropy_from_hidden(
@@ -851,6 +880,7 @@ class JunkieV2Transformer(nn.Module):
             jev_loss=jev_loss_val,
             lm_loss=lm_loss_val,
             converged_hidden=h,
+            coda_hidden=coda_hidden_val,
             loop_hiddens=loop_hiddens,
             prelude_hidden=h_prelude if collect_loop_hiddens else None,
             calm_margins=calm_margins,
