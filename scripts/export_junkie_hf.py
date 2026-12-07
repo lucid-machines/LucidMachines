@@ -4,9 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
-from lucid_machines.export.junkie_hf_export import export_junkie_v2_to_huggingface
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from lucid_machines.export.junkie_hf_export import export_junkie_v2_to_huggingface  # noqa: E402
 
 
 def main() -> None:

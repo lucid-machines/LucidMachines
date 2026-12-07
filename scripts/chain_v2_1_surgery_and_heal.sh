@@ -5,6 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 source /home/yasho4867/venvs/triune/bin/activate
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export MALLOC_MMAP_THRESHOLD_="131072"
 export HF_HUB_DISABLE_XET="1"
@@ -157,39 +158,40 @@ fi
 # Stage 10b: Clean Anti-Saturation Memory Ingestion directly from upgraded Junkie v2.1
 V21_MEM="${V21_DIR}/memory_pack_v2_1"
 CURRENT_STAGE="stage_10b_clean_memory_ingest"
-mkdir -p "$V21_MEM"
-for tier in junkie_stage1 junkie_knowledge_2026 junkie_reasoning_2026; do
-    tier_dir="data/junkie_v2_shards/${tier}"
-    if [ -d "$tier_dir" ] && compgen -G "${tier_dir}/*.bin" >/dev/null 2>&1; then
-        log "Stage 10b: Ingesting clean anti-saturation memory for ${tier} on healed Junkie v2.1"
-        write_status "$CURRENT_STAGE" "running" "Ingesting ${tier} into ${V21_MEM} ((3,4)-grams, purity>=0.35, load<=70%)"
-        python3 -u scripts/ingest_memory.py \
-            --checkpoint "${V21_DIR}/healed_best.pt" \
-            --tokenizer_path triune_tokenizer.json \
-            --device cuda \
-            --nvfp4 \
-            --fineweb_bin "$tier_dir" \
-            --max_memmap_tokens 150000000 \
-            --fast_engram \
-            --ngram_sizes 3,4 \
-            --flat_table_size 4194304 \
-            --normalize_flat_engrams \
-            --flat_max_load_factor 0.70 \
-            --flat_min_purity 0.35 \
-            --flat_max_stopword_count 2000 \
-            --neural_max_tokens 1500000 \
-            --batch_size 8 \
-            --chunk_size 512 \
-            --max_engrams 500000 \
-            --max_episodic 30000 \
-            --memory_dir "$V21_MEM" \
-            --cartridge_out "${V21_MEM}/cartridge_${tier}.pt" \
-            --cursor_file "ingest_cursor_${tier}.json" 2>&1 | tee -a "$LOG_FILE"
-    fi
-done
+if [ ! -f "${V21_MEM}/cartridge.pt" ] || [ ! -f "${V21_MEM}/memory_meta.json" ]; then
+    mkdir -p "$V21_MEM"
+    for tier in junkie_stage1 junkie_knowledge_2026 junkie_reasoning_2026; do
+        tier_dir="data/junkie_v2_shards/${tier}"
+        if [ -d "$tier_dir" ] && compgen -G "${tier_dir}/*.bin" >/dev/null 2>&1; then
+            log "Stage 10b: Ingesting clean anti-saturation memory for ${tier} on healed Junkie v2.1"
+            write_status "$CURRENT_STAGE" "running" "Ingesting ${tier} into ${V21_MEM} ((3,4)-grams, purity>=0.35, load<=70%)"
+            python3 -u scripts/ingest_memory.py \
+                --checkpoint "${V21_DIR}/healed_best.pt" \
+                --tokenizer_path triune_tokenizer.json \
+                --device cuda \
+                --nvfp4 \
+                --fineweb_bin "$tier_dir" \
+                --max_memmap_tokens 150000000 \
+                --fast_engram \
+                --ngram_sizes 3,4 \
+                --flat_table_size 4194304 \
+                --normalize_flat_engrams \
+                --flat_max_load_factor 0.70 \
+                --flat_min_purity 0.35 \
+                --flat_max_stopword_count 2000 \
+                --neural_max_tokens 1500000 \
+                --batch_size 8 \
+                --chunk_size 512 \
+                --max_engrams 500000 \
+                --max_episodic 30000 \
+                --memory_dir "$V21_MEM" \
+                --cartridge_out "${V21_MEM}/cartridge_${tier}.pt" \
+                --cursor_file "ingest_cursor_${tier}.json" 2>&1 | tee -a "$LOG_FILE"
+        fi
+    done
 
-log "Stage 10b: Blending domain DeltaNet cartridges (0.50 stage1 / 0.25 knowledge / 0.25 reasoning) and reporting health"
-python3 - "$V21_MEM" <<'PY' 2>&1 | tee -a "$LOG_FILE"
+    log "Stage 10b: Blending domain DeltaNet cartridges (0.50 stage1 / 0.25 knowledge / 0.25 reasoning) and reporting health"
+    python3 - "$V21_MEM" <<'PY' 2>&1 | tee -a "$LOG_FILE"
 import pathlib, sys
 import numpy as np
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
@@ -226,6 +228,7 @@ print(
     f"load={st['flat_load_factor']:.2%} mean_purity={mean_p:.4f} count_median={med_c:.1f} count_max={max_c:,}"
 )
 PY
+fi
 
 # Stage 10c: Downstream Evaluation on Junkie v2.1 + Clean Memory
 CURRENT_STAGE="stage_10c_v2_1_with_memory_eval"

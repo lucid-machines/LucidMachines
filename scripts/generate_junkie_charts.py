@@ -104,7 +104,9 @@ def collect_series(bench_dir: Path) -> tuple[dict[str, Any], list[dict[str, Any]
     stage_specs = [
         (bench_dir / "junkie_v2_1.5b_pre_evolve.json", "Junkie v2 Pre-Evolve (Stage 1)", 90.1, JUNKIE_STAGE1),
         (bench_dir / "junkie_v2_1.5b_post_evolve_memory.json", "Junkie v2 + Memory Evolve (Stage 4)", 90.1, JUNKIE_STAGE4),
-        (bench_dir / "junkie_v2_1.5b_post_sleep_memory.json", "Junkie v2 by Lucid Machines (Full Stack)", 90.1, JUNKIE_PRIMARY),
+        (bench_dir / "junkie_v2_1.5b_post_sleep_memory.json", "Junkie v2 Sleep-Evolved (Stage 6)", 90.1, JUNKIE_STAGE4),
+        (bench_dir / "junkie_v2_1_upgraded_memory.json", "Junkie v2.1 + Clean Memory (Stage 10c)", 90.9, "#34D399"),
+        (bench_dir / "junkie_v2_1_no_memory.json", "Junkie v2.1 by Lucid Machines (Full Stack)", 90.9, JUNKIE_PRIMARY),
     ]
     junkie_stages = [
         entry
@@ -186,7 +188,7 @@ def render_svg_efficiency(pythia: dict[str, Any], junkie_stages: list[dict[str, 
         lbl_y = sy - 14 if st is hero else sy + 18
         lines.append(f'<text x="{sx + 10:.1f}" y="{lbl_y:.1f}" fill="{st["color"]}" font-size="12" font-weight="700" font-family="Inter,Segoe UI,Arial,sans-serif">{html.escape(st["label"])} ({st["avg4_acc"]:.2f}%)</text>')
 
-    lines.append(f'<text x="{pad_l}" y="{h - 20}" fill="{TEXT_MUTED}" font-size="11" font-family="Inter,Segoe UI,Arial,sans-serif">Source: EleutherAI/pythia evals/pythia-v1 vs Junkie v2 local evals ({html.escape(hero["mode"])} @ 90.1M gradient tokens)</text>')
+    lines.append(f'<text x="{pad_l}" y="{h - 20}" fill="{TEXT_MUTED}" font-size="11" font-family="Inter,Segoe UI,Arial,sans-serif">Source: EleutherAI/pythia evals/pythia-v1 vs Junkie v2.1 local evals ({html.escape(hero["mode"])} @ {format_tokens(hero["grad_tokens_m"])} gradient tokens)</text>')
     lines.append("</svg>")
     out_svg.write_text("\n".join(lines), encoding="utf-8")
 
@@ -203,7 +205,7 @@ def render_svg_leaderboard(pythia: dict[str, Any], hero: dict[str, Any], out_svg
         return ckpt["avg4_acc"] if tkey == "__avg4__" else ckpt["tasks"][tkey]["acc"]
 
     bars_spec = [
-        ("Junkie v2 by Lucid Machines (90.1M grad tok)", JUNKIE_PRIMARY, lambda t: hero["avg4_acc"] if t == "__avg4__" else hero["core_tasks"][t]),
+        (f"Junkie by Lucid Machines ({format_tokens(hero['grad_tokens_m'])} grad tok)", JUNKIE_PRIMARY, lambda t: hero["avg4_acc"] if t == "__avg4__" else hero["core_tasks"][t]),
         ("Pythia-410M @ 134M tok", "#0EA5E9", lambda t: _p_val("pythia-410m", 64, t)),
         ("Pythia-1.4B @ 134M tok", "#8B5CF6", lambda t: _p_val("pythia-1.4b", 64, t)),
         ("Pythia-1.4B @ 2.10B tok (23x grad tok)", "#475569", lambda t: _p_val("pythia-1.4b", 1000, t)),
@@ -300,7 +302,7 @@ def render_matplotlib_charts(pythia: dict[str, Any], junkie_stages: list[dict[st
             edgecolors="#FFFFFF",
             linewidths=1.3 if is_hero else 1.0,
             zorder=5 if is_hero else 4,
-            label=f"{st['label']} ({st['avg4_acc']:.2f}% @ 90.1M tok)",
+            label=f"{st['label']} ({st['avg4_acc']:.2f}% @ {format_tokens(st['grad_tokens_m'])} tok)",
         )
         y_off = 12 if is_hero else (-15 if idx == 0 else 8)
         x_off = 14
