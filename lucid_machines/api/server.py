@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import hmac
 import ipaddress
@@ -17,8 +18,9 @@ try:
     import fastapi
     import uvicorn
     from fastapi.staticfiles import StaticFiles
+    from starlette.middleware.gzip import GZipMiddleware
 
-    from .routes import router
+    from .routes import pytorch_state, router
     from .workspace_routes import workspace_router
 
     HAS_FASTAPI = True
@@ -27,6 +29,8 @@ except ImportError:
     uvicorn = None
     router = None
     workspace_router = None
+    pytorch_state = None
+    GZipMiddleware = None
 
 
 def _get_env(name: str, default: str = "") -> str:
@@ -215,6 +219,10 @@ def create_app():
         lifespan=lifespan,
     )
 
+    if GZipMiddleware is not None:
+        # Local clients still win from smaller JS/CSS/JSON payloads on disk.
+        app.add_middleware(GZipMiddleware, minimum_size=1024)
+
     @app.get("/healthz", include_in_schema=False)
     async def health_check():
         """Cheap process/liveness check for desktop supervisors and startup probes."""
@@ -229,6 +237,14 @@ def create_app():
     @app.middleware("http")
     async def restrict_remote_api(request, call_next):
         """Enforce Origin/Host validation, payload limits, bearer auth on remote/proxied requests, and security headers."""
+        # 0. Hold API traffic until a deferred startup checkpoint restore has
+        # finished, so no endpoint observes a half-initialised engine. The UI
+        # shell, static assets and /healthz stay immediately available.
+        if pytorch_state is not None and request.url.path.startswith(("/v1/", "/api/")):
+            restore_event = getattr(pytorch_state, "startup_restore_event", None)
+            if restore_event is not None and not restore_event.is_set():
+                await asyncio.to_thread(restore_event.wait, 240.0)
+
         # 1. Request payload size cap
         max_bytes_str = _get_env("MAX_REQUEST_BYTES", str(10 * 1024 * 1024))
         try:

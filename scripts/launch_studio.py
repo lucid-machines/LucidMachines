@@ -9,6 +9,9 @@ from pathlib import Path
 
 os.environ.setdefault("PYTHONUTF8", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+# Let the desktop shell load /healthz and the UI while the active checkpoint
+# streams from disk; the API gates on restore completion.
+os.environ.setdefault("LUCID_MACHINES_DEFER_STARTUP_RESTORE", "1")
 if sys.platform == "win32":
     # On Windows WDDM, expandable_segments:True triggers internal assertion failures
     # in CUDACachingAllocator.cpp:487 (!handles_.at(i)) when allocations expand or page to host memory.

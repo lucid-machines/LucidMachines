@@ -842,6 +842,11 @@ if HAS_FASTAPI:
             self.last_sample_decode = ""
             self._prefetch_thread: Optional[threading.Thread] = None
             self._prefetch_running = True
+            # Set once the startup checkpoint restore has finished. The desktop
+            # launcher can defer that restore so /healthz and the UI shell are
+            # available while multi-GB weights stream from disk.
+            self.startup_restore_event = threading.Event()
+            self.startup_restore_event.set()
 
             # Hugging Face Direct Streaming State & Authentication
             self.hf_token = os.environ.get("HF_TOKEN", "") or os.environ.get("HUGGING_FACE_HUB_TOKEN", "")
@@ -1039,17 +1044,51 @@ if HAS_FASTAPI:
                     target_ckpt = ckpts[0]
 
                 if target_ckpt is not None:
-                    try:
-                        self.load_model_checkpoint(target_ckpt, restore_optimizer=True)
-                        if self.total_tokens_trained > 0:
-                            msg = f"[Triune Engine] Restored {self.total_tokens_trained:,} historical cumulative trained tokens from previous sessions (step {self.step})."
-                            self.logs.insert(0, msg)
-                            print(msg)
-                        loaded_msg = f"[Triune Engine] Auto-restored weights from active checkpoint: {target_ckpt.name}"
-                        self.logs.insert(0, loaded_msg)
-                        print(loaded_msg)
-                    except Exception as exc:
-                        self.logs.insert(0, f"[Triune Engine] Startup checkpoint {target_ckpt.name} bypassed: {exc}")
+                    defer_restore = os.environ.get("LUCID_MACHINES_DEFER_STARTUP_RESTORE", "").strip().lower() in {
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    }
+                    if defer_restore:
+                        self.startup_restore_event.clear()
+
+                        def _deferred_restore() -> None:
+                            self._restore_startup_checkpoint(target_ckpt)
+                            # The lifespan warmup ran before the weights landed,
+                            # so queue kernel warmup again now that they have.
+                            try:
+                                self.schedule_cuda_inference_warmup()
+                            except Exception:
+                                pass
+
+                        threading.Thread(
+                            target=_deferred_restore,
+                            name="studio-startup-restore",
+                            daemon=True,
+                        ).start()
+                        print(f"[Triune Engine] Deferred startup restore queued for {target_ckpt.name}")
+                    else:
+                        self._restore_startup_checkpoint(target_ckpt)
+
+        def wait_for_startup_restore(self, timeout: Optional[float] = None) -> bool:
+            """Block until the (possibly deferred) startup checkpoint restore finishes."""
+            return self.startup_restore_event.wait(timeout)
+
+        def _restore_startup_checkpoint(self, target_ckpt: Path) -> None:
+            try:
+                self.load_model_checkpoint(target_ckpt, restore_optimizer=True)
+                if self.total_tokens_trained > 0:
+                    msg = f"[Triune Engine] Restored {self.total_tokens_trained:,} historical cumulative trained tokens from previous sessions (step {self.step})."
+                    self.logs.insert(0, msg)
+                    print(msg)
+                loaded_msg = f"[Triune Engine] Auto-restored weights from active checkpoint: {target_ckpt.name}"
+                self.logs.insert(0, loaded_msg)
+                print(loaded_msg)
+            except Exception as exc:
+                self.logs.insert(0, f"[Triune Engine] Startup checkpoint {target_ckpt.name} bypassed: {exc}")
+            finally:
+                self.startup_restore_event.set()
 
         def _save_persisted_session_state(self):
             """Persist session cumulative tokens and metadata to checkpoints/session_state.json."""
