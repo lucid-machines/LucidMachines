@@ -264,6 +264,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         f"[Evolution Stack] device={device} SM={caps.compute_capability[0]}.{caps.compute_capability[1]} "
         f"bf16={caps.bf16_supported} fp4={caps.fp4_gemm} nvfp4_frozen={bool(args.nvfp4_frozen_logic_experts)} "
         f"turbo={device.type == 'cuda'} triangular_core=True muon=True",
+        file=sys.stderr,
         flush=True,
     )
     amp_ctx = (lambda: torch.amp.autocast("cuda", dtype=torch.bfloat16)) if device.type == "cuda" else contextlib.nullcontext
@@ -274,6 +275,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         dyn_tok = DynamicTokenizer.load_rules(args.dynamic_vocab_rules, base_tokenizer=tokenizer)
         print(
             f"[DynamicTokenizer] Loaded frozen rules vocab_size={dyn_tok.vocab_size} compress_mode={args.compress_mode}",
+            file=sys.stderr,
             flush=True,
         )
     vocab_size = int(dyn_tok.vocab_size if dyn_tok is not None else (tokenizer.get_vocab_size() if tokenizer is not None else 4096))
@@ -291,7 +293,7 @@ def main(argv: Optional[list[str]] = None) -> dict[str, Any]:
         vram_gb = float(torch.cuda.get_device_properties(device).total_memory) / float(1024**3)
         ckpt_mode = "full" if vram_gb < 12.0 else "moe"
         model.enable_gradient_checkpointing(True, mode=ckpt_mode)
-        print(f"[Evolution Stack] GradientCheckpointing={ckpt_mode} (vram={vram_gb:.2f}GB)", flush=True)
+        print(f"[Evolution Stack] GradientCheckpointing={ckpt_mode} (vram={vram_gb:.2f}GB)", file=sys.stderr, flush=True)
 
     engram_mem: Optional[HashEngramMemory] = None
     mem_cartridge: Optional[DeltaNetMemoryCartridge] = None
