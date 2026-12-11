@@ -14,11 +14,16 @@ from .base import (
     register_model,
 )
 from .block import TransformerBlock
+from .engram_memory import DeltaNetMemoryCartridge, HashEngramMemory, MemoryResidualGate
 from .factory import build_model
 from .fp4 import FP4Linear
 from .fp8 import FP8Linear
 from .jev import (
+    CALMJEVCalibrationResult,
+    ConformalCALMHaltingCalibrator,
     ContinuousLatentExitRouter,
+    DualSignalHaltingGate,
+    EMALatentTargetEncoder,
     JEVExitRouter,
     JEVLatentPredictor,
     JEVObjective,
@@ -29,9 +34,10 @@ from .jev import (
     TriuneLatentObjective,
     TriuneLatentPredictor,
 )
+from .junkie_v2 import JunkieV2Config, JunkieV2Output, JunkieV2Transformer
 from .manifold_embedding import UniversalAdaptiveEmbedding
 from .moe import MoE_FFN, RoutingResult
-from .norms import RMSNorm
+from .norms import RMSNorm, StepConditionedRMSNorm
 from .rotary import RotaryEmbedding, apply_rotary, rotate_half
 from .router import GumbelSoftmaxRouter
 from .speculative import SelfSpeculativeGenerator
@@ -51,6 +57,17 @@ __all__ = [
     "MoE_FFN",
     "RoutingResult",
     "RMSNorm",
+    "StepConditionedRMSNorm",
+    "JunkieV2Config",
+    "JunkieV2Output",
+    "JunkieV2Transformer",
+    "DeltaNetMemoryCartridge",
+    "HashEngramMemory",
+    "MemoryResidualGate",
+    "DualSignalHaltingGate",
+    "EMALatentTargetEncoder",
+    "CALMJEVCalibrationResult",
+    "ConformalCALMHaltingCalibrator",
     "RotaryEmbedding",
     "apply_rotary",
     "rotate_half",

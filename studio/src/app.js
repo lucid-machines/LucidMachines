@@ -1466,49 +1466,53 @@
     train_monitor_eval: {
       id: 'train_monitor_eval',
       name: 'Train -> Monitor -> Eval',
-      description: 'Stream corpus, run an autograd training step, evaluate perplexity, and snapshot checkpoint.',
+      description: 'Stream corpus, tokenize, batch, run Triune forward pass, and inspect output logits.',
       nodes: [
         { id: 'wf_stream', title: 'Local File Reader', type: 'Data', x: 40, y: 160, details: 'file_path=data/fineweb_sample.jsonl\nconfigure_runtime=false' },
-        { id: 'wf_tok', title: 'BPE Tokenizer', type: 'Data', x: 340, y: 160, details: 'tokenizer_path=triune_tokenizer.json' },
-        { id: 'wf_step', title: 'TrainingStep', type: 'Evaluation', x: 640, y: 160, details: 'grad_accum_steps=4\nmax_grad_norm=1.0' },
-        { id: 'wf_eval', title: 'Tensor Inspector', type: 'Analysis', x: 960, y: 160, details: '' }
+        { id: 'wf_tok', title: 'BPE Tokenizer', type: 'Data', x: 340, y: 160, details: 'tokenizer_path=triune_tokenizer.json\nconfigure_runtime=false' },
+        { id: 'wf_loader', title: 'Cycling DataLoader', type: 'Data', x: 640, y: 160, details: 'seq_len=64' },
+        { id: 'wf_model', title: 'Triune MoE Transformer', type: 'Model', x: 940, y: 160, details: 'use_node_config=false\nevaluation_mode=true' },
+        { id: 'wf_eval', title: 'Tensor Inspector', type: 'Analysis', x: 1260, y: 160, details: '' }
       ],
       edges: [
-        { id: 'w1', source: 'wf_stream', source_port: 'dataset_stream', target: 'wf_step', target_port: 'dataset_stream', port_type: 'stream' },
-        { id: 'w2', source: 'wf_stream', source_port: 'text_sample', target: 'wf_tok', target_port: 'text', port_type: 'tokens' },
-        { id: 'w3', source: 'wf_step', source_port: 'loss', target: 'wf_eval', target_port: 'x', port_type: 'loss' }
+        { id: 'w1', source: 'wf_stream', source_port: 'text_sample', target: 'wf_tok', target_port: 'text', port_type: 'text' },
+        { id: 'w2', source: 'wf_tok', source_port: 'tokens', target: 'wf_loader', target_port: 'tokens', port_type: 'tensor' },
+        { id: 'w3', source: 'wf_loader', source_port: 'input_ids', target: 'wf_model', target_port: 'input_ids', port_type: 'tensor' },
+        { id: 'w4', source: 'wf_model', source_port: 'logits', target: 'wf_eval', target_port: 'x', port_type: 'tensor' }
       ]
     },
     code_pytest_diff: {
       id: 'code_pytest_diff',
       name: 'Code -> Pytest -> Diff Approval Loop',
-      description: 'Inspect source batch, verify token invariants, and gate changes behind diff inspection.',
+      description: 'Inspect source batch, tokenize, validate token batch statistics, and inspect tensor invariants.',
       nodes: [
         { id: 'cp_read', title: 'Local File Reader', type: 'Data', x: 40, y: 160, details: 'file_path=data/fineweb_sample.jsonl\nconfigure_runtime=false' },
         { id: 'cp_tok', title: 'BPE Tokenizer', type: 'Data', x: 350, y: 160, details: 'tokenizer_path=triune_tokenizer.json\nconfigure_runtime=false' },
-        { id: 'cp_check', title: 'Token Batch Inspector', type: 'Analysis', x: 670, y: 160, details: '' },
-        { id: 'cp_tensor', title: 'Tensor Inspector', type: 'Analysis', x: 990, y: 160, details: '' }
+        { id: 'cp_check', title: 'Token Batch Inspector', type: 'Analysis', x: 670, y: 90, details: '' },
+        { id: 'cp_tensor', title: 'Tensor Inspector', type: 'Analysis', x: 670, y: 240, details: '' }
       ],
       edges: [
-        { id: 'c1', source: 'cp_read', source_port: 'text_sample', target: 'cp_tok', target_port: 'text', port_type: 'tokens' },
-        { id: 'c2', source: 'cp_tok', source_port: 'tokens', target: 'cp_check', target_port: 'tokens', port_type: 'tokens' },
-        { id: 'c3', source: 'cp_check', source_port: 'metrics', target: 'cp_tensor', target_port: 'x', port_type: 'scalar' }
+        { id: 'c1', source: 'cp_read', source_port: 'text_sample', target: 'cp_tok', target_port: 'text', port_type: 'text' },
+        { id: 'c2', source: 'cp_tok', source_port: 'tokens', target: 'cp_check', target_port: 'tokens', port_type: 'tensor' },
+        { id: 'c3', source: 'cp_tok', source_port: 'tokens', target: 'cp_tensor', target_port: 'x', port_type: 'tensor' }
       ]
     },
     dual_model_arena: {
       id: 'dual_model_arena',
       name: 'Dual Model Arena',
-      description: 'Compare shallow Reflex exit routing against full Cortex routing on the same prompt batch.',
+      description: 'Run token batch verification alongside full Triune forward logits and tensor inspection.',
       nodes: [
         { id: 'da_in', title: 'Local File Reader', type: 'Data', x: 40, y: 160, details: 'file_path=data/fineweb_sample.jsonl\nconfigure_runtime=false' },
-        { id: 'da_reflex', title: 'DepthRouter', type: 'Model', x: 360, y: 60, details: 'target_depth_dist=[0.8, 0.15, 0.05]\ntemperature=0.5' },
-        { id: 'da_cortex', title: 'Triune MoE Transformer', type: 'Model', x: 360, y: 270, details: 'use_node_config=false\nreturn_all_exits=true\nevaluation_mode=true' },
-        { id: 'da_cmp', title: 'Tensor Inspector', type: 'Analysis', x: 700, y: 160, details: '' }
+        { id: 'da_tok', title: 'BPE Tokenizer', type: 'Data', x: 340, y: 160, details: 'tokenizer_path=triune_tokenizer.json\nconfigure_runtime=false' },
+        { id: 'da_batch', title: 'Token Batch Inspector', type: 'Analysis', x: 660, y: 60, details: '' },
+        { id: 'da_cortex', title: 'Triune MoE Transformer', type: 'Model', x: 660, y: 250, details: 'use_node_config=false\nreturn_all_exits=true\nevaluation_mode=true' },
+        { id: 'da_cmp', title: 'Tensor Inspector', type: 'Analysis', x: 990, y: 250, details: '' }
       ],
       edges: [
-        { id: 'd1', source: 'da_in', source_port: 'text_sample', target: 'da_reflex', target_port: 'hidden_states', port_type: 'tokens' },
-        { id: 'd2', source: 'da_in', source_port: 'text_sample', target: 'da_cortex', target_port: 'input_ids', port_type: 'tokens' },
-        { id: 'd3', source: 'da_cortex', source_port: 'logits', target: 'da_cmp', target_port: 'x', port_type: 'tensor' }
+        { id: 'd1', source: 'da_in', source_port: 'text_sample', target: 'da_tok', target_port: 'text', port_type: 'text' },
+        { id: 'd2', source: 'da_tok', source_port: 'tokens', target: 'da_batch', target_port: 'tokens', port_type: 'tensor' },
+        { id: 'd3', source: 'da_tok', source_port: 'tokens', target: 'da_cortex', target_port: 'input_ids', port_type: 'tensor' },
+        { id: 'd4', source: 'da_cortex', source_port: 'logits', target: 'da_cmp', target_port: 'x', port_type: 'tensor' }
       ]
     }
   };
@@ -5030,12 +5034,14 @@
   }
 
   const ChatMessageBubble = React.memo(function ChatMessageBubble(props) {
-    const { m, idx, isLastAssistant, isGenerating, isThoughtExpanded, onToggleThought, onFork, onCopy, onInspectMessageTokens } = props;
+    const { m, idx, isLastAssistant, isGenerating, isThoughtExpanded, onToggleThought, onFork, onCopy, onInspectMessageTokens, onResolveApproval, pendingApprovals } = props;
     const parsedThought = m.isAssistant ? parseReasoningThought(m.text, isGenerating && isLastAssistant) : null;
     const thoughtExpanded = isThoughtExpanded !== undefined ? isThoughtExpanded : (parsedThought ? parsedThought.isLiveThinking : false);
     const [thoughtElapsedSec, setThoughtElapsedSec] = useState(0);
     const thoughtStartRef = useRef(null);
     const [selectedInlineTokenIdx, setSelectedInlineTokenIdx] = useState(null);
+    const [toolsExpanded, setToolsExpanded] = useState(true);
+    const [chatApprovalInputs, setChatApprovalInputs] = useState({});
 
     useEffect(() => {
       if (parsedThought && parsedThought.isLiveThinking) {
@@ -5124,6 +5130,101 @@
           )
         )
       ),
+      (
+        (Array.isArray(m.toolEvents) && m.toolEvents.length > 0) ||
+        (Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0) ||
+        (m.contextIndex && m.contextIndex.root_hash)
+      ) && e('div', {
+        className: `ps-thought-accordion reasoning-accordion completed ${toolsExpanded ? 'expanded' : 'collapsed'}`,
+        style: { marginBottom: '8px' }
+      },
+        e('button', {
+          type: 'button',
+          className: 'ps-thought-header reasoning-header',
+          onClick: () => setToolsExpanded(v => !v)
+        },
+          e('div', { className: 'reasoning-header-left' },
+            e('span', { className: 'reasoning-label' }, [
+              renderIcon('notebook', 13, { marginRight: '5px' }),
+              'Agent Tools, Skills & Index'
+            ]),
+            e('span', { className: 'ps-thought-timer reasoning-timer' },
+              [
+                Array.isArray(m.toolEvents) && m.toolEvents.length > 0 ? `${m.toolEvents.length} events` : null,
+                Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0 ? `${m.matchedSkills.length} skills` : null,
+                m.contextIndex && m.contextIndex.root_hash ? `merkle:${String(m.contextIndex.root_hash).slice(0, 8)}` : null
+              ].filter(Boolean).join(' · ')
+            )
+          ),
+          e('div', { className: 'reasoning-header-right' },
+            e('span', { className: 'reasoning-toggle-hint' }, toolsExpanded ? 'Collapse' : 'Inspect'),
+            e('span', { className: `reasoning-chevron ${toolsExpanded ? 'up' : 'down'}` }, renderIcon(toolsExpanded ? 'chevronUp' : 'chevronDown', 11))
+          )
+        ),
+        toolsExpanded && e('div', { className: 'ps-thought-body reasoning-body', style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          Array.isArray(m.matchedSkills) && m.matchedSkills.length > 0 && e('div', { style: { fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' } },
+            `Activated skills: ${m.matchedSkills.join(', ')}`
+          ),
+          Array.isArray(m.toolEvents) && m.toolEvents.map((ev, evIdx) => {
+            const evType = ev.type || 'event';
+            const label = evType === 'tool_call'
+              ? `CALL ${ev.tool || ''}`
+              : (evType === 'tool_result'
+                ? `${ev.ok ? 'OK' : 'ERR'} ${ev.tool || ''}`
+                : evType.toUpperCase());
+            const body = evType === 'tool_call'
+              ? JSON.stringify(ev.arguments || {})
+              : (ev.result !== undefined && ev.result !== null
+                ? String(typeof ev.result === 'string' ? ev.result : JSON.stringify(ev.result))
+                : (ev.error || ev.thought || ev.message || ev.summary || (Array.isArray(ev.steps) ? ev.steps.join(' | ') : '') || ''));
+            const approvalState = ev.action_id && pendingApprovals ? pendingApprovals[ev.action_id] : null;
+            const isAsk = evType === 'approval_required' && (ev.kind === 'question' || ev.kind === 'continuation' || ev.tool === 'ask_user' || ev.tool === 'continuation');
+            return e('div', {
+              key: evIdx,
+              style: {
+                fontSize: '11px',
+                fontFamily: 'var(--font-mono)',
+                padding: '5px 8px',
+                borderRadius: '6px',
+                background: 'rgba(15, 23, 42, 0.35)',
+                border: `1px solid ${evType === 'tool_result' && !ev.ok ? 'rgba(239, 68, 68, 0.4)' : (evType === 'approval_required' ? 'var(--accent-amber, #f59e0b)' : 'var(--border-color)')}`,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word'
+              }
+            },
+              e('strong', { style: { color: evType === 'tool_result' && !ev.ok ? '#f87171' : 'var(--text-main)', marginRight: '6px' } }, `[${label}]`),
+              e('span', { style: { color: 'var(--text-muted)' } }, body ? body.slice(0, 320) : ''),
+              evType === 'approval_required' && ev.action_id && onResolveApproval && e('div', { style: { marginTop: '6px', display: 'flex', flexDirection: 'column', gap: '5px' } },
+                approvalState === 'pending'
+                  ? (isAsk
+                      ? e('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap', alignItems: 'center' } },
+                          Array.isArray(ev.options) && ev.options.map((opt, oIdx) => e('button', {
+                            key: oIdx, type: 'button', className: 'btn-sec', style: { padding: '2px 7px', fontSize: '10.5px' },
+                            onClick: () => onResolveApproval(ev.action_id, true, String(opt))
+                          }, String(opt))),
+                          e('input', {
+                            type: 'text',
+                            value: chatApprovalInputs[ev.action_id] || '',
+                            onChange: e2 => setChatApprovalInputs(prev => ({ ...prev, [ev.action_id]: e2.target.value })),
+                            placeholder: 'Reply to agent…',
+                            style: { flex: 1, minWidth: '120px', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '11px' }
+                          }),
+                          e('button', {
+                            type: 'button', className: 'btn-action start', style: { padding: '3px 8px', fontSize: '10.5px' },
+                            onClick: () => onResolveApproval(ev.action_id, true, chatApprovalInputs[ev.action_id] || 'Proceed with defaults')
+                          }, 'Send')
+                        )
+                      : e('div', { style: { display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' } },
+                          e('button', { type: 'button', className: 'btn-action start', style: { padding: '2px 8px', fontSize: '10.5px' }, onClick: () => onResolveApproval(ev.action_id, true) }, 'Approve'),
+                          e('button', { type: 'button', className: 'btn-purge', style: { padding: '2px 8px', fontSize: '10.5px' }, onClick: () => onResolveApproval(ev.action_id, false, chatApprovalInputs[ev.action_id] || null) }, 'Reject')
+                        )
+                    )
+                  : e('span', { className: 'pill', style: { fontSize: '10px', alignSelf: 'flex-start' } }, String(approvalState || 'resolved'))
+              )
+            );
+          })
+        )
+      ),
       e('div', { className: 'bubble-text' }, renderFormattedText(parsedThought && parsedThought.hasThought ? parsedThought.cleanText : m.text)),
       msgTokenData && msgTokenData.length > 0 && e('div', { style: { marginTop: '8px' } },
         e('div', { className: 'ps-token-inspector' },
@@ -5173,7 +5274,11 @@
       prev.isGenerating === next.isGenerating &&
       prev.isLastAssistant === next.isLastAssistant &&
       prev.m.telemetry === next.m.telemetry &&
-      prev.m.tokenLogprobs === next.m.tokenLogprobs
+      prev.m.tokenLogprobs === next.m.tokenLogprobs &&
+      prev.m.toolEvents === next.m.toolEvents &&
+      prev.m.matchedSkills === next.m.matchedSkills &&
+      prev.m.contextIndex === next.m.contextIndex &&
+      prev.pendingApprovals === next.pendingApprovals
     );
   });
 
@@ -5282,14 +5387,33 @@
     } = props;
     const [chatInput, setChatInput] = useState(() => (chatInputRef && chatInputRef.current) || '');
     const [showSystemDrawer, setShowSystemDrawer] = useState(false);
+    const [composerPopover, setComposerPopover] = useState(null);
     const handleSendMessage = () => {
       const trimmed = chatInput.trim();
       if (!trimmed || isGenerating) return;
       setChatInput('');
+      setComposerPopover(null);
       if (chatInputRef) chatInputRef.current = '';
       onSubmitPrompt(trimmed);
     };
     const isTriuneEngine = /^(triune|junkie|lucid_machines|lucid)/i.test(String(activeModel || ''));
+    const flatWorkspaceFiles = React.useMemo(() => {
+      const files = [];
+      const walk = (nodes) => {
+        if (!Array.isArray(nodes)) return;
+        for (const item of nodes) {
+          const rel = item.rel_path || item.path;
+          if (item.is_dir || item.type === 'dir') {
+            if (Array.isArray(item.children)) walk(item.children);
+          } else if (rel) {
+            files.push(rel);
+          }
+          if (files.length >= 120) return;
+        }
+      };
+      walk(contextBridge && contextBridge.treeEntries);
+      return files;
+    }, [contextBridge && contextBridge.treeEntries]);
     return e('div', { className: 'chat-input-container' },
       contextBridge && e('div', { className: 'ps-context-bridge' },
         e('span', { style: { fontWeight: 700, color: 'var(--text-main)', fontSize: '10.5px', textTransform: 'uppercase', letterSpacing: '0.04em' } }, 'Project Context:'),
@@ -5303,13 +5427,50 @@
           type: 'button',
           className: `ps-context-chip ${contextBridge.attachWorkspace ? 'attached' : ''}`,
           title: contextBridge.attachWorkspace
-            ? `Attached ${contextBridge.activeFilePath} to prompt context (click to detach)`
-            : `Attach active Workspace file ${contextBridge.activeFilePath} to prompt context`,
+            ? `Attached ${contextBridge.activeFilePath} & repo index to prompt context (click to detach)`
+            : `Attach active Workspace file ${contextBridge.activeFilePath} & repo index`,
           onClick: contextBridge.onToggleAttachWorkspace
         }, [
           renderIcon('file', 11),
           contextBridge.activeFilePath.split('/').pop(),
           contextBridge.attachWorkspace ? ' (Attached)' : ' (Attach)'
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.enableTools ? 'attached' : ''}`,
+          title: 'Allow Inference Mode to execute workspace & agent tools (ReAct loop)',
+          onClick: contextBridge.onToggleTools
+        }, [renderIcon('notebook', 11), contextBridge.enableTools ? 'Tools: On' : 'Tools: Off']),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.enableSkills ? 'attached' : ''}`,
+          title: 'Inject matching SKILL.md procedures into Inference prompts',
+          onClick: () => setComposerPopover(p => p === 'skills' ? null : 'skills')
+        }, [
+          renderIcon('library', 11),
+          `Skills (${Array.isArray(contextBridge.availableSkills) ? contextBridge.availableSkills.length : 0})${contextBridge.enableSkills ? ' On' : ''}`
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.length > 0 ? 'attached' : ''}`,
+          title: 'Attach specific workspace files into Inference context',
+          onClick: () => setComposerPopover(p => p === 'files' ? null : 'files')
+        }, [
+          renderIcon('file', 11),
+          `Files (${Array.isArray(contextBridge.attachedFiles) ? contextBridge.attachedFiles.length : 0})`
+        ]),
+        e('button', {
+          type: 'button',
+          className: `ps-context-chip ${contextBridge.attachWorkspace ? 'attached' : ''}`,
+          title: contextBridge.indexStatus && contextBridge.indexStatus.root_hash
+            ? `Merkle Context Index #${String(contextBridge.indexStatus.root_hash).slice(0, 8)} (${contextBridge.indexStatus.file_count || 0} files) — click to sync`
+            : 'Sync Content-Hashed Merkle-AST Workspace Index',
+          onClick: contextBridge.onSyncIndex
+        }, [
+          renderIcon('refresh', 11),
+          contextBridge.indexStatus && contextBridge.indexStatus.root_hash
+            ? `Index #${String(contextBridge.indexStatus.root_hash).slice(0, 6)}`
+            : 'Index'
         ]),
         contextBridge.activeConfigName && e('button', {
           type: 'button',
@@ -5334,6 +5495,78 @@
           title: 'Open Visual DAG / Architecture Composer',
           onClick: () => contextBridge.onJumpTab && contextBridge.onJumpTab('nodegraph')
         }, [renderIcon('nodes', 11), 'DAG'])
+      ),
+      contextBridge && composerPopover === 'files' && e('div', {
+        style: {
+          padding: '8px 10px',
+          marginBottom: '6px',
+          borderRadius: '8px',
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-color)',
+          maxHeight: '165px',
+          overflowY: 'auto'
+        }
+      },
+        e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+          e('span', { style: { fontSize: '11px', fontWeight: 700, color: 'var(--text-main)' } }, 'Attach Workspace Files to Prompt'),
+          e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 6px', fontSize: '10.5px' }, onClick: () => setComposerPopover(null) }, 'Close')
+        ),
+        flatWorkspaceFiles.length === 0
+          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No files loaded yet. Click Workspace tab or Sync Index.')
+          : e('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
+              flatWorkspaceFiles.map(fpath => {
+                const selected = Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.includes(fpath);
+                return e('button', {
+                  key: fpath,
+                  type: 'button',
+                  className: `ps-context-chip ${selected ? 'attached' : ''}`,
+                  style: { fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
+                  onClick: () => contextBridge.onToggleAttachFile && contextBridge.onToggleAttachFile(fpath)
+                }, `${selected ? '[x] ' : '+ '}${fpath}`);
+              })
+            )
+      ),
+      contextBridge && composerPopover === 'skills' && e('div', {
+        style: {
+          padding: '8px 10px',
+          marginBottom: '6px',
+          borderRadius: '8px',
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-color)',
+          maxHeight: '165px',
+          overflowY: 'auto'
+        }
+      },
+        e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' } },
+          e('span', { style: { fontSize: '11px', fontWeight: 700, color: 'var(--text-main)' } }, 'Workspace Procedural Skills'),
+          e('div', { style: { display: 'flex', gap: '6px' } },
+            e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 7px', fontSize: '10.5px' }, onClick: contextBridge.onToggleSkills }, contextBridge.enableSkills ? 'Disable Auto-Match' : 'Enable Auto-Match'),
+            e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 6px', fontSize: '10.5px' }, onClick: () => setComposerPopover(null) }, 'Close')
+          )
+        ),
+        (!Array.isArray(contextBridge.availableSkills) || contextBridge.availableSkills.length === 0)
+          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No skills discovered in workspace (.agent/skills or checkpoints/agent_harness/skills).')
+          : e('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+              contextBridge.availableSkills.map(sk => e('div', {
+                key: sk.slug || sk.name,
+                style: { fontSize: '11px', display: 'flex', justifyContent: 'space-between', gap: '8px', padding: '3px 6px', borderRadius: '4px', background: 'rgba(15, 23, 42, 0.25)' }
+              },
+                e('strong', { style: { fontFamily: 'var(--font-mono)', color: 'var(--text-main)' } }, sk.slug || sk.name),
+                e('span', { style: { color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, sk.description || '')
+              ))
+            )
+      ),
+      contextBridge && Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.length > 0 && e('div', {
+        style: { display: 'flex', flexWrap: 'wrap', gap: '5px', marginBottom: '6px' }
+      },
+        contextBridge.attachedFiles.map(fp => e('button', {
+          key: fp,
+          type: 'button',
+          className: 'ps-context-chip attached',
+          style: { fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
+          title: `Remove ${fp} from prompt`,
+          onClick: () => contextBridge.onToggleAttachFile && contextBridge.onToggleAttachFile(fp)
+        }, `${fp} [x]`))
       ),
       showSystemDrawer && e('div', {
         style: {
@@ -5529,6 +5762,327 @@
               handleSendMessage();
             }
           }, [renderIcon('arrowRight', 12, { marginRight: '5px' }), 'Send', e('kbd', { className: 'kbd-hint' }, 'Enter')])
+        )
+      )
+    );
+  });
+
+  const ModelScannerModal = React.memo(function ModelScannerModal({
+    savedModels,
+    scannerSummary,
+    isScanningModels,
+    scanExtraPath,
+    onChangeExtraPath,
+    onScan,
+    onClose,
+    isLoadingSavedModel,
+    isUpgradingModel,
+    upgradeTransferMode,
+    onLoadSavedModel,
+    onUpgradeModel
+  }) {
+    const [searchQuery, setSearchQuery] = React.useState('');
+    const [sourceFilter, setSourceFilter] = React.useState('all');
+    const searchInputRef = React.useRef(null);
+
+    React.useEffect(() => {
+      const tId = window.setTimeout(() => {
+        if (searchInputRef.current) searchInputRef.current.focus();
+      }, 30);
+      const onKey = (ev) => {
+        if (ev.key === 'Escape') {
+          ev.stopPropagation();
+          onClose();
+        }
+      };
+      window.addEventListener('keydown', onKey);
+      return () => {
+        window.clearTimeout(tId);
+        window.removeEventListener('keydown', onKey);
+      };
+    }, [onClose]);
+
+    const allModels = Array.isArray(savedModels) ? savedModels : [];
+    const filterSrcs = ['all', 'ollama', 'huggingface', 'vllm', 'hermes', 'lmstudio', 'nvfp4_cache', 'checkpoint', 'gguf'];
+    const lblMap = {
+      all: 'All',
+      ollama: 'Ollama',
+      huggingface: 'Hugging Face',
+      vllm: 'vLLM',
+      hermes: 'Hermes',
+      lmstudio: 'LM Studio',
+      nvfp4_cache: 'NVFP4 Cache',
+      checkpoint: 'Checkpoints',
+      gguf: 'GGUF'
+    };
+
+    const matchesSource = (m, src) => {
+      if (src === 'all') return true;
+      if (src === 'huggingface') {
+        return ['huggingface', 'hf_cache', 'hf_local'].includes(m.source) || ['hf_cache', 'hf_local'].includes(m.kind);
+      }
+      return m.source === src || m.kind === src;
+    };
+
+    const sourceCounts = React.useMemo(() => {
+      const counts = { all: allModels.length };
+      for (let i = 1; i < filterSrcs.length; i++) counts[filterSrcs[i]] = 0;
+      for (const m of allModels) {
+        if (matchesSource(m, 'ollama')) counts.ollama += 1;
+        if (matchesSource(m, 'huggingface')) counts.huggingface += 1;
+        if (matchesSource(m, 'vllm')) counts.vllm += 1;
+        if (matchesSource(m, 'hermes')) counts.hermes += 1;
+        if (matchesSource(m, 'lmstudio')) counts.lmstudio += 1;
+        if (matchesSource(m, 'nvfp4_cache')) counts.nvfp4_cache += 1;
+        if (matchesSource(m, 'checkpoint')) counts.checkpoint += 1;
+        if (matchesSource(m, 'gguf')) counts.gguf += 1;
+      }
+      return counts;
+    }, [allModels]);
+
+    const filtered = React.useMemo(() => {
+      const qLow = searchQuery.trim().toLowerCase();
+      return allModels.filter(m => {
+        if (!matchesSource(m, sourceFilter)) return false;
+        if (!qLow) return true;
+        const hay = `${m.name || ''} ${m.id || ''} ${m.path || ''} ${m.description || ''}`.toLowerCase();
+        return hay.includes(qLow);
+      });
+    }, [allModels, sourceFilter, searchQuery]);
+
+    const scanTimeLabel = scannerSummary && Number(scannerSummary.scan_ms) > 0
+      ? `in ${scannerSummary.scan_ms}ms`
+      : 'cached';
+
+    return e('div', {
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-label': 'PC Model Scanner',
+      onClick: ev => { if (ev.target === ev.currentTarget) onClose(); },
+      style: {
+        position: 'fixed',
+        inset: 0,
+        zIndex: 9999,
+        background: 'rgba(10, 12, 16, 0.72)',
+        backdropFilter: 'blur(6px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: '24px'
+      }
+    },
+      e('div', {
+        style: {
+          width: 'min(960px, 96vw)',
+          maxHeight: '86vh',
+          display: 'flex',
+          flexDirection: 'column',
+          background: 'var(--bg-card)',
+          border: '1px solid var(--border-color)',
+          borderRadius: '12px',
+          boxShadow: '0 24px 64px rgba(0,0,0,0.45)',
+          overflow: 'hidden'
+        }
+      },
+        e('div', {
+          style: {
+            padding: '16px 20px',
+            borderBottom: '1px solid var(--border-color)',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '12px'
+          }
+        },
+          e('div', null,
+            e('h3', { style: { margin: 0, fontFamily: 'var(--font-heading)', fontSize: '18px', display: 'flex', alignItems: 'center', gap: '8px' } }, [
+              renderIcon('search', 17, { color: 'var(--primary)' }),
+              'PC Model Scanner & Universal Transmuter'
+            ]),
+            e('p', { style: { margin: '4px 0 0 0', fontSize: '12px', color: 'var(--text-muted)' } },
+              isScanningModels
+                ? 'Scanning Ollama, Hugging Face, vLLM, Hermes, LM Studio, and local checkpoints…'
+                : `Found ${allModels.length} model(s) across ${(scannerSummary && scannerSummary.scanned_roots || []).length} PC root(s) (${scanTimeLabel}).`
+            )
+          ),
+          e('button', {
+            type: 'button',
+            className: 'btn-sec',
+            style: { padding: '5px 12px', fontSize: '13px', fontWeight: 700 },
+            onClick: onClose
+          }, 'Close ×')
+        ),
+        e('div', { style: { padding: '14px 20px', borderBottom: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '10px', background: 'var(--bg-surface)' } },
+          e('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+            e('div', { style: { position: 'relative', flex: '1 1 220px', display: 'flex', alignItems: 'center' } },
+              e('input', {
+                ref: searchInputRef,
+                type: 'text',
+                className: 'ckpt-input',
+                style: { width: '100%', paddingRight: searchQuery ? '28px' : undefined },
+                placeholder: 'Filter discovered models (e.g. qwen, gemma, hermes, llama)...',
+                value: searchQuery,
+                onChange: ev => setSearchQuery(ev.target.value)
+              }),
+              searchQuery && e('button', {
+                type: 'button',
+                'aria-label': 'Clear model filter',
+                onClick: () => {
+                  setSearchQuery('');
+                  if (searchInputRef.current) searchInputRef.current.focus();
+                },
+                style: {
+                  position: 'absolute',
+                  right: '8px',
+                  background: 'transparent',
+                  border: 'none',
+                  color: 'var(--text-muted)',
+                  cursor: 'pointer',
+                  fontSize: '14px',
+                  lineHeight: 1
+                }
+              }, '×')
+            ),
+            e('input', {
+              type: 'text',
+              className: 'ckpt-input',
+              style: { flex: '1.3 1 260px' },
+              placeholder: 'Optional extra folder(s) to scan (e.g. D:\\Models; C:\\vllm)',
+              value: scanExtraPath,
+              onChange: ev => onChangeExtraPath(ev.target.value),
+              onKeyDown: ev => { if (ev.key === 'Enter') onScan(); }
+            }),
+            e('button', {
+              type: 'button',
+              className: 'btn-action',
+              disabled: isScanningModels,
+              style: { padding: '7px 14px', fontSize: '12px', background: 'var(--primary)', color: '#fff', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '5px' },
+              onClick: onScan
+            }, [renderIcon('refresh', 12), isScanningModels ? 'Scanning PC…' : 'Rescan PC'])
+          ),
+          e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+            filterSrcs.map(src => {
+              const cnt = sourceCounts[src] || 0;
+              const active = sourceFilter === src;
+              return e('button', {
+                key: src,
+                type: 'button',
+                className: `project-filter-chip ${active ? 'active' : ''}`,
+                onClick: () => setSourceFilter(src)
+              }, `${lblMap[src] || src} (${cnt})`);
+            })
+          )
+        ),
+        e('div', { style: { flex: 1, overflowY: 'auto', padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: '8px' } },
+          filtered.length === 0 ?
+            e('div', { style: { textAlign: 'center', padding: '32px 16px', color: 'var(--text-muted)', fontSize: '13px' } },
+              isScanningModels
+                ? 'Scanning local caches and model directories...'
+                : 'No matching models found. Try clearing the search filter or adding a custom folder path above.'
+            ) :
+            filtered.map((m, idx) => {
+              const canLoad = m.can_load_direct !== false && m.has_weights !== false && !['ollama', 'gguf'].includes(m.kind) && !['ollama', 'gguf'].includes(m.source);
+              const specChips = [
+                m.num_layers ? `${m.num_layers}L` : null,
+                m.hidden_dim ? `${m.hidden_dim}D` : null,
+                m.num_heads ? `${m.num_heads}H` : null,
+                m.quantization || null,
+                m.size_formatted && m.size_formatted !== '—' ? m.size_formatted : null
+              ].filter(Boolean);
+              return e('div', {
+                key: m.id || idx,
+                style: {
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: '12px',
+                  flexWrap: 'wrap',
+                  padding: '10px 14px',
+                  background: 'var(--bg-surface)',
+                  border: '1px solid var(--border-color)',
+                  borderRadius: '8px'
+                }
+              },
+                e('div', { style: { minWidth: '240px', flex: '1 1 320px' } },
+                  e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                    e('span', { style: { fontWeight: 700, fontSize: '13.5px', fontFamily: 'var(--font-mono)' } }, m.name || m.id),
+                    e('span', {
+                      className: 'badge-folder',
+                      style: { textTransform: 'uppercase', fontSize: '10px', fontWeight: 700 }
+                    }, m.source || m.kind || 'local'),
+                    specChips.map((chip, cIdx) =>
+                      e('span', { key: cIdx, className: 'model-spec-chip', style: { fontSize: '10.5px', padding: '1px 6px' } }, chip)
+                    )
+                  ),
+                  e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', marginTop: '3px', wordBreak: 'break-all' } }, m.path || m.id)
+                ),
+                e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+                  m.ollama_running && e('button', {
+                    type: 'button',
+                    className: 'btn-sec',
+                    disabled: isLoadingSavedModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-sage)', fontWeight: 600 },
+                    title: 'Stream directly from live local Ollama runtime',
+                    onClick: () => {
+                      onClose();
+                      onLoadSavedModel(m.id, {});
+                    }
+                  }, 'Run Ollama'),
+                  canLoad && e('button', {
+                    type: 'button',
+                    className: 'btn-sec',
+                    disabled: isLoadingSavedModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-sage)', fontWeight: 600 },
+                    onClick: () => {
+                      onClose();
+                      onLoadSavedModel(m.id, {
+                        nvfp4: m.kind === 'nvfp4_cache',
+                        diskStream: m.kind === 'nvfp4_cache'
+                      });
+                    }
+                  }, m.kind === 'nvfp4_cache' ? 'Load NVFP4' : 'Load Weights'),
+                  canLoad && ['hf_local', 'hf_cache', 'vllm', 'hermes'].includes(m.kind) && e('button', {
+                    type: 'button',
+                    className: 'btn-sec',
+                    disabled: isLoadingSavedModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--primary)', fontWeight: 600 },
+                    onClick: () => {
+                      onClose();
+                      onLoadSavedModel(m.id, { nvfp4: true, diskStream: true });
+                    }
+                  }, 'Stream NVFP4'),
+                  m.has_weights !== false && ['ollama', 'gguf', 'hf_local', 'hf_cache', 'huggingface', 'vllm', 'hermes'].includes(m.kind) && e('button', {
+                    type: 'button',
+                    className: 'btn-transmute-action',
+                    disabled: isUpgradingModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--primary)', color: 'var(--primary-contrast, #ffffff)' },
+                    title: 'Load real weights with Triune 3-tier Reflex/Limbic/Cortex early-exit heads and open Chat',
+                    onClick: () => {
+                      onClose();
+                      onUpgradeModel(m.id, true, { transferWeights: true, transferMode: upgradeTransferMode });
+                    }
+                  }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transfer Weights & Run']),
+                  e('button', {
+                    type: 'button',
+                    className: 'btn-transmute-action',
+                    style: { padding: '4px 10px', fontSize: '11.5px' },
+                    onClick: () => {
+                      onClose();
+                      onUpgradeModel(m.id, false, null, true);
+                    }
+                  }, [renderIcon('branch', 11, { marginRight: '4px' }), 'Transmute']),
+                  e('button', {
+                    type: 'button',
+                    className: 'btn-transmute-action',
+                    style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--accent-olive)', color: '#fff' },
+                    onClick: () => {
+                      onClose();
+                      onUpgradeModel(m.id, true, null, true);
+                    }
+                  }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transmute & Run'])
+                )
+              );
+            })
         )
       )
     );
@@ -5772,6 +6326,27 @@
     const [dagRightWidth, setDagRightWidth] = usePersistentSplit('lucid_machines.split.dagRight', 380, 260, 640);
     const [notebookCodeHeight, setNotebookCodeHeight] = usePersistentSplit('lucid_machines.split.notebookCode', 240, 120, 520);
     const [attachWorkspaceToChat, setAttachWorkspaceToChat] = useState(true);
+    const [chatEnableTools, setChatEnableTools] = useState(() => {
+      try {
+        const v = window.localStorage.getItem('lucid_machines.chat.enableTools');
+        return v === null ? true : v === 'true';
+      } catch (_) { return true; }
+    });
+    const [chatEnableSkills, setChatEnableSkills] = useState(() => {
+      try {
+        const v = window.localStorage.getItem('lucid_machines.chat.enableSkills');
+        return v === null ? true : v === 'true';
+      } catch (_) { return true; }
+    });
+    const [chatAttachedFiles, setChatAttachedFiles] = useState([]);
+    const [chatAvailableSkills, setChatAvailableSkills] = useState([]);
+    const [wsIndexStatus, setWsIndexStatus] = useState(null);
+    useEffect(() => {
+      try { window.localStorage.setItem('lucid_machines.chat.enableTools', String(Boolean(chatEnableTools))); } catch (_) {}
+    }, [chatEnableTools]);
+    useEffect(() => {
+      try { window.localStorage.setItem('lucid_machines.chat.enableSkills', String(Boolean(chatEnableSkills))); } catch (_) {}
+    }, [chatEnableSkills]);
     const [effectsLevel, setEffectsLevel] = useState(() => {
       try {
         const stored = window.localStorage.getItem('lucid_machines.studio.effectsLevel');
@@ -5907,14 +6482,28 @@
     const [wsAgentContextFile, setWsAgentContextFile] = useState('');
     const [wsLoopRunning, setWsLoopRunning] = useState(false);
     const [wsLoopRunId, setWsLoopRunId] = useState('');
+    const [wsLoopSessionId, setWsLoopSessionId] = useState(() => `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
     const [wsLoopEvents, setWsLoopEvents] = useState([]);
     const [wsLoopThoughtsOpen, setWsLoopThoughtsOpen] = useState({});
+    const [wsResultExpanded, setWsResultExpanded] = useState({});
+    const [wsQuestionAnswers, setWsQuestionAnswers] = useState({});
+    const [wsRejectFeedback, setWsRejectFeedback] = useState({});
+    const [wsFollowupInput, setWsFollowupInput] = useState('');
+    const [wsLastSuggestedFollowups, setWsLastSuggestedFollowups] = useState([]);
     const [wsPendingApprovals, setWsPendingApprovals] = useState({});
+    const [wsShowSupervisorCard, setWsShowSupervisorCard] = useState(false);
     const [wsSupervisorStatus, setWsSupervisorStatus] = useState({ running: false, inspections: 0, anomalies: [], diagnostics: [], recommendations: [] });
     const wsLoopAbortRef = useRef(null);
     const wsEditorRef = useRef(null);
     const wsGutterRef = useRef(null);
     const wsGoalInputRef = useRef(null);
+    const wsTraceListRef = useRef(null);
+
+    useEffect(() => {
+      if (wsTraceListRef.current) {
+        wsTraceListRef.current.scrollTop = wsTraceListRef.current.scrollHeight;
+      }
+    }, [wsLoopEvents.length]);
 
     // Training & Junkie Launchpad / Config Editor / Dataset Preview State
     const [modelConfigsList, setModelConfigsList] = useState([]);
@@ -6102,12 +6691,47 @@
       } catch (_) {}
     };
 
+    const fetchChatSkills = async () => {
+      try {
+        const res = await apiFetch('/v1/agents/skills');
+        if (res.ok) {
+          const data = await res.json();
+          setChatAvailableSkills(Array.isArray(data.skills) ? data.skills : []);
+        }
+      } catch (_) {}
+    };
+
+    const fetchWorkspaceIndexStatus = async () => {
+      try {
+        const res = await apiFetch('/v1/workspace/index/status');
+        if (res.ok) {
+          const st = await res.json();
+          setWsIndexStatus(st);
+        }
+      } catch (_) {}
+    };
+
+    const handleSyncWorkspaceIndex = async () => {
+      try {
+        const res = await apiFetch('/v1/workspace/index/sync', { method: 'POST' });
+        if (res.ok) {
+          const st = await res.json();
+          setWsIndexStatus(st);
+          showToast(`Indexed ${st.file_count || 0} files (#${String(st.root_hash || '').slice(0, 8)})`);
+        }
+      } catch (err) {
+        showToast(`Index sync error: ${err.message}`);
+      }
+    };
+
     const refreshWorkspaceState = async () => {
       // Load workspace tree + state first without blocking behind slow git status calls
       try {
-        const [stRes, treeRes] = await Promise.all([
+        const [stRes, treeRes, skRes, idxRes] = await Promise.all([
           apiFetch('/v1/workspace/state'),
-          apiFetch('/v1/workspace/tree?depth=2')
+          apiFetch('/v1/workspace/tree?depth=2'),
+          apiFetch('/v1/agents/skills'),
+          apiFetch('/v1/workspace/index/status')
         ]);
         if (stRes.ok) {
           const st = await stRes.json();
@@ -6118,6 +6742,14 @@
         if (treeRes.ok) {
           const tr = await treeRes.json();
           setWsTreeEntries(Array.isArray(tr.entries) ? tr.entries : []);
+        }
+        if (skRes.ok) {
+          const skData = await skRes.json();
+          setChatAvailableSkills(Array.isArray(skData.skills) ? skData.skills : []);
+        }
+        if (idxRes.ok) {
+          const idxData = await idxRes.json();
+          setWsIndexStatus(idxData);
         }
       } catch (_) {}
       try {
@@ -6135,6 +6767,10 @@
         }
       } catch (_) {}
     };
+
+    useEffect(() => {
+      refreshWorkspaceState();
+    }, []);
 
     const handleWorkspaceOpenFolder = async (folderPath = null) => {
       const target = (folderPath !== null ? folderPath : wsFolderInput).trim();
@@ -6213,10 +6849,10 @@
       }
     };
 
-    const handleWorkspaceOpenFile = async (relOrAbsPath, targetLine = null) => {
+    const handleWorkspaceOpenFile = async (relOrAbsPath, targetLine = null, forceReload = false) => {
       if (!relOrAbsPath) return;
       const existing = wsOpenTabs.find(t => t.relPath === relOrAbsPath || t.path === relOrAbsPath);
-      if (existing) {
+      if (existing && (!forceReload || existing.dirty)) {
         setWsActiveTabPath(existing.relPath);
         setWsShowGitDiff(false);
         if (targetLine && wsEditorRef.current) {
@@ -6385,12 +7021,21 @@
       }
     };
 
-    const handleRunWorkspaceAgentLoop = async () => {
-      const goal = wsAgentGoal.trim();
+    const handleRunWorkspaceAgentLoop = async (overrideGoal = null, opts = {}) => {
+      const isFollowup = Boolean(opts && opts.isFollowup);
+      const goal = (typeof overrideGoal === 'string' ? overrideGoal : wsAgentGoal).trim();
       if (!goal || wsLoopRunning) return;
+      const activeSessionId = wsLoopSessionId || `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      if (!wsLoopSessionId) setWsLoopSessionId(activeSessionId);
       setWsLoopRunning(true);
-      setWsLoopEvents([]);
-      setWsPendingApprovals({});
+      if (isFollowup) {
+        setWsLoopEvents(prev => [...prev, { type: 'user_turn', goal, _uid: `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` }]);
+        setWsFollowupInput('');
+      } else {
+        setWsLoopEvents([]);
+        setWsPendingApprovals({});
+      }
+      setWsLastSuggestedFollowups([]);
       setWsLoopRunId('');
       const controller = new AbortController();
       wsLoopAbortRef.current = controller;
@@ -6402,10 +7047,13 @@
           signal: controller.signal,
           body: JSON.stringify({
             goal,
+            model: activeModel,
             mode: wsAgentMode,
             autonomy: wsAgentAutonomy,
             active_file: wsAgentContextFile || wsActiveTabPath || null,
-            max_steps: 10
+            max_steps: 10,
+            session_id: activeSessionId,
+            interactive_checkpoints: wsAgentAutonomy === 'supervised'
           })
         });
         if (!res.ok || !res.body) {
@@ -6415,27 +7063,55 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let touchedWorkspace = false;
+        const touchedFiles = new Set();
+        const processLoopLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) return;
+          const rawPayload = trimmed.slice(5).trim();
+          if (!rawPayload || rawPayload === '[DONE]') return;
+          let evObj;
+          try { evObj = JSON.parse(rawPayload); } catch (_) { return; }
+          if (evObj.run_id) setWsLoopRunId(evObj.run_id);
+          if (evObj.session_id) setWsLoopSessionId(evObj.session_id);
+          if (evObj.type === 'approval_required' && evObj.action_id) {
+            setWsPendingApprovals(prev => ({ ...prev, [evObj.action_id]: 'pending' }));
+          }
+          if (evObj.type === 'done') {
+            if (Array.isArray(evObj.suggested_followups) && evObj.suggested_followups.length > 0) {
+              setWsLastSuggestedFollowups(evObj.suggested_followups);
+            } else {
+              setWsLastSuggestedFollowups(['Run tests to verify', 'Explain changes', 'Continue next step']);
+            }
+          }
+          if (evObj.type === 'tool_call' && ['write_file', 'edit_file'].includes(evObj.tool) && evObj.arguments && evObj.arguments.path) {
+            touchedFiles.add(String(evObj.arguments.path));
+          }
+          if (evObj.type === 'tool_result' && evObj.ok && ['write_file', 'edit_file', 'patch_file', 'delete_file', 'create_skill'].includes(evObj.tool)) {
+            touchedWorkspace = true;
+          }
+          setWsLoopEvents(prev => [...prev, { ...evObj, _uid: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }]);
+        };
         while (true) {
           const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
+          buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+          const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() || '';
-          for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:')) continue;
-            const rawPayload = trimmed.slice(5).trim();
-            if (!rawPayload || rawPayload === '[DONE]') continue;
-            let evObj;
-            try { evObj = JSON.parse(rawPayload); } catch (_) { continue; }
-            if (evObj.run_id) setWsLoopRunId(evObj.run_id);
-            if (evObj.type === 'approval_required' && evObj.action_id) {
-              setWsPendingApprovals(prev => ({ ...prev, [evObj.action_id]: 'pending' }));
+          for (const line of lines) processLoopLine(line);
+          if (done) break;
+        }
+        if (buffer) processLoopLine(buffer);
+        await refreshWorkspaceState();
+        if (touchedWorkspace) fetchWorkspaceIndexStatus();
+        if (touchedFiles.size > 0) {
+          const fileList = Array.from(touchedFiles);
+          for (const fPath of fileList) {
+            const openMatch = wsOpenTabs.find(t => t.relPath === fPath || t.path === fPath);
+            if ((openMatch && !openMatch.dirty) || !wsActiveTabPath || fPath === fileList[fileList.length - 1]) {
+              await handleWorkspaceOpenFile(fPath, null, true);
             }
-            setWsLoopEvents(prev => [...prev, { ...evObj, _uid: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }]);
           }
         }
-        await refreshWorkspaceState();
       } catch (err) {
         if (err.name !== 'AbortError') {
           setWsLoopEvents(prev => [...prev, { type: 'error', error: err.message || 'Loop stream error', _uid: `err-${Date.now()}` }]);
@@ -6444,6 +7120,42 @@
       } finally {
         setWsLoopRunning(false);
         wsLoopAbortRef.current = null;
+      }
+    };
+
+    const handleNewWorkspaceLoopSession = async () => {
+      const oldSid = wsLoopSessionId;
+      setWsLoopEvents([]);
+      setWsPendingApprovals({});
+      setWsLastSuggestedFollowups([]);
+      setWsFollowupInput('');
+      setWsLoopSessionId(`sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+      if (oldSid) {
+        try {
+          await apiFetch(`/v1/agents/loop/session/${encodeURIComponent(oldSid)}`, { method: 'DELETE' });
+        } catch (_) {}
+      }
+      showToast('Started fresh agent loop session');
+    };
+
+    const handleSendLiveFollowup = async (overrideMsg = null) => {
+      const msg = (typeof overrideMsg === 'string' ? overrideMsg : wsFollowupInput).trim();
+      if (!msg) return;
+      if (wsLoopRunning && wsLoopRunId) {
+        try {
+          const res = await apiFetch(`/v1/agents/loop/followup/${encodeURIComponent(wsLoopRunId)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ message: msg })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          setWsFollowupInput('');
+          showToast('Sent live steering note to running loop');
+        } catch (err) {
+          showToast(`Steering failed: ${err.message}`);
+        }
+      } else if (!wsLoopRunning) {
+        await handleRunWorkspaceAgentLoop(msg, { isFollowup: true });
       }
     };
 
@@ -6458,17 +7170,24 @@
       showToast('Cancelled agent loop');
     };
 
-    const handleResolveAgentApproval = async (actionId, approved) => {
+    const handleResolveAgentApproval = async (actionId, approved, customReason = null) => {
       if (!actionId) return;
-      setWsPendingApprovals(prev => ({ ...prev, [actionId]: approved ? 'approved' : 'rejected' }));
+      const cleanCustom = typeof customReason === 'string' ? customReason.trim() : '';
+      setWsPendingApprovals(prev => ({
+        ...prev,
+        [actionId]: cleanCustom ? `answered:${cleanCustom}` : (approved ? 'approved' : 'rejected')
+      }));
       try {
         const res = await apiFetch(`/v1/agents/approve/${encodeURIComponent(actionId)}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ approved: Boolean(approved), reason: approved ? 'Approved in Studio IDE' : 'Rejected in Studio IDE' })
+          body: JSON.stringify({
+            approved: Boolean(approved),
+            reason: cleanCustom || (approved ? 'Approved in Studio IDE' : 'Rejected in Studio IDE')
+          })
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        showToast(approved ? `Approved action ${actionId}` : `Rejected action ${actionId}`);
+        showToast(cleanCustom ? `Sent answer (${cleanCustom.slice(0, 40)})` : (approved ? `Approved action ${actionId}` : `Rejected action ${actionId}`));
       } catch (err) {
         showToast(`Approval error: ${err.message}`);
       }
@@ -7058,8 +7777,8 @@
       try {
         const endpoint = agentMode === 'orchestrate' ? '/v1/agents/orchestrate' : '/v1/agents/run';
         const payload = agentMode === 'orchestrate'
-          ? { goal, personas: ['architect', 'researcher', 'reviewer'], mode: 'sequential', max_steps: 6, allow_writes: false }
-          : { goal, persona: agentPersona, reasoning_depth: agentDepth, max_steps: 8, allow_writes: false };
+          ? { goal, model: activeModel, personas: ['architect', 'researcher', 'reviewer'], mode: 'pipeline', max_steps: 6, allow_writes: false }
+          : { goal, model: activeModel, persona: agentPersona, reasoning_depth: agentDepth, max_steps: 8, allow_writes: false };
         const res = await apiFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -9019,6 +9738,7 @@
     };
 
     const handleScanPcModels = async (customDirs = null) => {
+      if (isScanningModels) return;
       const dirs = Array.isArray(customDirs)
         ? customDirs
         : (scanExtraPath.trim() ? scanExtraPath.split(';').map(s => s.trim()).filter(Boolean) : []);
@@ -12111,11 +12831,19 @@
             route: route,
             session_id: activeSessionId,
             workspace_context: buildWorkspaceContextPayload(),
+            enable_tools: Boolean(chatEnableTools),
+            enable_skills: Boolean(chatEnableSkills),
+            workspace_path: wsRoot || undefined,
+            attached_files: chatAttachedFiles.length > 0 ? chatAttachedFiles : undefined,
+            use_workspace_index: Boolean(attachWorkspaceToChat),
             stream: true
           })
         });
         let data = {};
         let streamTelemetry = null;
+        let streamedToolEvents = [];
+        let streamedMatchedSkills = null;
+        let streamedContextIndex = null;
         if (response.headers.get('content-type')?.includes('text/event-stream')) {
           if (!response.ok || !response.body) {
             const rawText = await response.text().catch(() => '');
@@ -12128,6 +12856,7 @@
             id: streamedMessageId,
             sender: streamingSender,
             text: '',
+            toolEvents: [],
             time: new Date().toLocaleTimeString(),
             isAssistant: true
           }]);
@@ -12143,8 +12872,9 @@
             if (streamRafId) return;
             streamRafId = requestAnimationFrame(() => {
               streamRafId = null;
+              const eventsSnap = streamedToolEvents.length > 0 ? [...streamedToolEvents] : undefined;
               setMessages(prev => prev.map(message => message.id === streamedMessageId
-                ? { ...message, text: streamedText }
+                ? { ...message, text: streamedText, toolEvents: eventsSnap, matchedSkills: streamedMatchedSkills, contextIndex: streamedContextIndex }
                 : message));
             });
           };
@@ -12154,8 +12884,9 @@
               cancelAnimationFrame(streamRafId);
               streamRafId = null;
             }
+            const eventsSnap = streamedToolEvents.length > 0 ? [...streamedToolEvents] : undefined;
             setMessages(prev => prev.map(message => message.id === streamedMessageId
-              ? { ...message, text: streamedText }
+              ? { ...message, text: streamedText, toolEvents: eventsSnap, matchedSkills: streamedMatchedSkills, contextIndex: streamedContextIndex }
               : message));
           };
 
@@ -12170,7 +12901,16 @@
             }
             let chunk;
             try { chunk = JSON.parse(payload); } catch (_) { return; }
-            if (chunk.error?.message) throw new Error(chunk.error.message);
+            if (chunk.error?.message && !chunk.triune_event) throw new Error(chunk.error.message);
+            if (chunk.triune_event) {
+              if (chunk.triune_event.type === 'approval_required' && chunk.triune_event.action_id) {
+                setWsPendingApprovals(prev => ({ ...prev, [chunk.triune_event.action_id]: 'pending' }));
+              }
+              streamedToolEvents = [...streamedToolEvents, chunk.triune_event];
+              scheduleBatchedRender();
+            }
+            if (Array.isArray(chunk.matched_skills)) streamedMatchedSkills = chunk.matched_skills;
+            if (chunk.context_index) streamedContextIndex = chunk.context_index;
             const choice = chunk.choices?.[0];
             if (choice?.delta?.content !== undefined) {
               if (streamFirstTokenMs === null && String(choice.delta.content).length > 0) {
@@ -12210,6 +12950,9 @@
             throw new Error('The inference stream ended before the backend completed the response.');
           data = {
             choices: [{ message: { content: streamedText } }],
+            tool_events: streamedToolEvents.length > 0 ? streamedToolEvents : undefined,
+            matched_skills: streamedMatchedSkills || undefined,
+            context_index: streamedContextIndex || undefined,
             telemetry: {
               ...(streamTelemetry || { route: route.toUpperCase(), latency_ms: Math.round(performance.now() - requestStartedAt) }),
               client_ttft_ms: streamFirstTokenMs
@@ -12243,6 +12986,9 @@
             text: reply,
             time: new Date().toLocaleTimeString(),
             isAssistant: true,
+            toolEvents: Array.isArray(data.tool_events) && data.tool_events.length > 0 ? data.tool_events : undefined,
+            matchedSkills: Array.isArray(data.matched_skills) && data.matched_skills.length > 0 ? data.matched_skills : undefined,
+            contextIndex: data.context_index || undefined,
             tokenLogprobs: tele.token_logprobs || null,
             telemetry: {
               route: isExternal ? 'CLOUD API' : (tele.route || route.toUpperCase()),
@@ -13284,14 +14030,14 @@
           ),
 
 
-          // Universal Topbar Omnibar (Dataset Explorer, DAG Nodes & Modules)
-          e('div', { className: 'topbar-omnibar-wrap' },
+          // Universal Topbar Omnibar (only on architecture/data/module views; Ctrl+K works everywhere)
+          ['training', 'nodegraph', 'datasets', 'models', 'modules', 'checkpoints', 'finetune'].includes(activeTab) && e('div', { className: 'topbar-omnibar-wrap' },
             e('div', { className: 'topbar-search-input-box' },
               e('span', { className: 'topbar-search-icon' }, renderIcon('search', 14)),
               e('input', {
                 type: 'text',
                 className: 'topbar-search-input',
-                placeholder: 'Browse & search datasets (TinyStories, fineweb), DAG nodes, modules...',
+                placeholder: 'Search datasets, nodes, modules…',
                 value: omnibarQuery,
                 onChange: (ev) => {
                   setOmnibarQuery(ev.target.value);
@@ -13474,20 +14220,20 @@
               title: backendStatus === 'online' ? 'Studio API is responding' : 'Studio API connection state'
             }, backendStatus === 'online' ? 'API online' : (backendStatus === 'offline' ? 'API offline' : 'Connecting...')),
 
-            // Engine Status Chip
-            e('span', {
+            // Engine Status Chip (shown when actively training or on training/architecture views)
+            (!['workspace', 'byok', 'customize', 'modules', 'notebook'].includes(activeTab) || isTraining) && e('span', {
               className: `pill ${backendStatus !== 'online' ? 'warning' : (isTraining ? 'online' : ((metrics && metrics.step > 0) ? 'warning' : ''))}`,
               title: backendStatus !== 'online' ? 'Engine status unavailable until the API reconnects' : `Engine: ${isTraining ? 'Running' : ((metrics && metrics.step > 0) ? 'Paused' : 'Idle')}`
             }, `${backendStatus !== 'online' ? 'Unavailable' : (isTraining ? 'Running' : ((metrics && metrics.step > 0) ? 'Paused' : 'Idle'))}`),
 
-            // Step & Loss Telemetry
-            (metrics && metrics.step > 0) && e('span', { className: 'pill', title: 'Global Step' }, `Step: ${metrics.step.toLocaleString()}`),
-            (metrics && metrics.step > 0 && metrics.loss !== null && metrics.loss !== undefined) && e('span', {
+            // Step & Loss Telemetry (shown during training or on training/checkpoint views)
+            (metrics && metrics.step > 0 && (!['workspace', 'byok', 'customize', 'modules', 'notebook'].includes(activeTab) || isTraining)) && e('span', { className: 'pill', title: 'Global Step' }, `Step: ${metrics.step.toLocaleString()}`),
+            (metrics && metrics.step > 0 && metrics.loss !== null && metrics.loss !== undefined && (!['workspace', 'byok', 'customize', 'modules', 'notebook'].includes(activeTab) || isTraining)) && e('span', {
               className: 'pill',
               style: { color: 'var(--accent-amber, #f59e0b)', fontWeight: 600 },
               title: 'Total Loss'
             }, `Loss: ${Number(metrics.loss).toFixed(4)}`),
-            (metrics && metrics.step > 0 && metrics.throughput > 0) && e('span', { className: 'pill', title: 'Training Throughput', style: { display: 'inline-flex', alignItems: 'center' } }, [renderIcon('bolt', 11, { marginRight: '4px' }), `${metrics.throughput} tok/s`]),
+            (metrics && metrics.step > 0 && metrics.throughput > 0 && (!['workspace', 'byok', 'customize', 'modules', 'notebook'].includes(activeTab) || isTraining)) && e('span', { className: 'pill', title: 'Training Throughput', style: { display: 'inline-flex', alignItems: 'center' } }, [renderIcon('bolt', 11, { marginRight: '4px' }), `${metrics.throughput} tok/s`]),
 
             // VRAM Meter Pill
             e('div', {
@@ -13622,7 +14368,7 @@
                   className: 'pill',
                   onClick: () => {
                     setShowModelScannerModal(true);
-                    handleScanPcModels();
+                    if (!savedModels || savedModels.length === 0) handleScanPcModels();
                   },
                   title: 'Scan PC across Ollama, Hugging Face, vLLM, Hermes, LM Studio, and checkpoints',
                   style: {
@@ -13640,7 +14386,7 @@
                 }, [renderIcon('search', 11), isScanningModels ? 'Scanning…' : `Scan PC (${savedModels.length})`])
               );
             })(),
-            e('span', { className: 'pill' }, `Precision: ${trainPrecision || precision}`)
+            (!['workspace', 'byok', 'customize', 'modules', 'notebook'].includes(activeTab) || isTraining) && e('span', { className: 'pill' }, `Precision: ${trainPrecision || precision}`)
           )
         ),
 
@@ -14354,6 +15100,8 @@
                             setPlaygroundMode('tokens');
                             handleInspectTokens(txt);
                           },
+                          onResolveApproval: handleResolveAgentApproval,
+                          pendingApprovals: wsPendingApprovals,
                           onFork: () => handleForkSession(idx),
                           onCopy: text => handleCopyMessage(text)
                         });
@@ -14474,6 +15222,16 @@
                         activeFilePath: wsActiveTabPath,
                         attachWorkspace: attachWorkspaceToChat,
                         onToggleAttachWorkspace: () => setAttachWorkspaceToChat(p => !p),
+                        enableTools: chatEnableTools,
+                        onToggleTools: () => setChatEnableTools(v => !v),
+                        enableSkills: chatEnableSkills,
+                        onToggleSkills: () => setChatEnableSkills(v => !v),
+                        availableSkills: chatAvailableSkills,
+                        attachedFiles: chatAttachedFiles,
+                        onToggleAttachFile: (fp) => setChatAttachedFiles(prev => prev.includes(fp) ? prev.filter(x => x !== fp) : [...prev, fp]),
+                        treeEntries: wsTreeEntries,
+                        indexStatus: wsIndexStatus,
+                        onSyncIndex: handleSyncWorkspaceIndex,
                         activeConfigName: selectedConfigName,
                         activeDataset,
                         isTraining,
@@ -15425,9 +16183,25 @@
 
                 // Right Pane: Live Agentic Loop Cockpit & Training Supervisor
                 e('aside', { className: 'ps-ide-cockpit', style: { width: `${wsCockpitWidth}px`, flexShrink: 0 } },
-                  e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' } },
+                  e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
                     e('strong', { style: { fontFamily: 'var(--font-heading)', fontSize: '14px' } }, 'Agentic Loop Cockpit'),
-                    e('span', { className: `ps-telemetry-chip ${wsLoopRunning ? 'live' : ''}` }, wsLoopRunning ? 'STREAMING' : 'READY')
+                    e('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                      wsLoopEvents.length > 0 && !wsLoopRunning && e('button', {
+                        type: 'button',
+                        className: 'btn-sec',
+                        style: { padding: '2px 7px', fontSize: '10.5px' },
+                        title: 'Start a fresh multi-turn agent loop session',
+                        onClick: handleNewWorkspaceLoopSession
+                      }, 'New Session'),
+                      e('button', {
+                        type: 'button',
+                        className: `btn-sec ${wsShowSupervisorCard || wsSupervisorStatus.running ? 'active' : ''}`,
+                        style: { padding: '2px 7px', fontSize: '10.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' },
+                        title: 'Toggle Training Supervisor Watchdog panel',
+                        onClick: () => setWsShowSupervisorCard(p => !p)
+                      }, [renderIcon('shield', 10), wsSupervisorStatus.running ? 'Watchdog On' : 'Watchdog']),
+                      e('span', { className: `ps-telemetry-chip ${wsLoopRunning ? 'live' : ''}` }, wsLoopRunning ? 'STREAMING' : 'READY')
+                    )
                   ),
                   e('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' } },
                     e('select', {
@@ -15460,7 +16234,13 @@
                     rows: 3,
                     value: wsAgentGoal,
                     onChange: ev => setWsAgentGoal(ev.target.value),
-                    placeholder: 'Describe an engineering or training goal (e.g. Inspect workspace tests and verify exports)...',
+                    onKeyDown: ev => {
+                      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !wsLoopRunning && wsAgentGoal.trim()) {
+                        ev.preventDefault();
+                        handleRunWorkspaceAgentLoop();
+                      }
+                    },
+                    placeholder: 'Describe a goal (Ctrl+Enter to run, e.g. Write a script or fix a bug)...',
                     'aria-label': 'Agent loop goal',
                     style: { width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '12px', resize: 'vertical' }
                   }),
@@ -15481,47 +16261,211 @@
                   ),
 
                   // Live SSE Event Trace Stream + HITL Approval Gates
-                  e('div', { className: 'ps-ide-trace-list' },
+                  e('div', { className: 'ps-ide-trace-list', ref: wsTraceListRef },
                     wsLoopEvents.length === 0
                       ? e('div', { className: 'ps-empty-state', style: { padding: '14px 10px', fontSize: '11.5px' } }, 'Live ReAct / PEV / Multi-Agent SSE steps, tool calls, and approval gates will stream here.')
                       : wsLoopEvents.map((evItem, idx) => {
                           const evType = evItem.type || 'event';
+                          const evKey = evItem._uid || idx;
+                          if (evType === 'user_turn') {
+                            return e('div', { key: evKey, className: 'ps-ide-trace-card ps-ide-user-turn-card' },
+                              e('strong', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', textTransform: 'uppercase', color: 'var(--primary)' } }, 'FOLLOW-UP TURN'),
+                              e('div', { style: { fontSize: '12px', color: 'var(--text-main)', whiteSpace: 'pre-wrap' } }, evItem.goal)
+                            );
+                          }
+                          if (evType === 'user_followup') {
+                            return e('div', { key: evKey, className: 'ps-ide-trace-card ps-ide-user-turn-card' },
+                              e('strong', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', textTransform: 'uppercase', color: 'var(--primary)' } }, `STEERING #${evItem.step ?? ''}`),
+                              e('div', { style: { fontSize: '12px', color: 'var(--text-main)', whiteSpace: 'pre-wrap' } }, evItem.message)
+                            );
+                          }
                           const cardCls = evType === 'error' || evType === 'cancelled'
                             ? 'error'
-                            : (evType === 'approval_required' || evType === 'compaction' ? 'warn' : (evType === 'done' || evType === 'reflection' ? 'ok' : ''));
-                          const isThoughtOpen = Boolean(wsLoopThoughtsOpen[evItem._uid || idx]);
+                            : (evType === 'approval_required' || evType === 'compaction'
+                                ? 'warn'
+                                : (evType === 'done'
+                                    ? 'ok'
+                                    : (evType === 'reflection' ? 'reflection' : '')));
+                          const isThoughtOpen = Boolean(wsLoopThoughtsOpen[evKey]);
+                          const isResOpen = Boolean(wsResultExpanded[evKey]);
                           const approvalStatus = evItem.action_id ? wsPendingApprovals[evItem.action_id] : null;
-                          return e('div', { key: evItem._uid || idx, className: `ps-ide-trace-card ${cardCls}` },
+                          const isQuestionPrompt = evType === 'approval_required' && (evItem.kind === 'question' || evItem.kind === 'continuation' || evItem.tool === 'ask_user' || evItem.tool === 'continuation');
+                          const isPlanApproval = evType === 'approval_required' && (evItem.kind === 'plan_approval' || evItem.tool === 'plan_approval');
+                          const rawResult = evItem.result !== undefined && evItem.result !== null ? evItem.result : evItem.result_preview;
+                          const resultText = rawResult !== undefined && rawResult !== null
+                            ? (typeof rawResult === 'string' ? rawResult : JSON.stringify(rawResult, null, 2))
+                            : '';
+                          const isLongResult = resultText.length > 240;
+                          const shownResult = isLongResult && !isResOpen ? `${resultText.slice(0, 220)}…` : resultText.slice(0, 1200);
+                          const answerText = evItem.answer || evItem.final_answer || '';
+                          const argsObj = evItem.arguments && typeof evItem.arguments === 'object' ? evItem.arguments : null;
+                          const argBadge = argsObj && (argsObj.path || argsObj.command || argsObj.query || argsObj.pattern || argsObj.question || argsObj.name);
+                          return e('div', { key: evKey, className: `ps-ide-trace-card ${cardCls}` },
                             e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
                               e('strong', { style: { fontFamily: 'var(--font-mono)', fontSize: '11px', textTransform: 'uppercase' } },
                                 `${evType}${evItem.step != null ? ` #${evItem.step}` : ''}${evItem.agent ? ` · ${evItem.agent}` : ''}`
                               ),
-                              evItem.thought && e('button', {
-                                type: 'button',
-                                className: 'btn-sec',
-                                style: { padding: '1px 6px', fontSize: '10px' },
-                                onClick: () => setWsLoopThoughtsOpen(prev => ({ ...prev, [evItem._uid || idx]: !isThoughtOpen }))
-                              }, isThoughtOpen ? 'Hide Thought' : 'Thought')
+                              e('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
+                                isLongResult && e('button', {
+                                  type: 'button',
+                                  className: 'btn-sec',
+                                  style: { padding: '1px 6px', fontSize: '10px' },
+                                  onClick: () => setWsResultExpanded(prev => ({ ...prev, [evKey]: !isResOpen }))
+                                }, isResOpen ? 'Hide output' : 'Show output'),
+                                evItem.thought && e('button', {
+                                  type: 'button',
+                                  className: 'btn-sec',
+                                  style: { padding: '1px 6px', fontSize: '10px' },
+                                  onClick: () => setWsLoopThoughtsOpen(prev => ({ ...prev, [evKey]: !isThoughtOpen }))
+                                }, isThoughtOpen ? 'Hide Thought' : 'Thought')
+                              )
                             ),
                             evItem.thought && isThoughtOpen && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, evItem.thought),
-                            evItem.tool && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '11px' } }, `Tool: ${evItem.tool}`),
-                            evItem.result_preview && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(evItem.result_preview).slice(0, 260)),
-                            evItem.summary && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, evItem.summary),
-                            evItem.final_answer && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, evItem.final_answer),
+                            Array.isArray(evItem.steps) && evItem.steps.length > 0 && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono)' } },
+                              evItem.steps.map((st, sIdx) => `${sIdx + 1}. ${st}`).join('\n')
+                            ),
+                            evItem.tool && !isPlanApproval && !isQuestionPrompt && e('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', fontFamily: 'var(--font-mono)', fontSize: '11px' } },
+                              e('span', { style: { fontWeight: 600 } }, evItem.tool),
+                              argBadge && e('span', { className: 'pill', style: { fontSize: '10px', padding: '1px 6px', maxWidth: '210px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, String(argBadge))
+                            ),
+                            argsObj && !argBadge && !isPlanApproval && !isQuestionPrompt && Object.keys(argsObj).length > 0 && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, JSON.stringify(argsObj).slice(0, 220)),
+                            shownResult && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, shownResult),
+                            evItem.message && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, evItem.message),
+                            evItem.command && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, `$ ${evItem.command}`),
+                            evItem.diff && e('div', { style: { fontFamily: 'var(--font-mono)', fontSize: '10.5px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(evItem.diff).slice(0, 320)),
+                            !isQuestionPrompt && !isPlanApproval && evItem.summary && e('div', { style: { fontSize: '11.5px', whiteSpace: 'pre-wrap' } }, evItem.summary),
+                            answerText && e('div', { style: { fontSize: '12px', whiteSpace: 'pre-wrap', lineHeight: 1.5 } }, answerText),
                             evItem.error && e('div', { style: { fontSize: '11.5px', color: 'var(--accent-terracotta)' } }, evItem.error),
-                            evType === 'approval_required' && evItem.action_id && e('div', { className: 'ps-ide-approval-bar' },
-                              e('span', { style: { fontSize: '11px', fontWeight: 600 } }, `Approval needed: ${evItem.tool || evItem.action_id}`),
-                              approvalStatus === 'pending' ? e('div', { style: { display: 'flex', gap: '6px' } },
-                                e('button', { type: 'button', className: 'btn-action start', style: { padding: '3px 9px', fontSize: '11px' }, onClick: () => handleResolveAgentApproval(evItem.action_id, true) }, 'Approve'),
-                                e('button', { type: 'button', className: 'btn-purge', style: { padding: '3px 9px', fontSize: '11px' }, onClick: () => handleResolveAgentApproval(evItem.action_id, false) }, 'Reject')
-                              ) : e('span', { className: 'pill', style: { fontSize: '10px' } }, approvalStatus || 'resolved')
+                            evType === 'approval_required' && evItem.action_id && (
+                              isPlanApproval
+                                ? e('div', { className: 'ps-ide-plan-approval' },
+                                    e('div', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--text-main)' } }, evItem.summary || 'Review execution plan'),
+                                    approvalStatus === 'pending' ? e('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                                      e('input', {
+                                        type: 'text',
+                                        value: wsQuestionAnswers[evItem.action_id] || '',
+                                        onChange: ev => setWsQuestionAnswers(prev => ({ ...prev, [evItem.action_id]: ev.target.value })),
+                                        placeholder: 'Optional guidance or edits to the plan…',
+                                        'aria-label': 'Plan steering note',
+                                        style: { width: '100%', padding: '4px 8px', borderRadius: '5px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '11.5px' }
+                                      }),
+                                      e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                                        e('button', {
+                                          type: 'button',
+                                          className: 'btn-action start',
+                                          style: { padding: '4px 10px', fontSize: '11px' },
+                                          onClick: () => handleResolveAgentApproval(evItem.action_id, true, wsQuestionAnswers[evItem.action_id] || 'Approve Plan')
+                                        }, wsQuestionAnswers[evItem.action_id]?.trim() ? 'Approve with Guidance' : 'Approve Plan'),
+                                        e('button', {
+                                          type: 'button',
+                                          className: 'btn-purge',
+                                          style: { padding: '4px 10px', fontSize: '11px' },
+                                          onClick: () => handleResolveAgentApproval(evItem.action_id, false, wsQuestionAnswers[evItem.action_id] || 'Plan cancelled by user')
+                                        }, 'Cancel')
+                                      )
+                                    ) : e('span', { className: 'pill', style: { fontSize: '10px' } }, String(approvalStatus || 'resolved').replace(/^answered:/, 'Plan: '))
+                                  )
+                                : isQuestionPrompt
+                                  ? e('div', { className: 'ps-ide-question-bar' },
+                                      e('div', { style: { fontSize: '12px', fontWeight: 600, color: 'var(--text-main)' } }, evItem.question || evItem.summary || 'Clarification requested'),
+                                      approvalStatus === 'pending' ? e('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                                        Array.isArray(evItem.options) && evItem.options.length > 0 && e('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                                          evItem.options.map((opt, oIdx) => {
+                                            const optStr = String(opt);
+                                            const isStopOpt = optStr.toLowerCase().includes('stop');
+                                            return e('button', {
+                                              key: oIdx,
+                                              type: 'button',
+                                              className: isStopOpt ? 'btn-purge' : 'btn-sec',
+                                              style: { padding: '2px 8px', fontSize: '11px' },
+                                              onClick: () => handleResolveAgentApproval(evItem.action_id, !isStopOpt, optStr)
+                                            }, optStr);
+                                          })
+                                        ),
+                                        e('div', { style: { display: 'flex', gap: '6px' } },
+                                          e('input', {
+                                            type: 'text',
+                                            value: wsQuestionAnswers[evItem.action_id] || '',
+                                            onChange: ev => setWsQuestionAnswers(prev => ({ ...prev, [evItem.action_id]: ev.target.value })),
+                                            onKeyDown: ev => {
+                                              if (ev.key === 'Enter') {
+                                                ev.preventDefault();
+                                                handleResolveAgentApproval(evItem.action_id, true, wsQuestionAnswers[evItem.action_id] || 'Proceed with defaults');
+                                              }
+                                            },
+                                            placeholder: evItem.kind === 'continuation' ? 'Guide next steps or type answer…' : 'Type your answer…',
+                                            'aria-label': 'Answer agent question',
+                                            style: { flex: 1, minWidth: 0, padding: '4px 8px', borderRadius: '5px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '11.5px' }
+                                          }),
+                                          e('button', {
+                                            type: 'button',
+                                            className: 'btn-action start',
+                                            style: { padding: '4px 10px', fontSize: '11px' },
+                                            onClick: () => handleResolveAgentApproval(evItem.action_id, true, wsQuestionAnswers[evItem.action_id] || 'Proceed with defaults')
+                                          }, 'Send')
+                                        )
+                                      ) : e('span', { className: 'pill', style: { fontSize: '10px' } }, String(approvalStatus || 'answered').replace(/^answered:/, 'Answered: '))
+                                    )
+                                  : e('div', { className: 'ps-ide-approval-bar', style: { flexDirection: 'column', alignItems: 'stretch' } },
+                                      e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                                        e('span', { style: { fontSize: '11px', fontWeight: 600 } }, `Approval needed: ${evItem.tool || evItem.action_id}`),
+                                        approvalStatus === 'pending' ? e('div', { style: { display: 'flex', gap: '6px' } },
+                                          e('button', { type: 'button', className: 'btn-action start', style: { padding: '3px 9px', fontSize: '11px' }, onClick: () => handleResolveAgentApproval(evItem.action_id, true, wsRejectFeedback[evItem.action_id] || null) }, 'Approve'),
+                                          e('button', { type: 'button', className: 'btn-purge', style: { padding: '3px 9px', fontSize: '11px' }, onClick: () => handleResolveAgentApproval(evItem.action_id, false, wsRejectFeedback[evItem.action_id] || 'Rejected in Studio IDE') }, 'Reject')
+                                        ) : e('span', { className: 'pill', style: { fontSize: '10px' } }, approvalStatus || 'resolved')
+                                      ),
+                                      approvalStatus === 'pending' && e('input', {
+                                        type: 'text',
+                                        value: wsRejectFeedback[evItem.action_id] || '',
+                                        onChange: ev => setWsRejectFeedback(prev => ({ ...prev, [evItem.action_id]: ev.target.value })),
+                                        placeholder: 'Optional note or reason if rejecting…',
+                                        'aria-label': 'Approval feedback',
+                                        style: { width: '100%', padding: '3px 7px', borderRadius: '4px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '11px' }
+                                      })
+                                    )
                             )
                           );
                         })
                   ),
 
-                  // Autonomous Training Supervisor Card
-                  e('div', { className: 'ps-ide-supervisor-card' },
+                  // Follow-up & Live Steering Bar (persistent multi-turn session + mid-run steering)
+                  (wsLoopEvents.length > 0 || wsLoopRunning) && e('div', { className: 'ps-ide-followup-bar' },
+                    !wsLoopRunning && wsLastSuggestedFollowups.length > 0 && e('div', { style: { display: 'flex', gap: '5px', flexWrap: 'wrap' } },
+                      wsLastSuggestedFollowups.map((sug, sIdx) => e('button', {
+                        key: sIdx,
+                        type: 'button',
+                        className: 'preset-chip',
+                        style: { fontSize: '10.5px', padding: '2px 7px' },
+                        onClick: () => handleSendLiveFollowup(sug)
+                      }, sug))
+                    ),
+                    e('div', { style: { display: 'flex', gap: '6px', alignItems: 'center' } },
+                      e('input', {
+                        type: 'text',
+                        value: wsFollowupInput,
+                        onChange: ev => setWsFollowupInput(ev.target.value),
+                        onKeyDown: ev => {
+                          if (ev.key === 'Enter' && wsFollowupInput.trim()) {
+                            ev.preventDefault();
+                            handleSendLiveFollowup();
+                          }
+                        },
+                        placeholder: wsLoopRunning ? 'Steer running agent live (Enter to inject)…' : 'Ask a follow-up or continue this session…',
+                        'aria-label': 'Follow-up or live steering message',
+                        style: { flex: 1, minWidth: 0, padding: '5px 8px', borderRadius: '5px', border: '1px solid var(--border-color)', background: 'var(--bg-input)', color: 'var(--text-main)', fontSize: '11.5px' }
+                      }),
+                      e('button', {
+                        type: 'button',
+                        className: 'btn-action start',
+                        style: { padding: '5px 10px', fontSize: '11px', whiteSpace: 'nowrap' },
+                        disabled: !wsFollowupInput.trim(),
+                        onClick: () => handleSendLiveFollowup()
+                      }, wsLoopRunning ? 'Steer' : 'Follow Up')
+                    )
+                  ),
+
+                  // Autonomous Training Supervisor Card (contextual: shown when selected, running, or toggled)
+                  (wsAgentMode === 'training_supervisor' || wsSupervisorStatus.running || wsShowSupervisorCard) && e('div', { className: 'ps-ide-supervisor-card' },
                     e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' } },
                       e('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', fontWeight: 700, fontSize: '12px' } },
                         renderIcon('shield', 13, { color: 'var(--primary)' }),
@@ -17054,7 +17998,15 @@
                         e('span', { className: 'pill', style: { fontSize: '10px' } }, ar.status)
                       ),
                       e('div', { style: { fontSize: '11.5px', color: 'var(--text-main)' } }, ar.goal),
-                      ar.final_answer && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(ar.final_answer).slice(0, 280))
+                      ar.final_answer && e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', whiteSpace: 'pre-wrap' } }, String(ar.final_answer).slice(0, 280)),
+                      e('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: '4px' } },
+                        e('button', {
+                          type: 'button',
+                          className: 'btn-sec',
+                          style: { fontSize: '10px', padding: '2px 7px' },
+                          onClick: () => setAgentGoalInput(`Follow-up on "${String(ar.goal || '').slice(0, 80)}" (prior result: ${String(ar.final_answer || '').slice(0, 140)}): `)
+                        }, 'Follow up')
+                      )
                     ))
                   ),
                   dagSideTab === 'inspector' && e('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', fontSize: '12px' } },
@@ -17680,7 +18632,10 @@
                           className: 'btn-sec',
                           style: { padding: '2px 8px', fontSize: '11px', whiteSpace: 'nowrap', flexShrink: 0, display: 'inline-flex', alignItems: 'center' },
                           title: 'Scan PC across Ollama, Hugging Face, vLLM, Hermes, LM Studio, and checkpoints',
-                          onClick: () => { setShowModelScannerModal(true); handleScanPcModels(); }
+                          onClick: () => {
+                            setShowModelScannerModal(true);
+                            if (!savedModels || savedModels.length === 0) handleScanPcModels();
+                          }
                         }, [renderIcon('search', 11, { marginRight: '3px' }), 'Scan PC'])
                       ),
                       e('select', {
@@ -19264,244 +20219,25 @@
           )
         ),
 
-        // Global PC Model Scanner Modal (Ollama / Hugging Face / vLLM / Hermes / LM Studio / Checkpoints)
-        showModelScannerModal && (() => {
-          const allModels = savedModels || [];
-          const filterSrcs = ['all', 'ollama', 'huggingface', 'vllm', 'hermes', 'lmstudio', 'nvfp4_cache', 'checkpoint', 'gguf'];
-          const qLow = (scannerSearch || '').trim().toLowerCase();
-          const filtered = allModels.filter(m => {
-            const srcOk = scannerSourceFilter === 'all' || m.source === scannerSourceFilter || m.kind === scannerSourceFilter;
-            if (!srcOk) return false;
-            if (!qLow) return true;
-            const hay = `${m.name || ''} ${m.id || ''} ${m.path || ''} ${m.description || ''}`.toLowerCase();
-            return hay.includes(qLow);
-          });
-          return e('div', {
-            role: 'dialog',
-            'aria-modal': 'true',
-            'aria-label': 'PC Model Scanner',
-            onClick: ev => { if (ev.target === ev.currentTarget) setShowModelScannerModal(false); },
-            style: {
-              position: 'fixed',
-              inset: 0,
-              zIndex: 9999,
-              background: 'rgba(10, 12, 16, 0.72)',
-              backdropFilter: 'blur(6px)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              padding: '24px'
-            }
-          },
-            e('div', {
-              style: {
-                width: 'min(960px, 96vw)',
-                maxHeight: '86vh',
-                display: 'flex',
-                flexDirection: 'column',
-                background: 'var(--bg-card)',
-                border: '1px solid var(--border-color)',
-                borderRadius: '12px',
-                boxShadow: '0 24px 64px rgba(0,0,0,0.45)',
-                overflow: 'hidden'
-              }
-            },
-              e('div', {
-                style: {
-                  padding: '16px 20px',
-                  borderBottom: '1px solid var(--border-color)',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: '12px'
-                }
-              },
-                e('div', null,
-                  e('h3', { style: { margin: 0, fontFamily: 'var(--font-heading)', fontSize: '18px', display: 'flex', alignItems: 'center', gap: '8px' } }, [
-                    renderIcon('search', 17, { color: 'var(--primary)' }),
-                    'PC Model Scanner & Universal Transmuter'
-                  ]),
-                  e('p', { style: { margin: '4px 0 0 0', fontSize: '12px', color: 'var(--text-muted)' } },
-                    `Found ${allModels.length} model(s) across ${(scannerSummary.scanned_roots || []).length} PC root(s) in ${scannerSummary.scan_ms || 0}ms (Ollama, Hugging Face, vLLM, Hermes, LM Studio, Checkpoints).`
-                  )
-                ),
-                e('button', {
-                  type: 'button',
-                  className: 'btn-sec',
-                  style: { padding: '5px 12px', fontSize: '13px', fontWeight: 700 },
-                  onClick: () => setShowModelScannerModal(false)
-                }, 'Close ×')
-              ),
-              e('div', { style: { padding: '14px 20px', borderBottom: '1px solid var(--border-color)', display: 'flex', flexDirection: 'column', gap: '10px', background: 'var(--bg-surface)' } },
-                e('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
-                  e('input', {
-                    type: 'text',
-                    className: 'ckpt-input',
-                    style: { flex: '1 1 220px' },
-                    placeholder: 'Filter discovered models (e.g. qwen, gemma, hermes, llama)...',
-                    value: scannerSearch,
-                    onChange: ev => setScannerSearch(ev.target.value)
-                  }),
-                  e('input', {
-                    type: 'text',
-                    className: 'ckpt-input',
-                    style: { flex: '1.3 1 260px' },
-                    placeholder: 'Optional extra folder(s) to scan (e.g. D:\\Models; C:\\vllm)',
-                    value: scanExtraPath,
-                    onChange: ev => setScanExtraPath(ev.target.value),
-                    onKeyDown: ev => { if (ev.key === 'Enter') handleScanPcModels(); }
-                  }),
-                  e('button', {
-                    type: 'button',
-                    className: 'btn-action',
-                    disabled: isScanningModels,
-                    style: { padding: '7px 14px', fontSize: '12px', background: 'var(--primary)', color: '#fff', fontWeight: 700 },
-                    onClick: () => handleScanPcModels()
-                  }, isScanningModels ? 'Scanning PC…' : [renderIcon('refresh', 12, { marginRight: '5px' }), 'Scan PC'])
-                ),
-                e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
-                  filterSrcs.map(src => {
-                    const cnt = src === 'all'
-                      ? allModels.length
-                      : allModels.filter(m => m.source === src || m.kind === src).length;
-                    const active = scannerSourceFilter === src;
-                    const lblMap = {
-                      all: 'All',
-                      ollama: 'Ollama',
-                      huggingface: 'Hugging Face',
-                      vllm: 'vLLM',
-                      hermes: 'Hermes',
-                      lmstudio: 'LM Studio',
-                      nvfp4_cache: 'NVFP4 Cache',
-                      checkpoint: 'Checkpoints',
-                      gguf: 'GGUF'
-                    };
-                    return e('button', {
-                      key: src,
-                      type: 'button',
-                      className: `project-filter-chip ${active ? 'active' : ''}`,
-                      onClick: () => setScannerSourceFilter(src)
-                    }, `${lblMap[src] || src} (${cnt})`);
-                  })
-                )
-              ),
-              e('div', { style: { flex: 1, overflowY: 'auto', padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: '8px' } },
-                filtered.length === 0 ?
-                  e('div', { style: { textAlign: 'center', padding: '32px 16px', color: 'var(--text-muted)', fontSize: '13px' } },
-                    isScanningModels ? 'Scanning local caches and model directories...' : 'No matching models found. Add a custom folder path above (e.g. D:\\Models) and click Scan PC.'
-                  ) :
-                  filtered.map((m, idx) => {
-                    const canLoad = m.can_load_direct !== false && m.has_weights !== false && !['ollama', 'gguf'].includes(m.kind) && !['ollama', 'gguf'].includes(m.source);
-                    const specChips = [
-                      m.num_layers ? `${m.num_layers}L` : null,
-                      m.hidden_dim ? `${m.hidden_dim}D` : null,
-                      m.num_heads ? `${m.num_heads}H` : null,
-                      m.quantization || null,
-                      m.size_formatted && m.size_formatted !== '—' ? m.size_formatted : null
-                    ].filter(Boolean);
-                    return e('div', {
-                      key: m.id || idx,
-                      style: {
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '12px',
-                        flexWrap: 'wrap',
-                        padding: '10px 14px',
-                        background: 'var(--bg-surface)',
-                        border: '1px solid var(--border-color)',
-                        borderRadius: '8px'
-                      }
-                    },
-                      e('div', { style: { minWidth: '240px', flex: '1 1 320px' } },
-                        e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-                          e('span', { style: { fontWeight: 700, fontSize: '13.5px', fontFamily: 'var(--font-mono)' } }, m.name || m.id),
-                          e('span', {
-                            className: 'badge-folder',
-                            style: { textTransform: 'uppercase', fontSize: '10px', fontWeight: 700 }
-                          }, m.source || m.kind || 'local'),
-                          specChips.map((chip, cIdx) =>
-                            e('span', { key: cIdx, className: 'model-spec-chip', style: { fontSize: '10.5px', padding: '1px 6px' } }, chip)
-                          )
-                        ),
-                        e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', marginTop: '3px', wordBreak: 'break-all' } }, m.path || m.id)
-                      ),
-                      e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
-                        m.ollama_running && e('button', {
-                          type: 'button',
-                          className: 'btn-sec',
-                          disabled: isLoadingSavedModel,
-                          style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-sage)', fontWeight: 600 },
-                          title: 'Stream directly from live local Ollama runtime',
-                          onClick: () => {
-                            setShowModelScannerModal(false);
-                            handleLoadSavedModel(m.id, {});
-                          }
-                        }, 'Run Ollama'),
-                        canLoad && e('button', {
-                          type: 'button',
-                          className: 'btn-sec',
-                          disabled: isLoadingSavedModel,
-                          style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-sage)', fontWeight: 600 },
-                          onClick: () => {
-                            setShowModelScannerModal(false);
-                            handleLoadSavedModel(m.id, {
-                              nvfp4: m.kind === 'nvfp4_cache',
-                              diskStream: m.kind === 'nvfp4_cache'
-                            });
-                          }
-                        }, m.kind === 'nvfp4_cache' ? 'Load NVFP4' : 'Load Weights'),
-                        canLoad && ['hf_local', 'hf_cache', 'vllm', 'hermes'].includes(m.kind) && e('button', {
-                          type: 'button',
-                          className: 'btn-sec',
-                          disabled: isLoadingSavedModel,
-                          style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--primary)', fontWeight: 600 },
-                          onClick: () => {
-                            setShowModelScannerModal(false);
-                            handleLoadSavedModel(m.id, { nvfp4: true, diskStream: true });
-                          }
-                        }, 'Stream NVFP4'),
-                        m.has_weights !== false && ['ollama', 'gguf', 'hf_local', 'hf_cache', 'huggingface', 'vllm', 'hermes'].includes(m.kind) && e('button', {
-                          type: 'button',
-                          className: 'btn-transmute-action',
-                          disabled: isUpgradingModel,
-                          style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--primary)', color: 'var(--primary-contrast, #ffffff)' },
-                          title: 'Load real weights with Triune 3-tier Reflex/Limbic/Cortex early-exit heads and open Chat',
-                          onClick: () => {
-                            setUpgradeModelName(m.id);
-                            setShowModelScannerModal(false);
-                            handleUpgradeModel(m.id, true, { transferWeights: true, transferMode: upgradeTransferMode });
-                          }
-                        }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transfer Weights & Run']),
-                        e('button', {
-                          type: 'button',
-                          className: 'btn-transmute-action',
-                          style: { padding: '4px 10px', fontSize: '11.5px' },
-                          onClick: () => {
-                            setUpgradeModelName(m.id);
-                            setShowModelScannerModal(false);
-                            setActiveTab('models');
-                            handleUpgradeModel(m.id, false);
-                          }
-                        }, [renderIcon('branch', 11, { marginRight: '4px' }), 'Transmute']),
-                        e('button', {
-                          type: 'button',
-                          className: 'btn-transmute-action',
-                          style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--accent-olive)', color: '#fff' },
-                          onClick: () => {
-                            setUpgradeModelName(m.id);
-                            setShowModelScannerModal(false);
-                            setActiveTab('models');
-                            handleUpgradeModel(m.id, true);
-                          }
-                        }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transmute & Run'])
-                      )
-                    );
-                  })
-              )
-            )
-          );
-        })()
+        // Global PC Model Scanner Modal (Memoized for 60fps typing & instant filter)
+        showModelScannerModal && e(ModelScannerModal, {
+          savedModels,
+          scannerSummary,
+          isScanningModels,
+          scanExtraPath,
+          onChangeExtraPath: setScanExtraPath,
+          onScan: () => handleScanPcModels(),
+          onClose: () => setShowModelScannerModal(false),
+          isLoadingSavedModel,
+          isUpgradingModel,
+          upgradeTransferMode,
+          onLoadSavedModel: handleLoadSavedModel,
+          onUpgradeModel: (modelId, autoRun, extraOpts, switchToModelsTab) => {
+            setUpgradeModelName(modelId);
+            if (switchToModelsTab) setActiveTab('models');
+            handleUpgradeModel(modelId, autoRun, extraOpts || undefined);
+          }
+        })
       )
     );
   }

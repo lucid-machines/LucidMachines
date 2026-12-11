@@ -16,3 +16,26 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return fast_rmsnorm(x, self.weight, self.eps)
+
+
+class StepConditionedRMSNorm(nn.Module):
+    """LoopFormer step-conditioned RMSNorm (identity at initialization)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.base_norm = RMSNorm(dim, eps=eps)
+        self.step_mlp = nn.Sequential(
+            nn.Linear(2, max(16, min(64, dim // 4))),
+            nn.SiLU(),
+            nn.Linear(max(16, min(64, dim // 4)), dim * 2),
+        )
+        nn.init.zeros_(self.step_mlp[-1].weight)
+        nn.init.zeros_(self.step_mlp[-1].bias)
+
+    def forward(self, x: torch.Tensor, t_norm: float = 0.0, inv_T: float = 1.0) -> torch.Tensor:
+        normed = self.base_norm(x)
+        step_feat = torch.tensor([float(t_norm), float(inv_T)], device=x.device, dtype=x.dtype)
+        mod = self.step_mlp(step_feat)
+        delta_scale, delta_shift = mod.chunk(2, dim=-1)
+        view_shape = (*([1] * (normed.ndim - 1)), -1)
+        return normed * (1.0 + delta_scale.view(view_shape)) + delta_shift.view(view_shape)

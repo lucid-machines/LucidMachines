@@ -23,7 +23,18 @@ from .finetune import (
     merge_adapter_checkpoint,
 )
 from .grpo import GRPOHarnessTrainer, VerifiableTask, default_verifiable_task_bank, verify_rollout
+from .junkie_evolution import (
+    ProgrammaticSample,
+    ProgrammaticTaskGenerator,
+    SleepConsolidationEngine,
+    VerifiedReplayBuffer,
+)
 from .logger import NullLogger, WandbLogger
+from .self_mutation import (
+    EvolutionGenerationReport,
+    MutationCandidateResult,
+    SelfMutationEngine,
+)
 from .trainer import Trainer
 
 __all__ = [
@@ -54,4 +65,11 @@ __all__ = [
     "VerifiableTask",
     "default_verifiable_task_bank",
     "verify_rollout",
+    "ProgrammaticSample",
+    "ProgrammaticTaskGenerator",
+    "VerifiedReplayBuffer",
+    "SleepConsolidationEngine",
+    "MutationCandidateResult",
+    "EvolutionGenerationReport",
+    "SelfMutationEngine",
 ]

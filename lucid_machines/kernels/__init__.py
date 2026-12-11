@@ -16,6 +16,7 @@ from .dispatcher import (
     set_turbo_mode,
 )
 from .fast_cross_entropy import FastChunkedCrossEntropyLoss, chunked_cross_entropy_from_hidden, fast_cross_entropy
+from .fast_engram_hash import compute_ngram_hashes, fast_engram_ingest_chunk, fast_engram_lookup_batch
 from .fast_fp8 import FastFP8Linear, fast_fp8_linear, is_fp8_available
 from .fast_gla import fast_chunk_gated_deltanet, fast_chunk_gla, fast_recurrent_gated_deltanet
 from .fast_lora import fast_gate_up_lora_linear, fast_lora_forward, fast_lora_linear, fast_qkv_lora_linear
@@ -50,6 +51,10 @@ __all__ = [
     "fast_chunk_gla",
     "fast_chunk_gated_deltanet",
     "fast_recurrent_gated_deltanet",
+    # Hash Engram Indexing & Lookup
+    "compute_ngram_hashes",
+    "fast_engram_ingest_chunk",
+    "fast_engram_lookup_batch",
     # Optimizers & Adapters
     "fast_zeropower_via_newtonschulz5",
     "fast_lora_forward",

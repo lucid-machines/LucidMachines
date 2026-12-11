@@ -70,6 +70,17 @@ class FP4Linear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self._use_te:
+            if x.is_cuda and x.ndim >= 2:
+                orig_shape = x.shape
+                flat_x = x.reshape(-1, orig_shape[-1])
+                m_rows = flat_x.shape[0]
+                if m_rows == 0:
+                    return x.new_empty(*orig_shape[:-1], self.out_features)
+                pad_m = (-m_rows) % 32
+                if pad_m > 0:
+                    flat_x = torch.nn.functional.pad(flat_x, (0, 0, 0, pad_m))
+                    out = self.linear(flat_x)[:m_rows]
+                    return out.reshape(*orig_shape[:-1], out.shape[-1])
             return self.linear(x)
         w = self.linear.weight
         if w.size(1) % NVFP4_GROUP_SIZE == 0:

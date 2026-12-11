@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ._storage import (
+    _STOPWORDS,
     atomic_write_json,
     atomic_write_text,
     compute_tfidf_cosine_scores,
@@ -39,6 +40,11 @@ class AgentSkill:
     @property
     def success_rate(self) -> float:
         return (self.successes / self.uses) if self.uses > 0 else 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["success_rate"] = round(self.success_rate, 4)
+        return payload
 
 
 def _slugify(name: str) -> str:
@@ -155,9 +161,13 @@ class SkillLibrary:
     ) -> AgentSkill:
         """Synthesize and atomically persist a SKILL.md (and sync/prune optional helper.py)."""
         slug = _slugify(name)
-        trig = [t.strip().lower() for t in (triggers or []) if t.strip()]
+        trig = [
+            t.strip().lower()
+            for t in (triggers or [])
+            if t.strip() and len(t.strip()) >= 3 and t.strip().lower() not in _STOPWORDS
+        ]
         if not trig:
-            trig = list(dict.fromkeys(tokenize_terms(f"{name} {description}", include_char_ngrams=False)))[:8]
+            trig = list(dict.fromkeys(tokenize_terms(f"{name} {description}", include_char_ngrams=False, min_len=3)))[:8]
 
         existing = self.skills.get(slug)
         skill = AgentSkill(
@@ -187,6 +197,10 @@ class SkillLibrary:
         self.skills[slug] = skill
         self._save_stats()
         return skill
+
+    def get(self, slug_or_name: str) -> AgentSkill | None:
+        """Look up a skill by exact slug or normalized name."""
+        return self.skills.get(slug_or_name) or self.skills.get(_slugify(slug_or_name))
 
     def delete_skill(self, slug_or_name: str) -> bool:
         """Delete a skill from the library and remove its directory if under store_dir."""
@@ -219,20 +233,29 @@ class SkillLibrary:
         )
 
     def match_skills(self, query: str, limit: int = 3) -> list[AgentSkill]:
-        """Rank relevant skills via TF-IDF subword cosine similarity + explicit triggers + verified reliability."""
+        """Rank relevant skills via word-boundary trigger matches, TF-IDF similarity, and verified reliability."""
         if not self.skills:
             return []
         q_low = (query or "").lower()
-        q_words = set(tokenize_terms(q_low, include_char_ngrams=False))
+        q_words = set(tokenize_terms(q_low, include_char_ngrams=False, min_len=3))
         skill_list = list(self.skills.values())
         docs = [f"{s.name} {s.description} {' '.join(s.triggers)} {' '.join(s.recommended_tools)}" for s in skill_list]
         sims = compute_tfidf_cosine_scores(query, docs)
         scored: list[tuple[float, AgentSkill]] = []
         for s, sim in zip(skill_list, sims):
-            trig_hits = sum(1.5 for t in s.triggers if t in q_low or t in q_words)
+            valid_trigs = [
+                t.strip().lower()
+                for t in s.triggers
+                if t and len(t.strip()) >= 3 and t.strip().lower() not in _STOPWORDS
+            ]
+            trig_hits = 0.0
+            for t in valid_trigs:
+                if t in q_words or re.search(rf"\b{re.escape(t)}\b", q_low):
+                    trig_hits += 1.5
+            slug_match = s.slug in q_low or s.name.lower() in q_low
             reliability_bonus = 0.35 * ((s.successes + 1.0) / (s.uses + 2.0)) if s.uses > 0 else 0.0
-            score = sim * 3.0 + trig_hits + reliability_bonus
-            if trig_hits > 0 or sim >= 0.14:
+            score = sim * 3.0 + trig_hits + (2.0 if slug_match else 0.0) + reliability_bonus
+            if slug_match or trig_hits >= 1.5 or sim >= 0.22:
                 scored.append((score, s))
         scored.sort(key=lambda pair: pair[0], reverse=True)
         return [s for _, s in scored[:limit]]
@@ -262,7 +285,11 @@ class SkillLibrary:
         # Do not crystallize if final recorded tool failed without recovery
         if not trace_steps[-1].get("ok"):
             return None
-        successful_tools = [str(s.get("tool")) for s in trace_steps if s.get("success") and s.get("tool")]
+        successful_tools = [
+            str(s.get("tool"))
+            for s in trace_steps
+            if (s.get("success") or s.get("ok")) and s.get("tool")
+        ]
         unique_tools = list(dict.fromkeys(successful_tools))
         # Only crystallize genuinely non-trivial workflows with >=3 tool calls and >=2 distinct tools
         if len(successful_tools) < 3 or len(unique_tools) < 2:

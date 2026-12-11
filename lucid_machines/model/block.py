@@ -7,6 +7,11 @@ from typing import Callable
 import torch
 import torch.nn as nn
 
+try:
+    from transformer_engine.pytorch import checkpoint as _te_checkpoint
+except (ImportError, Exception):
+    _te_checkpoint = None
+
 from lucid_machines.kernels.fast_swiglu import FastGELU
 
 from .attention import HybridAttention
@@ -22,7 +27,7 @@ from .config import (
 )
 from .fp4 import FP4Linear
 from .fp8 import FP8Linear
-from .moe import MoE_FFN
+from .moe import MoE_FFN, SwiGLUFFN
 from .norms import RMSNorm
 from .rotary import RotaryEmbedding
 
@@ -45,6 +50,13 @@ class TransformerBlock(nn.Module):
         use_fp4: bool = False,
         use_fp8: bool = False,
         use_sdpa: bool = False,
+        use_delta_rule: bool = False,
+        sdpa_blend_alpha: float | None = None,
+        use_swiglu: bool = False,
+        plastic_top_k: int = 1,
+        num_plastic_experts: int = 0,
+        factored_plastic_routing: bool = False,
+        loop_step_conditioning: bool = False,
     ):
         super().__init__()
         self.top_k_experts = max(1, int(top_k_experts))
@@ -52,12 +64,15 @@ class TransformerBlock(nn.Module):
         self.shared_expert_scale = float(shared_expert_scale)
         self.expert_hidden_multiplier = max(1, int(expert_hidden_multiplier))
         self.rope_max_seq_len = max(1, int(rope_max_seq_len))
+        self.use_swiglu = bool(use_swiglu)
         self.attn = HybridAttention(
             dim,
             heads,
             use_fp4=use_fp4,
             use_fp8=use_fp8,
+            use_delta_rule=use_delta_rule,
             use_sdpa=use_sdpa,
+            sdpa_blend_alpha=sdpa_blend_alpha,
             layer_idx=layer_idx,
             reflex_exit_layer=min(exit_layers) if exit_layers else None,
         )
@@ -72,23 +87,35 @@ class TransformerBlock(nn.Module):
                 use_fp8=use_fp8,
                 shared_expert=self.shared_expert,
                 shared_scale=self.shared_expert_scale,
+                num_plastic_experts=num_plastic_experts,
+                factored_plastic_routing=factored_plastic_routing,
+                loop_step_conditioning=loop_step_conditioning,
+                use_swiglu=self.use_swiglu,
+                plastic_top_k=plastic_top_k,
             )
             custom_hidden = dim * self.expert_hidden_multiplier
             if custom_hidden != self.ffn.hidden_dim:
                 Linear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
                 self.ffn.hidden_dim = custom_hidden
-                self.ffn.experts = nn.ModuleList(
-                    [
-                        nn.Sequential(Linear(dim, custom_hidden), FastGELU(), Linear(custom_hidden, dim))
-                        for _ in range(num_experts)
-                    ]
-                )
-                if self.shared_expert:
-                    self.ffn.shared = nn.Sequential(
-                        Linear(dim, custom_hidden),
-                        FastGELU(),
-                        Linear(custom_hidden, dim),
+                if self.use_swiglu:
+                    self.ffn.experts = nn.ModuleList(
+                        [SwiGLUFFN(dim, custom_hidden, linear_cls=Linear, bias=True) for _ in range(num_experts)]
                     )
+                    if self.shared_expert:
+                        self.ffn.shared = SwiGLUFFN(dim, custom_hidden, linear_cls=Linear, bias=True)
+                else:
+                    self.ffn.experts = nn.ModuleList(
+                        [
+                            nn.Sequential(Linear(dim, custom_hidden), FastGELU(), Linear(custom_hidden, dim))
+                            for _ in range(num_experts)
+                        ]
+                    )
+                    if self.shared_expert:
+                        self.ffn.shared = nn.Sequential(
+                            Linear(dim, custom_hidden),
+                            FastGELU(),
+                            Linear(custom_hidden, dim),
+                        )
                 self.ffn.register_buffer("last_hidden_centroids", torch.zeros(num_experts, custom_hidden))
                 self.ffn.register_buffer("last_hidden_contrastive_centroids", torch.zeros(num_experts, custom_hidden))
                 self.ffn.register_buffer(
@@ -96,7 +123,10 @@ class TransformerBlock(nn.Module):
                 )
         else:
             DenseLinear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
-            self.ffn = nn.Sequential(DenseLinear(dim, dim * 4), FastGELU(), DenseLinear(dim * 4, dim))
+            if self.use_swiglu:
+                self.ffn = SwiGLUFFN(dim, dim * 4, linear_cls=DenseLinear, bias=True)
+            else:
+                self.ffn = nn.Sequential(DenseLinear(dim, dim * 4), FastGELU(), DenseLinear(dim * 4, dim))
         self.norm1 = RMSNorm(dim)
         self.norm2 = RMSNorm(dim)
         self.layer_idx = layer_idx
@@ -107,6 +137,8 @@ class TransformerBlock(nn.Module):
             self.exit_norm = None
             self.exit_head = None
         self.use_moe = use_moe
+        self._use_fp4 = bool(use_fp4)
+        self._use_te_checkpoint = bool(use_fp4 or use_fp8)
         self._use_gradient_checkpointing = False
         self._grad_ckpt_mode = "full"
 
@@ -119,6 +151,8 @@ class TransformerBlock(nn.Module):
         exit_decider: Callable[[torch.Tensor], bool] | None = None,
         exit_last_token_only: bool = False,
         active_mask: torch.Tensor | None = None,
+        loop_context: tuple[float, float] | torch.Tensor | None = None,
+        surprise_bonus: float = 0.0,
     ):
 
         use_token_compaction = (
@@ -131,9 +165,10 @@ class TransformerBlock(nn.Module):
 
         ckpt_attn = ckpt_active and (ckpt_mode != "moe")
         ckpt_ffn = ckpt_active and (ckpt_mode != "moe" or isinstance(self.ffn, MoE_FFN))
+        _ckpt = _te_checkpoint if (self._use_te_checkpoint and _te_checkpoint is not None) else torch.utils.checkpoint.checkpoint
 
         if ckpt_attn:
-            attn_out, new_cache = torch.utils.checkpoint.checkpoint(
+            attn_out, new_cache = _ckpt(
                 lambda n: self.attn(n, cache=cache),
                 self.norm1(x),
                 use_reentrant=False,
@@ -147,14 +182,14 @@ class TransformerBlock(nn.Module):
         if ckpt_ffn:
             norm2_x = self.norm2(x)
             if isinstance(self.ffn, MoE_FFN):
-                ffn_out = torch.utils.checkpoint.checkpoint(
-                    lambda n: self.ffn(n, update_stats=update_stats),
+                ffn_out = _ckpt(
+                    lambda n: self.ffn(n, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus),
                     norm2_x,
                     use_reentrant=False,
                     context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
                 )
             else:
-                ffn_out = torch.utils.checkpoint.checkpoint(
+                ffn_out = _ckpt(
                     self.ffn,
                     norm2_x,
                     use_reentrant=False,
@@ -166,13 +201,17 @@ class TransformerBlock(nn.Module):
             if x_active.numel() > 0:
                 x_norm = self.norm2(x_active.unsqueeze(0))
                 if isinstance(self.ffn, MoE_FFN):
-                    ffn_active = self.ffn(x_norm, update_stats=update_stats).squeeze(0)
+                    ffn_active = self.ffn(
+                        x_norm, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+                    ).squeeze(0)
                 else:
                     ffn_active = self.ffn(x_norm).squeeze(0)
                 x = x.clone()
                 x[active_mask] = x_active + ffn_active.to(x.dtype)
         elif isinstance(self.ffn, MoE_FFN):
-            x = x + self.ffn(self.norm2(x), update_stats=update_stats)
+            x = x + self.ffn(
+                self.norm2(x), update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+            )
         else:
             x = x + self.ffn(self.norm2(x))
         if self.exit_head and (return_exit or (exit_decider is not None and exit_decider(x))):

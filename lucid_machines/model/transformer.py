@@ -363,7 +363,7 @@ class TriuneTransformer(nn.Module):
         resident_gpu_layers: int = 0,
         activation_checkpointing: bool = True,
     ):
-        """Enables AirLLM-style layer streaming, keeping layers in CPU RAM and streaming on-demand."""
+        """Enables on-demand layer streaming, keeping layers in CPU RAM and streaming into VRAM."""
         from lucid_machines.runtime.streaming import LayerStreamingEngine, StreamingConfig
 
         cfg = StreamingConfig(

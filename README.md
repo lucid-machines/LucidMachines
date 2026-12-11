@@ -35,6 +35,16 @@
 
 ---
 
+### Junkie v2 (`500M -> 1.57B` Looped Split-Plasticity MoE — RTX 5070 8 GB Milestone)
+
+Verified end-to-end closed-loop pretraining, evolutionary self-mutation, dynamic-tokenizer memory ingestion, and depth/expert upcycling on a single consumer **NVIDIA RTX 5070 (8 GB VRAM, Blackwell SM120)**:
+
+- **500M Looped MoE Pretrain (`10,000 / 10,000` steps):** `494.08M` total / `242.27M` active parameters trained to **`28.23` eval PPL** (`eval_loss=3.3404`, `prog_eval=0.2660`) inside consumer 8 GB VRAM at up to `5,158 tok/s` (`T=2`), completing `20` Sleep Consolidation & Loop Compilation cycles (final sleep loss `1.6642 -> 1.3669`, `compile=0.1563`, `anchor_delta=+0.0002`, `rolled_back=False`).
+- **Conformal CALM+JEV Calibration & Zero-Forgetting Self-Mutation (`evolve_junkie_v2.py`):** Calibrated dynamic early exiting to **`96.26%` certified agreement** (`target=0.95`, `auroc_calm=0.8542`), cutting average loop depth from `4.0` to **`1.5` loops (`2.5` loops saved)**. `SelfMutationEngine` lifted fitness **`-0.0989 -> +0.0908`**, verifier pass rate **`0.4 -> 0.5`**, and probe loss **`3.3263 -> 2.7283`** with **`anchor_delta=0.0`**.
+- **DynamicTokenizer Memory Ingestion & `500M -> 1.57B` Upcycle:** `DynamicTokenizer` (`order_pool`) compressed `500,000` tokens by **`2.035x`** (`245,724` dynamic tokens), populating **`248,295` Hash Engrams** and a **`2.36 MB` DeltaNet memory cartridge** (`checkpoints/junkie_v2_500m/memory_pack/`). Frozen `uint16`-safe merge rules expanded the vocabulary **`32,000 -> 34,035`** (`1.211x` held-out compression, lossless roundtrip verified), and `scripts/expand_depth.py` upcycled the evolved 500M checkpoint to **`1,572,397,570` total / `397,275,650` active** parameters (`loop_layers: 5 -> 10`, `experts: 8 -> 16`, `40` mitosis events, `probe_loss_delta=0.0838`).
+
+---
+
 ## Repository Structure
 
 ```text
@@ -122,7 +132,11 @@ kcx plan-memory --vram-gb 8.0
 
 ## Triune Architecture Templates & Inaugural `Junkie` Configurations (`models/configs/`)
 
-**Junkie** is Lucid Machines' inaugural flagship model to be trained on the **Triune** architecture (`TriuneTransformer`), provided in four hardware-matched configurations:
+**Junkie** is Lucid Machines' inaugural flagship model series built on the **Triune** / **Junkie v2** looped Split-Plasticity MoE architecture, spanning from edge 8 GB Blackwell development configs (`500M -> 1.57B`) to multi-billion scale presets:
+- **`junkie-v2-500m`** (`494.08M` total / `242.27M` active): Looped Split-Plasticity MoE (`T=2..4`), Conformal CALM+JEV halting, Sleep Consolidation, and `DynamicTokenizer` Hash-Engram + DeltaNet cartridge memory — trained 10k steps to `28.23` PPL on a single 8 GB RTX 5070.
+- **`junkie-v2-1.5b`** (`1.57B` total / `397.28M` active, `34,035` frozen `uint16` dynamic vocab): Depth- and expert-upcycled from `junkie-v2-500m` via `LayerStreamingEngine` + `FP8`/BF16 CPU-GPU streaming for 8 GB VRAM continuous training.
+
+Baseline `TriuneTransformer` templates:
 - **`junkie-mini`** (`models/configs/junkie-mini.json`): **535,101,975** (`535.10M`) total / **230.81M** expected active (`12L / 1024D / 8H / 4E+1S`, `3.12 GiB` BF16 static VRAM).
 - **`junkie-1b`** (`models/configs/junkie-1b.json`): **1,162,535,483** (`1.16B`) total / **374.99M** expected active (`22L / 1024D / 8H / 4E+1S`, `5.87 GiB` BF16 / `4.79 GiB` FP8 static VRAM).
 - **`junkie-3b`** (`models/configs/junkie-3b.json`): **2,990,355,155** (`2.99B`) total / **395.74M** MoE-trunk Cortex active / **206.73M** dynamic-exit active (`16L / 1024D / 8H / 16E+1S`, **`10.10 GiB` FP8 static** — `< 20 GiB` resident on Colab L4 24GB FP8, #1 200-CU sweet spot!).

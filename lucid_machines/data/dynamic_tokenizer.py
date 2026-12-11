@@ -11,7 +11,9 @@ Extends standard BPE / WordPiece tokenization with dynamic sequence compression:
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -232,6 +234,7 @@ class DynamicTokenizer:
         target_compression_ratio: float = 2.6,
         dynamic_id_start: int = 150_000,
         enable_compression: bool = True,
+        _init_curated: bool = True,
     ) -> None:
         self.chunk_size = int(chunk_size)
         self.target_compression_ratio = float(target_compression_ratio)
@@ -277,7 +280,8 @@ class DynamicTokenizer:
         }
 
         # Initialize standard curated n-gram rules
-        self._init_curated_rules()
+        if _init_curated:
+            self._init_curated_rules()
 
     @property
     def vocab_size(self) -> int:
@@ -351,25 +355,24 @@ class DynamicTokenizer:
             self.id_to_ngram[tid] = ngram
             return tid
 
-        assigned_id = token_id if token_id is not None else self.next_dynamic_id
-        if token_id is None:
-            self.next_dynamic_id += 1
-
-        # Hierarchically register adjacent pairs in base_ids
+        # Hierarchically register adjacent pairs in base_ids without creating orphan IDs
         curr_tokens = list(base_ids)
         while len(curr_tokens) > 1:
             pair = (curr_tokens[0], curr_tokens[1])
-            if len(curr_tokens) == 2:
-                pair_id = assigned_id
-            elif pair in self.merge_rules:
+            if pair in self.merge_rules:
                 pair_id = self.merge_rules[pair]
             else:
-                pair_id = self.next_dynamic_id
-                self.next_dynamic_id += 1
-
-            self.merge_rules[pair] = pair_id
-            self.decomp_rules[pair_id] = pair
+                pair_id = (
+                    int(token_id)
+                    if (token_id is not None and len(curr_tokens) == 2)
+                    else self.next_dynamic_id
+                )
+                if pair_id >= self.next_dynamic_id:
+                    self.next_dynamic_id = pair_id + 1
+                self.merge_rules[pair] = pair_id
+                self.decomp_rules[pair_id] = pair
             curr_tokens = [pair_id] + curr_tokens[2:]
+        assigned_id = curr_tokens[0]
 
         self.ngram_to_id[ngram] = assigned_id
         self.id_to_ngram[assigned_id] = ngram
@@ -413,16 +416,152 @@ class DynamicTokenizer:
 
         return learned
 
+    def fit_token_merges(
+        self,
+        token_sequences: List[List[int]],
+        num_merges: int = 2048,
+        min_freq: int = 8,
+        max_vocab_id: int = 65_534,
+    ) -> int:
+        """Fit bounded uint16-safe BPE-style merge rules over already-tokenized sequences."""
+        if int(num_merges) <= 0 or not token_sequences:
+            return 0
+
+        seqs = [self.compress_tokens(list(seq), allow_new_merges=False) for seq in token_sequences if len(seq) >= 2]
+        seqs = [s for s in seqs if len(s) >= 2]
+        if not seqs:
+            return 0
+
+        learned = 0
+        target_merges = int(num_merges)
+        while learned < target_merges and self.next_dynamic_id <= int(max_vocab_id):
+            pairs: Counter[Tuple[int, int]] = Counter()
+            total_len = 0
+            for s in seqs:
+                total_len += len(s)
+                if len(s) >= 2:
+                    pairs.update(zip(s[:-1], s[1:]))
+            if not pairs:
+                break
+
+            remaining = min(target_merges - learned, int(max_vocab_id) - self.next_dynamic_id + 1)
+            if remaining <= 0:
+                break
+            batch_cap = 1 if total_len < 20_000 else min(32, remaining)
+
+            selected: Dict[Tuple[int, int], int] = {}
+            used_tokens: set[int] = set()
+            for pair, count in pairs.most_common():
+                if count < int(min_freq):
+                    break
+                if pair in self.merge_rules:
+                    continue
+                a, b = pair
+                if a in used_tokens or b in used_tokens:
+                    continue
+                if self.next_dynamic_id > int(max_vocab_id):
+                    break
+                nid = self.next_dynamic_id
+                self.next_dynamic_id += 1
+                self.merge_rules[pair] = nid
+                self.decomp_rules[nid] = pair
+                self.expansion_cache[nid] = self._expand_token(a) + self._expand_token(b)
+                selected[pair] = nid
+                used_tokens.add(a)
+                used_tokens.add(b)
+                learned += 1
+                if len(selected) >= batch_cap:
+                    break
+
+            if not selected:
+                break
+
+            next_seqs: List[List[int]] = []
+            for s in seqs:
+                out: List[int] = []
+                i = 0
+                n = len(s)
+                while i < n:
+                    if i < n - 1:
+                        nid = selected.get((s[i], s[i + 1]))
+                        if nid is not None:
+                            out.append(nid)
+                            i += 2
+                            continue
+                    out.append(s[i])
+                    i += 1
+                if len(out) >= 2:
+                    next_seqs.append(out)
+            seqs = next_seqs
+            if not seqs:
+                break
+
+        return learned
+
+    def save_rules(self, path: Union[str, Path]) -> Path:
+        """Persist merge/decomp rules and composite ID layout atomically to JSON."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ordered_merges = sorted(
+            ((int(left_id), int(right_id), int(nid)) for (left_id, right_id), nid in self.merge_rules.items()),
+            key=lambda item: item[2],
+        )
+        payload = {
+            "version": 1,
+            "dynamic_id_start": int(self.dynamic_id_start),
+            "next_dynamic_id": int(self.next_dynamic_id),
+            "vocab_size": int(self.vocab_size),
+            "merges": [[left_id, right_id, nid] for left_id, right_id, nid in ordered_merges],
+            "ngram_to_id": {k: int(v) for k, v in self.ngram_to_id.items()},
+        }
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, out_path)
+        return out_path
+
+    @classmethod
+    def load_rules(
+        cls,
+        path: Union[str, Path],
+        base_tokenizer: Optional[Any] = None,
+    ) -> "DynamicTokenizer":
+        """Restore a frozen DynamicTokenizer rule table without re-initializing extra IDs."""
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        dyn_start = int(data.get("dynamic_id_start", 32_000))
+        obj = cls(
+            base_tokenizer=base_tokenizer,
+            dynamic_id_start=dyn_start,
+            enable_compression=True,
+            _init_curated=False,
+        )
+        for l_id, r_id, nid in data.get("merges", []):
+            pair = (int(l_id), int(r_id))
+            c_id = int(nid)
+            obj.merge_rules[pair] = c_id
+            obj.decomp_rules[c_id] = pair
+        for ngram, tid in data.get("ngram_to_id", {}).items():
+            t_val = int(tid)
+            obj.ngram_to_id[str(ngram)] = t_val
+            obj.id_to_ngram[t_val] = str(ngram)
+        max_seen = max(obj.decomp_rules.keys(), default=dyn_start - 1)
+        obj.next_dynamic_id = max(int(data.get("next_dynamic_id", dyn_start)), max_seen + 1)
+        for c_id in sorted(obj.decomp_rules.keys()):
+            obj._expand_token(c_id)
+        obj.telemetry["registered_ngrams"] = len(obj.ngram_to_id)
+        return obj
+
     def compress_tokens(
         self,
         tokens: List[int],
         target_ratio: Optional[float] = None,
         max_ratio: float = 3.8,
         min_ratio: float = 2.2,
+        allow_new_merges: bool = True,
     ) -> List[int]:
         """Compress a sequence of base tokens using static and dynamic merge rules.
 
         Systematically achieves target sequence compression ratio in the 2.2x to 3.8x range.
+        When ``allow_new_merges=False``, applies only the frozen registered merge rules.
         """
         if len(tokens) <= 2 or not self.enable_compression:
             return list(tokens)
@@ -448,6 +587,9 @@ class DynamicTokenizer:
                     new_curr.append(curr[i])
                     i += 1
             curr = new_curr
+
+        if not allow_new_merges:
+            return curr
 
         # Step 2: Adaptive on-the-fly n-gram / pair merging to hit 2.2x - 3.8x
         iter_limit = 250
@@ -528,6 +670,7 @@ class DynamicTokenizer:
         target_ratio: Optional[float] = None,
         return_tensors: Optional[str] = None,
         device: Optional[torch.device | str] = None,
+        allow_new_merges: bool = True,
     ) -> DynamicTokenizerOutput:
         """Encode text with dynamic sequence length compression.
 
@@ -545,7 +688,7 @@ class DynamicTokenizer:
         uncompressed_len = len(base_ids)
 
         if compress:
-            comp_ids = self.compress_tokens(base_ids, target_ratio=target_ratio)
+            comp_ids = self.compress_tokens(base_ids, target_ratio=target_ratio, allow_new_merges=allow_new_merges)
         else:
             comp_ids = list(base_ids)
 

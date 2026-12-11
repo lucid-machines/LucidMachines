@@ -16,6 +16,13 @@ from lucid_machines.runtime.capabilities import PrecisionCapabilities
 # Check if hardware FP8 scaled_mm is available at import time
 _HAS_SCALED_MM = hasattr(torch, "_scaled_mm") and hasattr(torch, "float8_e4m3fn")
 
+try:
+    import transformer_engine.pytorch as _te
+    from transformer_engine.pytorch.fp8 import FP8GlobalStateManager as _TEFP8State
+except (ImportError, Exception):
+    _te = None
+    _TEFP8State = None
+
 
 def _quantize_to_fp8(tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Dynamically quantize a BF16 tensor to float8_e4m3fn with per-tensor scaling.
@@ -225,10 +232,60 @@ class FP8Linear(nn.Module):
         if self.bias is not None:
             nn.init.zeros_(self.bias)
 
+    def _get_te_linear(self, device: torch.device, dtype: torch.dtype):
+        """Return a zero-copy cached Transformer Engine Linear wrapper bound to self.weight/self.bias."""
+        sig = (
+            device.type,
+            device.index,
+            dtype,
+            self.weight.data_ptr(),
+            self.bias.data_ptr() if self.bias is not None else 0,
+        )
+        cached = self.__dict__.get("_te_linear_cache")
+        if cached is not None and cached[0] == sig:
+            te_lin = cached[1]
+        else:
+            te_lin = _te.Linear(
+                self.in_features,
+                self.out_features,
+                bias=(self.bias is not None),
+                params_dtype=dtype,
+            ).to(device)
+            te_lin.weight = self.weight
+            if self.bias is not None:
+                te_lin.bias = self.bias
+            self.__dict__["_te_linear_cache"] = (sig, te_lin)
+        te_lin.train(self.training)
+        return te_lin
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weight_master = self.weight
         weight_fp8 = getattr(self.weight, "_fp8_tensor", None)
         weight_inv_scale = getattr(self.weight, "_fp8_inv_scale", None)
+        if (
+            x.is_cuda
+            and weight_fp8 is None
+            and _te is not None
+            and _TEFP8State is not None
+            and _TEFP8State.is_fp8_enabled()
+            and self.in_features % 16 == 0
+            and self.out_features % 16 == 0
+        ):
+            te_dtype = weight_master.dtype if weight_master.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+            te_lin = self._get_te_linear(x.device, te_dtype)
+            orig_shape = x.shape
+            flat_x = x.reshape(-1, orig_shape[-1])
+            if flat_x.dtype != te_dtype:
+                flat_x = flat_x.to(te_dtype)
+            m_rows = flat_x.shape[0]
+            if m_rows == 0:
+                return x.new_empty(*orig_shape[:-1], self.out_features)
+            pad_m = (-m_rows) % 32
+            if pad_m > 0:
+                flat_x = torch.nn.functional.pad(flat_x, (0, 0, 0, pad_m))
+                out = te_lin(flat_x)[:m_rows]
+                return out.reshape(*orig_shape[:-1], self.out_features).to(x.dtype)
+            return te_lin(flat_x).reshape(*orig_shape[:-1], self.out_features).to(x.dtype)
         if not self.training and not torch.is_grad_enabled() and weight_fp8 is None:
             sig = (weight_master.data_ptr(), weight_master._version)
             if self.__dict__.get("_eval_fp8_sig") != sig or "_eval_w_fp8" not in self.__dict__:

@@ -126,7 +126,7 @@ class GLAPipelineBlock(nn.Module):
 
 
 class MoERoutingBlock(nn.Module):
-    """DeepSeek-V3 inspired Load-Balanced Mixture of Experts Block with True Sparse Execution."""
+    """Auxiliary-Loss-Free Load-Balanced Mixture of Experts Block with True Sparse Execution."""
 
     def __init__(
         self,

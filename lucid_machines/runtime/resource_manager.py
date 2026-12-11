@@ -361,7 +361,7 @@ class DynamicResourceManager:
                     "Note on FP4: Transformer Engine is not currently installed in this environment; compile it from source to unlock experimental NVFP4."
                 )
             recommendations.append(
-                "Enable Layer Streaming (--streaming): Virtualizes memory AirLLM-style by streaming one layer at a time from CPU RAM, keeping VRAM strictly <1.5 GB regardless of model size."
+                "Enable Layer Streaming (--streaming): Virtualizes memory by streaming one layer at a time from CPU RAM, keeping VRAM strictly <1.5 GB regardless of model size."
             )
             if num_layers > 18:
                 recommendations.append(

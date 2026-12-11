@@ -108,7 +108,7 @@ class ProviderManager:
         *,
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
         force_depth: str | None = None,
     ) -> Dict[str, Any]:
         """Run one non-streaming turn across Ollama, OpenAI/OpenRouter, Anthropic, Gemini, or local PyTorch."""
@@ -144,6 +144,7 @@ class ProviderManager:
             return self._call_anthropic(
                 ref.removeprefix("anthropic/"),
                 messages,
+                tools=tools,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -151,6 +152,7 @@ class ProviderManager:
             return self._call_gemini(
                 ref.removeprefix("gemini/"),
                 messages,
+                tools=tools,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -186,6 +188,8 @@ class ProviderManager:
 
     @staticmethod
     def _normalize_tool_calls(raw_calls: Any) -> List[Dict[str, Any]]:
+        from .engine import _repair_json_candidate
+
         tool_calls: List[Dict[str, Any]] = []
         for tc in raw_calls or []:
             if not isinstance(tc, dict):
@@ -195,10 +199,16 @@ class ProviderManager:
                 continue
             raw_args = fn.get("arguments")
             if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
+                stripped = raw_args.strip()
+                if not stripped:
                     args = {}
+                else:
+                    try:
+                        parsed = json.loads(stripped)
+                        args = parsed if isinstance(parsed, dict) else {}
+                    except json.JSONDecodeError:
+                        repaired = _repair_json_candidate(stripped)
+                        args = repaired if isinstance(repaired, dict) else {}
             elif isinstance(raw_args, dict):
                 args = dict(raw_args)
             else:
@@ -270,40 +280,81 @@ class ProviderManager:
         }
         if tools:
             payload["tools"] = tools
-        data = self._post_json(
-            f"{base}/chat/completions",
-            payload,
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=120,
-        )
+        try:
+            data = self._post_json(
+                f"{base}/chat/completions",
+                payload,
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=120,
+            )
+        except Exception as exc:
+            if tools and "400" in str(exc):
+                payload.pop("tools", None)
+                data = self._post_json(
+                    f"{base}/chat/completions",
+                    payload,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    timeout=120,
+                )
+            else:
+                raise
         msg = (data.get("choices") or [{}])[0].get("message") or {}
         tool_calls = self._normalize_tool_calls(msg.get("tool_calls"))
         return {"content": str(msg.get("content") or ""), "tool_calls": tool_calls, "raw": data}
+
+    @staticmethod
+    def _coalesce_chat_messages(messages: List[Dict[str, Any]], *, assistant_role: str = "assistant") -> List[Dict[str, str]]:
+        """Normalize system-free messages into strictly alternating roles starting with user."""
+        merged: List[Dict[str, str]] = []
+        for m in messages:
+            raw_role = str(m.get("role") or "user").lower()
+            if raw_role == "system":
+                continue
+            role = assistant_role if raw_role in {"assistant", "model"} else "user"
+            txt = str(m.get("content") or "").strip()
+            if not txt:
+                continue
+            if merged and merged[-1]["role"] == role:
+                merged[-1]["content"] = f"{merged[-1]['content']}\n\n{txt}"
+            else:
+                merged.append({"role": role, "content": txt})
+        if not merged:
+            merged.append({"role": "user", "content": "Continue."})
+        elif merged[0]["role"] != "user":
+            merged.insert(0, {"role": "user", "content": "Context:"})
+        return merged
 
     def _call_anthropic(
         self,
         model: str,
         messages: List[Dict[str, Any]],
         *,
+        tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
     ) -> Dict[str, Any]:
         cfg = self.providers.get("anthropic")
         if not cfg or not cfg.api_key:
             raise RuntimeError("Anthropic API key is not configured.")
-        sys_parts = [m["content"] for m in messages if m.get("role") == "system"]
-        chat_msgs = [
-            {"role": ("user" if m.get("role") == "tool" else m.get("role")), "content": m.get("content", "")}
-            for m in messages
-            if m.get("role") != "system"
-        ]
-        payload = {
+        sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system" and m.get("content")]
+        chat_msgs = self._coalesce_chat_messages(messages, assistant_role="assistant")
+        payload: Dict[str, Any] = {
             "model": model,
             "max_tokens": int(max_tokens),
             "temperature": float(temperature),
             "system": "\n\n".join(sys_parts),
             "messages": chat_msgs,
         }
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            ]
         req = urllib.request.Request(
             "https://api.anthropic.com/v1/messages",
             data=json.dumps(payload).encode("utf-8"),
@@ -316,33 +367,77 @@ class ProviderManager:
         )
         with urllib.request.urlopen(req, timeout=120) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        text_blocks = [b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text"]
-        return {"content": "\n".join(text_blocks), "tool_calls": [], "raw": data}
+        blocks = data.get("content") or []
+        text_blocks = [b.get("text", "") for b in blocks if b.get("type") == "text"]
+        tool_calls = [
+            {"name": str(b["name"]), "arguments": dict(b.get("input") or {})}
+            for b in blocks
+            if b.get("type") == "tool_use" and b.get("name")
+        ]
+        return {"content": "\n".join(text_blocks), "tool_calls": tool_calls, "raw": data}
 
     def _call_gemini(
         self,
         model: str,
         messages: List[Dict[str, Any]],
         *,
+        tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 0.35,
-        max_tokens: int = 1024,
+        max_tokens: int = 2048,
     ) -> Dict[str, Any]:
         cfg = self.providers.get("gemini")
         if not cfg or not cfg.api_key:
             raise RuntimeError("Gemini API key is not configured.")
-        prompt_text = "\n\n".join(f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in messages)
+        sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system" and m.get("content")]
+        coalesced = self._coalesce_chat_messages(messages, assistant_role="model")
+        contents = [{"role": m["role"], "parts": [{"text": m["content"]}]} for m in coalesced]
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt_text}]}],
+        payload: Dict[str, Any] = {
+            "contents": contents,
             "generationConfig": {"temperature": float(temperature), "maxOutputTokens": int(max_tokens)},
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "x-goog-api-key": cfg.api_key},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
+        if tools:
+            decls = []
+            for t in tools:
+                if not isinstance(t, dict) or not isinstance(t.get("function"), dict):
+                    continue
+                fn = t["function"]
+                decl: Dict[str, Any] = {
+                    "name": fn["name"],
+                    "description": fn.get("description", ""),
+                }
+                params = fn.get("parameters") or {}
+                props = params.get("properties") if isinstance(params, dict) else None
+                if isinstance(props, dict) and len(props) > 0:
+                    decl["parameters"] = params
+                decls.append(decl)
+            if decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
+        try:
+            data = self._post_json(
+                url,
+                payload,
+                headers={"x-goog-api-key": cfg.api_key},
+                timeout=120,
+            )
+        except Exception as exc:
+            if "tools" in payload and "400" in str(exc):
+                payload.pop("tools", None)
+                data = self._post_json(
+                    url,
+                    payload,
+                    headers={"x-goog-api-key": cfg.api_key},
+                    timeout=120,
+                )
+            else:
+                raise
         parts = (((data.get("candidates") or [{}])[0]).get("content") or {}).get("parts") or []
-        return {"content": "\n".join(p.get("text", "") for p in parts), "tool_calls": [], "raw": data}
+        text_parts = [p.get("text", "") for p in parts if p.get("text")]
+        tool_calls = [
+            {"name": str(p["functionCall"]["name"]), "arguments": dict(p["functionCall"].get("args") or {})}
+            for p in parts
+            if isinstance(p.get("functionCall"), dict) and p["functionCall"].get("name")
+        ]
+        return {"content": "\n".join(text_parts), "tool_calls": tool_calls, "raw": data}

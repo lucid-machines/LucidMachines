@@ -60,7 +60,7 @@ class GumbelSoftmaxRouter(nn.Module):
             return raw_logits, y_route, balance_loss
 
         if self.training:
-            # DeepSeek-V3 style decoupled selection: biased logits guide selection, raw logits preserve true gradients
+            # Auxiliary-loss-free decoupled selection: biased logits guide selection, raw logits preserve true gradients
             selection_logits = raw_logits + self.router_bias.to(raw_logits.device)
             # 1. Sample standard Gumbel noise: G = -log(-log(U)) where U ~ Uniform(0,1)
             unif = torch.rand_like(selection_logits)

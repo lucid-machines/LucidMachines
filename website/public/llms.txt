@@ -3,7 +3,7 @@
 > Modular, hardware-aware deep learning ecosystem built around the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie model family, kcx CLI, and Polysom Studio v1.0.0 desktop workbench.
 
 - Website: https://lucidmachines.co/
-- Repository: https://github.com/lucid-machines/triune
+- Repository: https://github.com/lucid-machines/LucidMachines
 - Contact: contact@lucidmachines.co · founder@lucidmachines.co
 - License: Apache-2.0 (code) · CC BY 4.0 (research papers & figures)
 
@@ -20,13 +20,14 @@
 - `junkie-mini`: 535.10M total / 230.81M expected active (12L / 1024D / 4E+1S)
 - `junkie-1b`: 1.16B total / 374.99M expected active (22L / 1024D / 4E+1S)
 - `junkie-3b`: 2.99B total / 206.73M dynamic active (16L / 1024D / 16E+1S, `< 20 GiB` Colab L4 FP8)
-- `junkie-7b-dus`: ~7.02B depth-upscaled 36-layer Triune model (best-layer looped from trained `junkie-3b` via `scripts/expand_depth.py`)
+- `junkie-7b-dus`: ~7.02B depth-upscaled 36-layer Triune model (best-layer looped from trained `junkie-3b` via `scripts/expand_depth.py` on `main`)
 - `junkie-7b`: 7.40B total / 1.95B expected active (32L / 2048D / 8E+1S flagship)
 
 ## Quickstart
 
 ```bash
-pip install lucid-machines
+# Install from GitHub Release wheel (or PyPI once published)
+python3 -m pip install ./lucid_machines-1.0.0-py3-none-any.whl
 kcx doctor
 kcx plan-memory --vram-gb 8.0
 kcx studio --port 8000
@@ -37,5 +38,5 @@ kcx serve --port 8000
 
 - [CentroidSteer Paper (PDF)](https://lucidmachines.co/papers/centroidsteer.pdf)
 - [Triune Systems Paper (PDF)](https://lucidmachines.co/papers/triune_architecture.pdf)
-- [GitHub Releases](https://github.com/lucid-machines/triune/releases)
+- [GitHub Releases](https://github.com/lucid-machines/LucidMachines/releases)
 - [OG Preview Image](https://lucidmachines.co/og-image.png)

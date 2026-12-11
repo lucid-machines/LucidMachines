@@ -182,37 +182,45 @@ class Muon(Optimizer):
                 from lucid_machines.kernels.fast_muon import compute_muon_update_scale
 
                 scale = compute_muon_update_scale(d_out, d_in, rms_target=group.get("rms_target"))
-                if K >= 2:
-                    mom_stack = torch.stack([m for _, _, m, _ in items], dim=0)
-                    if nesterov:
-                        grad_stack = torch.stack([g for _, g, _, _ in items], dim=0)
-                        update_stack = torch.lerp(grad_stack, mom_stack, beta)
-                    else:
-                        update_stack = mom_stack
-                    try:
-                        from lucid_machines.kernels.fast_muon import fast_zeropower_via_newtonschulz5_batched
+                max_chunk = max(1, (16 * 1024 * 1024) // max(1, d_out * d_in))
+                for start in range(0, K, max_chunk):
+                    chunk = items[start : start + max_chunk]
+                    c_len = len(chunk)
+                    if c_len >= 2:
+                        mom_stack = torch.stack([m for _, _, m, _ in chunk], dim=0)
+                        if nesterov:
+                            grad_stack = torch.stack([g for _, g, _, _ in chunk], dim=0)
+                            update_stack = torch.lerp(grad_stack, mom_stack, beta)
+                            del grad_stack
+                        else:
+                            update_stack = mom_stack
+                        del mom_stack
+                        try:
+                            from lucid_machines.kernels.fast_muon import fast_zeropower_via_newtonschulz5_batched
 
-                        ortho_stack = fast_zeropower_via_newtonschulz5_batched(update_stack, steps=ns_steps)
-                    except Exception:
-                        ortho_stack = torch.stack(
-                            [zeropower_via_newtonschulz5(update_stack[i], steps=ns_steps) for i in range(K)], dim=0
+                            ortho_stack = fast_zeropower_via_newtonschulz5_batched(update_stack, steps=ns_steps)
+                        except Exception:
+                            ortho_stack = torch.stack(
+                                [zeropower_via_newtonschulz5(update_stack[i], steps=ns_steps) for i in range(c_len)],
+                                dim=0,
+                            )
+                        del update_stack
+                        ortho_stack = ortho_stack.to(dtype=dtype, device=device)
+                        params_b = [p.data for p, _, _, _ in chunk]
+                        if wd != 0.0:
+                            torch._foreach_mul_(params_b, 1.0 - lr * wd)
+                        torch._foreach_add_(params_b, list(ortho_stack.unbind(0)), alpha=-lr * scale)
+                        del ortho_stack
+                    else:
+                        p, grad, momentum, state = chunk[0]
+                        update = grad.lerp(momentum, beta) if nesterov else momentum
+                        ortho_update = zeropower_via_newtonschulz5(
+                            update,
+                            steps=ns_steps,
                         )
 
-                    ortho_stack = ortho_stack.to(dtype=dtype, device=device)
-                    params_b = [p.data for p, _, _, _ in items]
-                    if wd != 0.0:
-                        torch._foreach_mul_(params_b, 1.0 - lr * wd)
-                    torch._foreach_add_(params_b, list(ortho_stack.unbind(0)), alpha=-lr * scale)
-                else:
-                    p, grad, momentum, state = items[0]
-                    update = grad.lerp(momentum, beta) if nesterov else momentum
-                    ortho_update = zeropower_via_newtonschulz5(
-                        update,
-                        steps=ns_steps,
-                    )
-
-                    if wd != 0.0:
-                        p.data.mul_(1.0 - lr * wd)
-                    p.data.add_(ortho_update.to(dtype=p.dtype, device=p.device), alpha=-lr * scale)
+                        if wd != 0.0:
+                            p.data.mul_(1.0 - lr * wd)
+                        p.data.add_(ortho_update.to(dtype=p.dtype, device=p.device), alpha=-lr * scale)
 
         return loss

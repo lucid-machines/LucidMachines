@@ -39,6 +39,34 @@ _STOPWORDS: frozenset[str] = frozenset(
         "will",
         "can",
         "use",
+        "all",
+        "any",
+        "our",
+        "you",
+        "not",
+        "but",
+        "get",
+        "set",
+        "run",
+        "add",
+        "fix",
+        "just",
+        "also",
+        "now",
+        "here",
+        "there",
+        "file",
+        "files",
+        "code",
+        "tool",
+        "tools",
+        "skill",
+        "skills",
+        "work",
+        "help",
+        "should",
+        "could",
+        "would",
     }
 )
 
@@ -83,9 +111,13 @@ def load_validated_json_dict(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
-def tokenize_terms(text: str, *, include_char_ngrams: bool = True) -> list[str]:
+def tokenize_terms(text: str, *, include_char_ngrams: bool = True, min_len: int = 2) -> list[str]:
     """Extract informative lexical words plus optional 3-char subword n-grams."""
-    words = [w for w in re.findall(r"[a-z0-9_]{2,}", (text or "").lower()) if w not in _STOPWORDS]
+    words = [
+        w
+        for w in re.findall(r"[a-z0-9_]{2,}", (text or "").lower())
+        if len(w) >= min_len and w not in _STOPWORDS
+    ]
     if not include_char_ngrams:
         return words
     terms: list[str] = list(words)

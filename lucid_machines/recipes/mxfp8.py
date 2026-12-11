@@ -34,6 +34,12 @@ def build_mxfp8_precision_context(*, device) -> callable:
         from transformer_engine.common.recipe import Format, MXFP8BlockScaling
 
         recipe = MXFP8BlockScaling(fp8_format=Format.E4M3)
+        try:
+            from transformer_engine.pytorch.quantization import check_recipe_support
+
+            check_recipe_support(recipe)
+        except ImportError:
+            pass
         autocast = getattr(te, "autocast", None) or getattr(te, "fp8_autocast", None)
         if autocast is not None:
             ctx_fn = lambda: autocast(enabled=True, recipe=recipe)

@@ -33,6 +33,7 @@ except ImportError:
     BaseModel = object
     Field = None
 
+from lucid_machines.agents.context_index import WorkspaceContextIndex
 from lucid_machines.agents.engine import AgentHarness
 from lucid_machines.agents.loops import (
     AgentLoopManager,
@@ -371,6 +372,13 @@ class WorkspaceManager:
         self._recent: list[str] = [str(root)]
         self.loop_manager = AgentLoopManager(workspace=root)
         self._harness: Optional[AgentHarness] = None
+        self._context_index: Optional[WorkspaceContextIndex] = None
+
+    def get_context_index(self) -> WorkspaceContextIndex:
+        with self._lock:
+            if self._context_index is None or self._context_index.workspace != self._root.resolve(strict=False):
+                self._context_index = WorkspaceContextIndex(self._root)
+            return self._context_index
 
     @property
     def root(self) -> Path:
@@ -422,6 +430,7 @@ class WorkspaceManager:
             s_root = str(resolved)
             self._recent = [s_root, *[p for p in self._recent if p != s_root]][:15]
             self.loop_manager.rebind_workspace(resolved)
+            self._context_index = None
             if self._harness is not None:
                 self._harness.rebind_workspace(resolved)
             recent_copy = list(self._recent)
@@ -527,6 +536,13 @@ if HAS_FASTAPI:
         persona: Optional[str] = "auto"
         reasoning_depth: Optional[str] = "auto"
         compact_char_budget: Optional[int] = Field(default=None, ge=400, le=200000)
+        allowed_tools: Optional[List[str]] = None
+        session_id: Optional[str] = None
+        conversation_history: Optional[List[Dict[str, str]]] = None
+        interactive_checkpoints: bool = False
+
+    class AgentFollowupRequest(BaseModel):
+        message: str
 
     class AgentApprovalRequest(BaseModel):
         approved: bool
@@ -537,6 +553,12 @@ if HAS_FASTAPI:
         loss_spike_ratio: float = Field(default=2.0, ge=1.1, le=100.0)
         grad_norm_threshold: float = Field(default=50.0, ge=1.0, le=10000.0)
         auto_checkpoint: bool = True
+
+    class WorkspaceIndexQueryRequest(BaseModel):
+        query: str
+        top_k: int = Field(default=6, ge=1, le=20)
+        depth: str = "limbic"
+        focus_files: Optional[List[str]] = None
 
     def _error_response(status_code: int, detail: str) -> JSONResponse:
         return JSONResponse(status_code=status_code, content={"status": "error", "detail": detail})
@@ -720,6 +742,10 @@ if HAS_FASTAPI:
             )
         )
         bytes_written = _atomic_write_text(target, req.content)
+        try:
+            workspace_manager.get_context_index().refresh_file(rel_path)
+        except Exception:
+            pass
         return {
             "ok": True,
             "path": str(target),
@@ -746,6 +772,10 @@ if HAS_FASTAPI:
             target.mkdir(parents=True, exist_ok=False)
         else:
             _atomic_write_text(target, req.content)
+            try:
+                workspace_manager.get_context_index().refresh_file(rel_path)
+            except Exception:
+                pass
         return {"ok": True, "path": str(target), "rel_path": rel_path}
 
     @workspace_router.delete("/v1/workspace/file")
@@ -770,8 +800,16 @@ if HAS_FASTAPI:
         rel_path = str(target.relative_to(root_resolved)).replace("\\", "/")
         if target.is_dir() and not target.is_symlink():
             shutil.rmtree(target)
+            try:
+                await asyncio.to_thread(workspace_manager.get_context_index().sync)
+            except Exception:
+                pass
         else:
             target.unlink()
+            try:
+                workspace_manager.get_context_index().refresh_file(rel_path)
+            except Exception:
+                pass
         return {"ok": True, "deleted": rel_path}
 
     @workspace_router.post("/v1/workspace/search")
@@ -910,7 +948,15 @@ if HAS_FASTAPI:
     @workspace_router.post("/v1/agents/loop/stream")
     async def stream_agent_loop(req: AgentLoopStreamRequest) -> StreamingResponse:
         run_id = f"loop-{uuid.uuid4().hex[:10]}"
-        cancel_ev = workspace_manager.loop_manager.register_run(run_id, req.mode, req.goal)
+        session_id = req.session_id or f"sess-{uuid.uuid4().hex[:10]}"
+        cancel_ev = workspace_manager.loop_manager.register_run(
+            run_id, req.mode, req.goal, session_id=session_id
+        )
+        prior_history = (
+            req.conversation_history
+            if req.conversation_history is not None
+            else workspace_manager.loop_manager.get_session_history(session_id)
+        )
         chosen_model, local_completion = await asyncio.to_thread(_resolve_loop_backend, req.model)
         harness = AgentHarness(
             workspace=workspace_manager.root,
@@ -941,7 +987,7 @@ if HAS_FASTAPI:
                 loop_kwargs: dict[str, Any] = {}
                 if req.compact_char_budget is not None:
                     loop_kwargs["compact_char_budget"] = req.compact_char_budget
-                run_agent_loop(
+                result = run_agent_loop(
                     harness=harness,
                     goal=req.goal,
                     mode=req.mode,
@@ -953,8 +999,17 @@ if HAS_FASTAPI:
                     cancel_event=cancel_ev,
                     approval_manager=workspace_manager.loop_manager.approvals,
                     supervisor=workspace_manager.loop_manager.supervisor,
+                    allowed_tools=req.allowed_tools,
+                    conversation_history=prior_history,
+                    session_id=session_id,
+                    interactive_checkpoints=req.interactive_checkpoints,
+                    followup_drain=lambda: workspace_manager.loop_manager.drain_followups(run_id),
                     **loop_kwargs,
                 )
+                if isinstance(result, dict) and not result.get("cancelled") and result.get("answer"):
+                    workspace_manager.loop_manager.append_session_turn(
+                        session_id, req.goal, str(result.get("answer") or "")
+                    )
             finally:
                 workspace_manager.loop_manager.mark_finished(run_id)
                 loop.call_soon_threadsafe(queue.put_nowait, None)
@@ -973,6 +1028,26 @@ if HAS_FASTAPI:
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @workspace_router.post("/v1/agents/loop/followup/{run_id}")
+    async def inject_agent_loop_followup(run_id: str, req: AgentFollowupRequest) -> Any:
+        ok = workspace_manager.loop_manager.inject_followup(run_id, req.message)
+        if not ok:
+            return _error_response(404, f"Active agent loop run_id not found or already finished: {run_id}")
+        return {"ok": True, "run_id": run_id, "queued": True}
+
+    @workspace_router.get("/v1/agents/loop/session/{session_id}")
+    async def get_agent_loop_session(session_id: str) -> Dict[str, Any]:
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "messages": workspace_manager.loop_manager.get_session_history(session_id),
+        }
+
+    @workspace_router.delete("/v1/agents/loop/session/{session_id}")
+    async def clear_agent_loop_session(session_id: str) -> Dict[str, Any]:
+        cleared = workspace_manager.loop_manager.clear_session(session_id)
+        return {"ok": True, "session_id": session_id, "cleared": cleared}
 
     @workspace_router.post("/v1/agents/approve/{action_id}")
     async def approve_agent_action(action_id: str, req: AgentApprovalRequest) -> Any:
@@ -1007,3 +1082,34 @@ if HAS_FASTAPI:
     @workspace_router.get("/v1/agents/supervisor/status")
     async def get_training_supervisor_status() -> Dict[str, Any]:
         return workspace_manager.loop_manager.supervisor.status()
+
+    @workspace_router.get("/v1/workspace/index/status")
+    async def get_workspace_index_status() -> Dict[str, Any]:
+        idx = workspace_manager.get_context_index()
+        st = await asyncio.to_thread(idx.status)
+        return {"ok": True, **st}
+
+    @workspace_router.post("/v1/workspace/index/sync")
+    async def sync_workspace_index(force: bool = False) -> Dict[str, Any]:
+        idx = workspace_manager.get_context_index()
+        res = await asyncio.to_thread(idx.sync, force=bool(force))
+        return {"ok": True, **res}
+
+    @workspace_router.post("/v1/workspace/index/query")
+    async def query_workspace_index(req: WorkspaceIndexQueryRequest) -> Dict[str, Any]:
+        idx = workspace_manager.get_context_index()
+        hits = await asyncio.to_thread(
+            idx.query,
+            req.query,
+            top_k=req.top_k,
+            depth=req.depth,
+            focus_files=req.focus_files,
+        )
+        repo_map = await asyncio.to_thread(idx.build_repo_map, focus_query=req.query)
+        st = idx.status()
+        return {
+            "ok": True,
+            "root_hash": st.get("root_hash"),
+            "hits": hits,
+            "repo_map": repo_map,
+        }

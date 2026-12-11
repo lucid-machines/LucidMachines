@@ -1,0 +1,230 @@
+{
+  "source_repo": "EleutherAI/pythia",
+  "tokens_per_step": 2097152,
+  "tasks": [
+    "piqa",
+    "arc_easy",
+    "arc_challenge",
+    "winogrande"
+  ],
+  "models": {
+    "pythia-410m": {
+      "params": "405M",
+      "checkpoints": [
+        {
+          "step": 64,
+          "tokens": 134217728,
+          "tokens_millions": 134.2,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-410m/zero-shot/410m_step64.json",
+          "avg4_acc": 37.18,
+          "avg4_acc_norm": 37.71,
+          "tasks": {
+            "piqa": {
+              "acc": 51.96,
+              "acc_norm": 50.71
+            },
+            "arc_easy": {
+              "acc": 24.87,
+              "acc_norm": 25.17
+            },
+            "arc_challenge": {
+              "acc": 22.1,
+              "acc_norm": 25.17
+            },
+            "winogrande": {
+              "acc": 49.8,
+              "acc_norm": 49.8
+            }
+          }
+        },
+        {
+          "step": 128,
+          "tokens": 268435456,
+          "tokens_millions": 268.4,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-410m/zero-shot/410m_step128.json",
+          "avg4_acc": 37.16,
+          "avg4_acc_norm": 37.48,
+          "tasks": {
+            "piqa": {
+              "acc": 52.83,
+              "acc_norm": 51.31
+            },
+            "arc_easy": {
+              "acc": 26.81,
+              "acc_norm": 26.35
+            },
+            "arc_challenge": {
+              "acc": 20.22,
+              "acc_norm": 23.46
+            },
+            "winogrande": {
+              "acc": 48.78,
+              "acc_norm": 48.78
+            }
+          }
+        },
+        {
+          "step": 512,
+          "tokens": 1073741824,
+          "tokens_millions": 1073.7,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-410m/zero-shot/410m_step512.json",
+          "avg4_acc": 37.51,
+          "avg4_acc_norm": 38.55,
+          "tasks": {
+            "piqa": {
+              "acc": 54.62,
+              "acc_norm": 52.56
+            },
+            "arc_easy": {
+              "acc": 27.23,
+              "acc_norm": 28.24
+            },
+            "arc_challenge": {
+              "acc": 18.6,
+              "acc_norm": 23.81
+            },
+            "winogrande": {
+              "acc": 49.57,
+              "acc_norm": 49.57
+            }
+          }
+        },
+        {
+          "step": 1000,
+          "tokens": 2097152000,
+          "tokens_millions": 2097.2,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-410m/zero-shot/410m_step1000.json",
+          "avg4_acc": 38.47,
+          "avg4_acc_norm": 38.81,
+          "tasks": {
+            "piqa": {
+              "acc": 55.01,
+              "acc_norm": 53.37
+            },
+            "arc_easy": {
+              "acc": 29.34,
+              "acc_norm": 28.87
+            },
+            "arc_challenge": {
+              "acc": 18.77,
+              "acc_norm": 22.27
+            },
+            "winogrande": {
+              "acc": 50.75,
+              "acc_norm": 50.75
+            }
+          }
+        }
+      ]
+    },
+    "pythia-1.4b": {
+      "params": "1.4B",
+      "checkpoints": [
+        {
+          "step": 64,
+          "tokens": 134217728,
+          "tokens_millions": 134.2,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-1.4b/zero-shot/1.4b_step64.json",
+          "avg4_acc": 38.1,
+          "avg4_acc_norm": 38.63,
+          "tasks": {
+            "piqa": {
+              "acc": 53.7,
+              "acc_norm": 52.34
+            },
+            "arc_easy": {
+              "acc": 27.02,
+              "acc_norm": 26.26
+            },
+            "arc_challenge": {
+              "acc": 21.16,
+              "acc_norm": 25.43
+            },
+            "winogrande": {
+              "acc": 50.51,
+              "acc_norm": 50.51
+            }
+          }
+        },
+        {
+          "step": 128,
+          "tokens": 268435456,
+          "tokens_millions": 268.4,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-1.4b/zero-shot/1.4b_step128.json",
+          "avg4_acc": 37.16,
+          "avg4_acc_norm": 37.99,
+          "tasks": {
+            "piqa": {
+              "acc": 52.45,
+              "acc_norm": 51.31
+            },
+            "arc_easy": {
+              "acc": 27.44,
+              "acc_norm": 27.1
+            },
+            "arc_challenge": {
+              "acc": 19.28,
+              "acc_norm": 24.06
+            },
+            "winogrande": {
+              "acc": 49.49,
+              "acc_norm": 49.49
+            }
+          }
+        },
+        {
+          "step": 512,
+          "tokens": 1073741824,
+          "tokens_millions": 1073.7,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-1.4b/zero-shot/1.4b_step512.json",
+          "avg4_acc": 37.88,
+          "avg4_acc_norm": 38.57,
+          "tasks": {
+            "piqa": {
+              "acc": 54.68,
+              "acc_norm": 52.77
+            },
+            "arc_easy": {
+              "acc": 28.24,
+              "acc_norm": 28.58
+            },
+            "arc_challenge": {
+              "acc": 18.94,
+              "acc_norm": 23.29
+            },
+            "winogrande": {
+              "acc": 49.64,
+              "acc_norm": 49.64
+            }
+          }
+        },
+        {
+          "step": 1000,
+          "tokens": 2097152000,
+          "tokens_millions": 2097.2,
+          "url": "https://raw.githubusercontent.com/EleutherAI/pythia/main/evals/pythia-v1/pythia-1.4b/zero-shot/1.4b_step1000.json",
+          "avg4_acc": 39.1,
+          "avg4_acc_norm": 39.48,
+          "tasks": {
+            "piqa": {
+              "acc": 56.8,
+              "acc_norm": 54.52
+            },
+            "arc_easy": {
+              "acc": 31.73,
+              "acc_norm": 30.6
+            },
+            "arc_challenge": {
+              "acc": 16.72,
+              "acc_norm": 21.67
+            },
+            "winogrande": {
+              "acc": 51.14,
+              "acc_norm": 51.14
+            }
+          }
+        }
+      ]
+    }
+  }
+}

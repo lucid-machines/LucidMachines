@@ -36,5 +36,5 @@
 See [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md) for the 2024–2026 frontier architecture roadmap:
 - Non-Generative Joint-Embedding Predictive Architecture (JEPA / JEV / Semantic Tube Prediction) for Reflex/Limbic exits.
 - Gated DeltaNet & Mamba-2 / SSD hybrid linear recurrence.
-- DeepSeek-V3 auxiliary-loss-free dynamic bias routing & Multi-Head Latent Attention (MLA).
+- Auxiliary-loss-free dynamic bias routing & Multi-Head Latent Attention (MLA).
 - Constant-State Radix prompt caching ($48.0\text{ KiB}$ state) & chunked prefill scheduling.

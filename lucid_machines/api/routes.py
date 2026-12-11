@@ -704,9 +704,20 @@ if HAS_FASTAPI:
 
     def _infer_project_for_checkpoint(filename: str, size_mb: float, step: Optional[int]) -> str:
         """Intelligently map an unassigned checkpoint to a logical project cohort."""
+        low_fn = str(filename).replace("\\", "/").lower()
+        if "junkie_v2_1.5b" in low_fn:
+            return "Junkie-V2-1.5B · Upcycled Looped MoE"
+        if "junkie_v2_500m_evolved" in low_fn:
+            return "Junkie-V2-500M · Evolved + Calibrated"
+        if "junkie_v2_500m" in low_fn:
+            return "Junkie-V2-500M · Blackwell SM120"
+        if "/" in low_fn:
+            parent_dir = low_fn.split("/", 1)[0].strip()
+            if parent_dir:
+                return parent_dir.replace("_", "-").title()
         if filename.startswith("triune_step_"):
             return "Lucid Machines CLI Training Runs"
-        if "finetun" in filename.lower() or "adapter" in filename.lower():
+        if "finetun" in low_fn or "adapter" in low_fn:
             return "LoRA & Fine-Tuned Adapters"
         if step is not None:
             if step >= 29000 or size_mb >= 700:
@@ -998,10 +1009,14 @@ if HAS_FASTAPI:
                 return
 
             # Cross-check against latest checkpoint on disk
+            from lucid_machines.cli import iter_checkpoint_files
+
             ckpt_dir = Path("checkpoints")
-            if ckpt_dir.is_dir():
-                ckpts = sorted(ckpt_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True)
-                if ckpts and not self.active_checkpoint:
+            ckpts = iter_checkpoint_files(("checkpoints", "checkpoints_full"))
+            if ckpts and not self.active_checkpoint:
+                try:
+                    self.active_checkpoint = str(ckpts[0].relative_to(ckpt_dir)).replace("\\", "/")
+                except Exception:
                     self.active_checkpoint = ckpts[0].name
 
             self.total_tokens_trained = restored
@@ -1011,9 +1026,16 @@ if HAS_FASTAPI:
             # Auto-restore active checkpoint weights on startup (single-pass load without duplicate CPU copies)
             if HAS_TORCH and ckpt_dir.is_dir():
                 target_ckpt = None
-                if self.active_checkpoint and (ckpt_dir / self.active_checkpoint).is_file():
-                    target_ckpt = ckpt_dir / self.active_checkpoint
-                elif ckpts:
+                if self.active_checkpoint:
+                    for cand_p in (
+                        Path(self.active_checkpoint),
+                        ckpt_dir / self.active_checkpoint,
+                        Path("checkpoints_full") / self.active_checkpoint,
+                    ):
+                        if cand_p.is_file():
+                            target_ckpt = cand_p
+                            break
+                if target_ckpt is None and ckpts:
                     target_ckpt = ckpts[0]
 
                 if target_ckpt is not None:
@@ -1430,6 +1452,12 @@ if HAS_FASTAPI:
             if getattr(getattr(self, "tokenizer", None), "hf", None) is not None:
                 self.tokenizer = None
             self._detach_prev_streaming_engine()
+            from lucid_machines.inference import (
+                build_junkie_v2_from_checkpoint,
+                is_junkie_v2_checkpoint,
+                safe_torch_load,
+            )
+
             p = Path(checkpoint_path).resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
@@ -1438,9 +1466,62 @@ if HAS_FASTAPI:
 
                 checkpoint = load_file(str(p), device="cpu")
             else:
-                checkpoint = torch.load(p, map_location="cpu", weights_only=True)
+                checkpoint = safe_torch_load(p)
             if not isinstance(checkpoint, dict):
                 raise ValueError("Checkpoint contents must be a state dictionary or a checkpoint mapping.")
+
+            if is_junkie_v2_checkpoint(checkpoint):
+                self.model = build_junkie_v2_from_checkpoint(
+                    checkpoint,
+                    vocab_size_fallback=32000,
+                    device=self.device,
+                )
+                cfg_dict = dict(checkpoint.get("model_config") or {})
+                self.active_model_id = str(checkpoint.get("preset") or cfg_dict.get("model_name") or "junkie-v2")
+                self.architecture_spec = {
+                    **cfg_dict,
+                    "num_layers": int(cfg_dict.get("num_prelude_layers", 2))
+                    + int(cfg_dict.get("num_loop_layers", 5))
+                    + int(cfg_dict.get("num_coda_layers", 2)),
+                    "precision": "bf16" if self.device.type == "cuda" else "fp32",
+                    "name": str(cfg_dict.get("name") or self.active_model_id),
+                }
+                ckpt_root = Path("checkpoints").resolve()
+                try:
+                    self.active_checkpoint = str(p.relative_to(ckpt_root)).replace("\\", "/")
+                except Exception:
+                    self.active_checkpoint = p.name
+                self.weights_loaded = True
+                self.explicit_architecture_active = False
+                self.active_runtime = "pytorch"
+                self.ollama_model_tag = None
+                self.inference_warmup_status = "ready"
+                self.inference_warmup_error = None
+                self.step = int(checkpoint.get("step", 0) or 0)
+                self.total_tokens_trained = int(checkpoint.get("tokens_seen", 0) or 0)
+                self.tokens_trained = self.total_tokens_trained
+                self.optimizer = None
+                saved_loss = float(
+                    checkpoint.get("best_eval_loss") or checkpoint.get("eval_loss") or checkpoint.get("loss") or 0.0
+                )
+                self.history = []
+                self.last_loss = saved_loss if saved_loss > 0 else None
+                self.last_exit_usage = None
+                if persist:
+                    self._save_persisted_session_state()
+                return {
+                    "checkpoint": self.active_checkpoint,
+                    "step": self.step,
+                    "tokens_trained": self.total_tokens_trained,
+                    "loss": self.last_loss,
+                    "exit_usage": None,
+                    "target_exit_distribution": self._get_target_exit_distribution(),
+                    "throughput": 0,
+                    "architecture": self.architecture_spec,
+                    "active_model": self.active_model_id,
+                    "weights_loaded": True,
+                    "runtime": "pytorch",
+                }
 
             model_id, arch_overrides = _checkpoint_architecture(checkpoint, self.architecture_spec)
             arch_overrides.update(
@@ -1989,20 +2070,18 @@ if HAS_FASTAPI:
                 return
             active_candidates: List[Path] = []
             if self.active_checkpoint:
-                active_candidates.extend(
-                    Path(folder) / Path(self.active_checkpoint).name for folder in ("checkpoints", "checkpoints_full")
-                )
+                active_candidates.append(Path(self.active_checkpoint))
+                for folder in ("checkpoints", "checkpoints_full"):
+                    active_candidates.append(Path(folder) / self.active_checkpoint)
+                    active_candidates.append(Path(folder) / Path(self.active_checkpoint).name)
             active_path = next((path for path in active_candidates if path.is_file()), None)
             if active_path is not None:
                 checkpoint_path = active_path
             else:
-                candidates = [
-                    path
-                    for folder in ("checkpoints", "checkpoints_full")
-                    for path in Path(folder).iterdir()
-                    if path.is_file() and path.suffix.lower() in {".pt", ".safetensors"}
-                ]
-                checkpoint_path = max(candidates, key=lambda path: path.stat().st_mtime) if candidates else None
+                from lucid_machines.cli import iter_checkpoint_files
+
+                candidates = iter_checkpoint_files(("checkpoints", "checkpoints_full"))
+                checkpoint_path = candidates[0] if candidates else None
             if checkpoint_path is not None:
                 try:
                     restored = self.load_model_checkpoint(checkpoint_path)
@@ -2679,15 +2758,14 @@ if HAS_FASTAPI:
             self.lazy_init_model()
             if not self.weights_loaded and not getattr(self, "explicit_architecture_active", False):
                 # Auto-check if a compatible checkpoint exists in checkpoints/
-                ckpt_dir = Path("checkpoints")
-                if ckpt_dir.is_dir():
-                    ckpts = sorted(ckpt_dir.glob("*.pt"), key=lambda x: x.stat().st_mtime, reverse=True)
-                    for c_path in ckpts:
-                        try:
-                            self.load_model_checkpoint(c_path, restore_optimizer=False)
-                            break
-                        except Exception:
-                            continue
+                from lucid_machines.cli import iter_checkpoint_files
+
+                for c_path in iter_checkpoint_files(("checkpoints", "checkpoints_full")):
+                    try:
+                        self.load_model_checkpoint(c_path, restore_optimizer=False)
+                        break
+                    except Exception:
+                        continue
             self.model.eval()
 
             self.load_tokenizer()
@@ -2705,6 +2783,7 @@ if HAS_FASTAPI:
                 pad_id = self.pad_token_id
 
             is_triune_model = bool(hasattr(self.model, "init_cache") or getattr(self.model, "_is_triune", False))
+            is_junkie_v2 = bool(getattr(self.model, "_is_junkie_v2", False))
             neuron_snapshot: Dict[str, Any] = {}
             scope = None
             if is_triune_model:
@@ -2721,7 +2800,9 @@ if HAS_FASTAPI:
             if gen_dev is None:
                 gen_dev = self.device
             autocast_ctx = (
-                self.model_autocast() if (gen_dev.type == "cuda" and is_triune_model) else contextlib.nullcontext()
+                self.model_autocast()
+                if (gen_dev.type == "cuda" and (is_triune_model or is_junkie_v2))
+                else contextlib.nullcontext()
             )
 
             if speculative and is_triune_model:
@@ -3306,6 +3387,14 @@ if HAS_FASTAPI:
         session_id: Optional[str] = None
         user: Optional[str] = None
         workspace_context: Optional[Dict[str, Any]] = None
+        enable_tools: bool = False
+        enable_skills: bool = False
+        workspace_path: Optional[str] = None
+        autonomy: str = "autonomous_sandbox"
+        max_steps: int = Field(default=8, ge=1, le=25)
+        allowed_tools: Optional[List[str]] = None
+        attached_files: Optional[List[str]] = None
+        use_workspace_index: bool = True
 
     class DAGExecuteRequest(BaseModel):
         nodes: List[Dict[str, Any]]
@@ -3607,9 +3696,18 @@ if HAS_FASTAPI:
             },
         }
 
-    def _build_chat_response(content: str, model: str, route: str, latency_ms: float) -> Dict[str, Any]:
+    def _build_chat_response(
+        content: str,
+        model: str,
+        route: str,
+        latency_ms: float,
+        *,
+        tool_events: Optional[List[Dict[str, Any]]] = None,
+        matched_skills: Optional[List[str]] = None,
+        context_index: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         toks = len(content.split())
-        return {
+        payload: Dict[str, Any] = {
             "id": f"chatcmpl-{int(time.time())}",
             "object": "chat.completion",
             "model": model,
@@ -3628,6 +3726,55 @@ if HAS_FASTAPI:
                 "vram_gb": 0.0,
             },
         }
+        if tool_events:
+            payload["tool_events"] = tool_events
+        if matched_skills:
+            payload["matched_skills"] = matched_skills
+        if context_index:
+            payload["context_index"] = context_index
+        return payload
+
+    def _resolve_chat_workspace_root(req_workspace_path: Optional[str]) -> Path:
+        from .workspace_routes import _is_forbidden_workspace_root, workspace_manager
+
+        raw = str(req_workspace_path or "").strip()
+        if raw and "\x00" not in raw and not raw.startswith(("\\\\", "//")):
+            try:
+                cand = Path(raw).expanduser().resolve(strict=True)
+                if cand.is_dir() and not _is_forbidden_workspace_root(cand):
+                    return cand
+            except OSError:
+                pass
+        return workspace_manager.root
+
+    def _read_attached_workspace_files(ws_root: Path, attached_files: Optional[List[str]]) -> str:
+        if not attached_files:
+            return ""
+        from lucid_machines.agents.tools import _is_protected_workspace_path, _resolve_workspace_path
+
+        chunks: List[str] = []
+        root_resolved = ws_root.resolve(strict=False)
+        for rel in attached_files[:6]:
+            clean_rel = str(rel or "").strip()
+            if not clean_rel:
+                continue
+            try:
+                target = _resolve_workspace_path(root_resolved, clean_rel)
+                if _is_protected_workspace_path(root_resolved, target):
+                    continue
+                if not target.is_file():
+                    continue
+                raw_bytes = target.read_bytes()[:65536]
+                if b"\x00" in raw_bytes[:4096]:
+                    continue
+                text = raw_bytes.decode("utf-8", errors="replace")[:6000]
+                rel_disp = str(target.relative_to(root_resolved)).replace("\\", "/")
+                chunks.append(f"File: {rel_disp}\n```\n{text}\n```")
+            except Exception:
+                continue
+        if not chunks:
+            return ""
+        return "[Attached Workspace Files]\n" + "\n\n".join(chunks)
 
     def _format_workspace_context(ws_ctx: Optional[Dict[str, Any]]) -> str:
         if not isinstance(ws_ctx, dict) or not ws_ctx:
@@ -3656,10 +3803,228 @@ if HAS_FASTAPI:
         return "[Workspace Context]\n" + "\n".join(parts)
 
     @router.post("/v1/chat/completions")
-    async def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
+    async def chat_completions(req: ChatCompletionRequest) -> Any:
         """Real PyTorch engine or BYOK frontier provider chat completion response."""
         user_prompt = req.messages[-1].get("content", "") if req.messages else ""
         ws_context_text = _format_workspace_context(req.workspace_context)
+        ws_root: Optional[Path] = None
+        if req.attached_files or req.enable_tools or req.enable_skills or req.workspace_path:
+            ws_root = _resolve_chat_workspace_root(req.workspace_path)
+        attached_text = _read_attached_workspace_files(ws_root, req.attached_files) if ws_root else ""
+        if attached_text:
+            ws_context_text = f"{ws_context_text}\n\n{attached_text}".strip() if ws_context_text else attached_text
+
+        matched_skill_names: List[str] = []
+        context_index_meta: Optional[Dict[str, Any]] = None
+        if req.enable_skills and not req.enable_tools and ws_root is not None:
+            try:
+                from lucid_machines.agents import AgentHarness
+
+                ephemeral = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+                matched = ephemeral.skills.match_skills(user_prompt, top_k=3)
+                if matched:
+                    matched_skill_names = [s.slug for s in matched]
+                    skill_lines = [
+                        f"- {s.name} (`{s.slug}`): {s.description}\n  {s.instructions[:1200]}"
+                        for s in matched
+                    ]
+                    skill_block = "[Matched Skills]\n" + "\n".join(skill_lines)
+                    ws_context_text = f"{skill_block}\n\n{ws_context_text}".strip() if ws_context_text else skill_block
+            except Exception:
+                pass
+
+        if req.use_workspace_index and not req.enable_tools and (ws_root is not None or req.workspace_context):
+            try:
+                from lucid_machines.agents.context_index import WorkspaceContextIndex
+
+                idx_root = ws_root or _resolve_chat_workspace_root(None)
+                tier_depth = str(req.route or "").strip().lower()
+                if tier_depth not in {"reflex", "limbic", "cortex"}:
+                    tier_depth = "limbic"
+                idx_res = await asyncio.to_thread(
+                    WorkspaceContextIndex(idx_root).assemble_context_for_prompt,
+                    user_prompt,
+                    depth=tier_depth,
+                    attached_files=req.attached_files,
+                )
+                fmt_ctx = str(idx_res.get("formatted_context") or "").strip()
+                if fmt_ctx:
+                    ws_context_text = f"{ws_context_text}\n\n{fmt_ctx}".strip() if ws_context_text else fmt_ctx
+                context_index_meta = {
+                    "root_hash": idx_res.get("root_hash"),
+                    "hits_count": len(idx_res.get("hits") or []),
+                }
+            except Exception:
+                pass
+
+        if req.enable_tools:
+            from lucid_machines.agents import AgentHarness
+            from lucid_machines.agents.loops import run_agent_loop
+            from .workspace_routes import workspace_manager
+
+            assert ws_root is not None
+            raw_m = str(req.model or "").strip()
+            low_m = raw_m.lower()
+            model_alias = {
+                "openai": "gpt-4o-mini",
+                "anthropic": "claude-3-5-sonnet-latest",
+                "google": "gemini-2.5-flash",
+                "gemini": "gemini-2.5-flash",
+            }.get(low_m, raw_m)
+
+            chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, model_alias)
+            harness = AgentHarness(
+                workspace=ws_root,
+                model=chosen_model,
+                allow_shell=False,
+                allow_writes=True,
+                completion_fn=local_completion,
+            )
+            if not req.enable_skills:
+                harness.skills._skills = {}
+
+            prior_turns = [
+                f"{(m.get('role') or 'user').strip().capitalize()}: {str(m.get('content') or '').strip()}"
+                for m in (req.messages[:-1] if req.messages else [])[-6:]
+                if str(m.get("content") or "").strip()
+            ]
+            goal_parts: List[str] = []
+            if ws_context_text:
+                goal_parts.append(ws_context_text)
+            if prior_turns:
+                goal_parts.append("[Conversation Context]\n" + "\n".join(prior_turns))
+            goal_parts.append(user_prompt)
+            agent_goal = "\n\n".join(p for p in goal_parts if p).strip() or user_prompt
+
+            if req.stream:
+                loop = asyncio.get_running_loop()
+                ev_queue: asyncio.Queue[Optional[Dict[str, Any]]] = asyncio.Queue()
+                run_id = f"chat-agent-{uuid.uuid4().hex[:10]}"
+                cancel_ev = workspace_manager.loop_manager.register_run(run_id, "react", agent_goal)
+
+                def _emit_chat_agent(ev: Dict[str, Any]) -> None:
+                    loop.call_soon_threadsafe(ev_queue.put_nowait, ev)
+
+                def _agent_worker() -> None:
+                    try:
+                        run_agent_loop(
+                            harness=harness,
+                            goal=agent_goal,
+                            mode="react",
+                            autonomy=req.autonomy or "autonomous_sandbox",
+                            active_file=(req.attached_files[0] if req.attached_files else None),
+                            max_steps=req.max_steps,
+                            run_id=run_id,
+                            emit=_emit_chat_agent,
+                            cancel_event=cancel_ev,
+                            approval_manager=workspace_manager.loop_manager.approvals,
+                            allowed_tools=req.allowed_tools,
+                        )
+                    except Exception as exc:
+                        _emit_chat_agent({"type": "error", "message": str(exc)})
+                    finally:
+                        workspace_manager.loop_manager.mark_finished(run_id)
+                        loop.call_soon_threadsafe(ev_queue.put_nowait, None)
+
+                threading.Thread(target=_agent_worker, daemon=True, name=f"ChatAgent-{run_id}").start()
+
+                async def _chat_agent_sse():
+                    t0_agent = time.perf_counter()
+                    final_answer = ""
+                    yield ": triune chat agent connected\n\n"
+                    try:
+                        while True:
+                            try:
+                                ev = await asyncio.wait_for(ev_queue.get(), timeout=15.0)
+                            except asyncio.TimeoutError:
+                                yield ": keep-alive\n\n"
+                                continue
+                            if ev is None:
+                                break
+                            ev_type = ev.get("type")
+                            if ev_type == "done":
+                                final_answer = str(ev.get("answer") or ev.get("final_answer") or final_answer)
+                            elif ev_type == "error":
+                                err_chunk = {
+                                    "id": "chatcmpl-triune",
+                                    "object": "chat.completion.chunk",
+                                    "model": req.model,
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                    "triune_event": ev,
+                                    "error": {"message": str(ev.get("message") or "Agent execution failed")},
+                                }
+                                yield f"data: {json.dumps(err_chunk, ensure_ascii=False, default=str)}\n\n"
+                                continue
+                            event_chunk = {
+                                "id": "chatcmpl-triune",
+                                "object": "chat.completion.chunk",
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+                                "triune_event": ev,
+                            }
+                            yield f"data: {json.dumps(event_chunk, ensure_ascii=False, default=str)}\n\n"
+
+                        if final_answer:
+                            text_chunk = {
+                                "id": "chatcmpl-triune",
+                                "object": "chat.completion.chunk",
+                                "model": req.model,
+                                "choices": [{"index": 0, "delta": {"content": final_answer}, "finish_reason": None}],
+                            }
+                            yield f"data: {json.dumps(text_chunk, ensure_ascii=False)}\n\n"
+                        dt_ms = round((time.perf_counter() - t0_agent) * 1000.0, 1)
+                        toks = len(final_answer.split())
+                        stop_chunk = {
+                            "id": "chatcmpl-triune",
+                            "object": "chat.completion.chunk",
+                            "model": req.model,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "telemetry": {
+                                "route": "AGENT",
+                                "latency_ms": dt_ms,
+                                "tokens_per_sec": int(toks / max(0.001, dt_ms / 1000.0)),
+                                "tokens_count": toks,
+                                "vram_gb": 0.0,
+                            },
+                        }
+                        yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
+                        yield "data: [DONE]\n\n"
+                    finally:
+                        cancel_ev.set()
+
+                return StreamingResponse(
+                    _chat_agent_sse(),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+            collected: List[Dict[str, Any]] = []
+            t0_agent = time.perf_counter()
+            res_loop = await asyncio.to_thread(
+                run_agent_loop,
+                harness=harness,
+                goal=agent_goal,
+                mode="react",
+                autonomy=req.autonomy or "autonomous_sandbox",
+                active_file=(req.attached_files[0] if req.attached_files else None),
+                max_steps=req.max_steps,
+                emit=collected.append,
+                approval_manager=workspace_manager.loop_manager.approvals,
+                allowed_tools=req.allowed_tools,
+            )
+            dt_ms = round((time.perf_counter() - t0_agent) * 1000.0, 1)
+            if res_loop.get("error"):
+                raise HTTPException(status_code=502, detail=str(res_loop["error"]))
+            answer_txt = str(res_loop.get("answer") or "")
+            return _build_chat_response(
+                answer_txt,
+                req.model,
+                "AGENT",
+                dt_ms,
+                tool_events=collected,
+                matched_skills=matched_skill_names or None,
+            )
+
         byok_messages = list(req.messages or [])
         if ws_context_text:
             byok_messages = [{"role": "system", "content": ws_context_text}] + byok_messages
@@ -3710,7 +4075,14 @@ if HAS_FASTAPI:
                     max_tokens=req.max_tokens,
                 )
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "GPT-4o", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "GPT-4o",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(status_code=502, detail=f"OpenAI request failed: {_byok_error_message(e)}") from e
 
@@ -3733,7 +4105,14 @@ if HAS_FASTAPI:
                     max_tokens=req.max_tokens,
                 )
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "CLAUDE-3.5", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "CLAUDE-3.5",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(
                     status_code=502, detail=f"Anthropic request failed: {_byok_error_message(e)}"
@@ -3773,7 +4152,14 @@ if HAS_FASTAPI:
                     else:
                         raise
                 dt = round((time.perf_counter() - t0) * 1000, 1)
-                return _build_chat_response(reply_text, req.model, "GEMINI", dt)
+                return _build_chat_response(
+                    reply_text,
+                    req.model,
+                    "GEMINI",
+                    dt,
+                    matched_skills=matched_skill_names or None,
+                    context_index=context_index_meta,
+                )
             except Exception as e:
                 raise HTTPException(
                     status_code=502, detail=f"Google Gemini request failed: {_byok_error_message(e)}"
@@ -5188,7 +5574,8 @@ if HAS_FASTAPI:
             cached_free_bytes = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
             resident_layers = old_engine.resident_layers if old_engine is not None else all_layers[:currently_resident]
             current_bytes = sum(p.numel() * p.element_size() for layer in resident_layers for p in layer.parameters())
-            reserve_bytes = 2.5 * (1024**3)
+            total_layer_bytes = sum(p.numel() * p.element_size() for layer in all_layers for p in layer.parameters())
+            reserve_bytes = min(2.5 * (1024**3), max(256 * (1024**2), total_layer_bytes * 2))
             usable_bytes = max(0, int(free_bytes + cached_free_bytes + current_bytes - reserve_bytes))
             cumulative_bytes = 0
             max_fit = 0
@@ -5460,7 +5847,7 @@ if HAS_FASTAPI:
             },
             "streaming": {
                 "id": "streaming",
-                "name": "🌊 AirLLM Streaming (<600 MB)",
+                "name": "🌊 Layer Streaming (<600 MB)",
                 "batch_size": 2,
                 "seq_len": 64,
                 "grad_accum_steps": 4,
@@ -6787,72 +7174,75 @@ if HAS_FASTAPI:
         known_projects = {p.get("name") for p in reg.get("projects", []) if isinstance(p, dict) and p.get("name")}
         registry_dirty = False
 
-        for cdir in ("checkpoints", "checkpoints_full"):
-            p = Path(cdir)
-            if p.is_dir():
-                for f in p.glob("*.pt"):
-                    try:
-                        stat = f.stat()
-                        size_mb = round(stat.st_size / (1024 * 1024), 2)
-                        size_formatted = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
-                        mtime_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        from lucid_machines.cli import iter_checkpoint_files
 
-                        step_match = re.search(r"step_(\d+)", f.name)
-                        step_num = int(step_match.group(1)) if step_match else None
+        for f in iter_checkpoint_files(("checkpoints", "checkpoints_full")):
+            try:
+                f_str = str(f).replace("\\", "/")
+                cdir = "checkpoints_full" if f_str.startswith("checkpoints_full/") else "checkpoints"
+                rel_name = str(f.relative_to(Path(cdir))).replace("\\", "/")
+                stat = f.stat()
+                size_mb = round(stat.st_size / (1024 * 1024), 2)
+                size_formatted = f"{size_mb:.1f} MB" if size_mb < 1024 else f"{(size_mb / 1024):.2f} GB"
+                mtime_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
 
-                        tokens_num = None
-                        tokens_formatted = "—"
-                        if step_num is not None:
-                            eff_tokens = (
-                                1024  # Standard Triune training invariant: 4 batch * 64 seq * 4 accum = 1024 tok/step
-                            )
-                            if pytorch_state.active_checkpoint == f.name and pytorch_state.total_tokens_trained > 0:
-                                tokens_num = pytorch_state.total_tokens_trained
-                            else:
-                                tokens_num = step_num * eff_tokens
+                step_match = re.search(r"step_(\d+)", f.name)
+                step_num = int(step_match.group(1)) if step_match else None
 
-                            if tokens_num >= 1_000_000_000:
-                                tokens_formatted = f"{tokens_num / 1_000_000_000:.2f}B tok"
-                            elif tokens_num >= 1_000_000:
-                                tokens_formatted = f"{tokens_num / 1_000_000:.2f}M tok"
-                            elif tokens_num >= 1_000:
-                                tokens_formatted = f"{tokens_num / 1_000:.1f}k tok"
-                            else:
-                                tokens_formatted = f"{tokens_num:,} tok"
+                tokens_num = None
+                tokens_formatted = "—"
+                if step_num is not None:
+                    eff_tokens = 8192 if "junkie_v2" in rel_name else 1024
+                    if pytorch_state.active_checkpoint in {rel_name, f.name} and pytorch_state.total_tokens_trained > 0:
+                        tokens_num = pytorch_state.total_tokens_trained
+                    else:
+                        tokens_num = step_num * eff_tokens
 
-                        is_active = bool(pytorch_state.weights_loaded and pytorch_state.active_checkpoint == f.name)
+                    if tokens_num >= 1_000_000_000:
+                        tokens_formatted = f"{tokens_num / 1_000_000_000:.2f}B tok"
+                    elif tokens_num >= 1_000_000:
+                        tokens_formatted = f"{tokens_num / 1_000_000:.2f}M tok"
+                    elif tokens_num >= 1_000:
+                        tokens_formatted = f"{tokens_num / 1_000:.1f}k tok"
+                    else:
+                        tokens_formatted = f"{tokens_num:,} tok"
 
-                        # Project clubbing
-                        proj_name = assignments.get(f.name)
-                        if not proj_name:
-                            proj_name = _infer_project_for_checkpoint(f.name, size_mb, step_num)
-                            assignments[f.name] = proj_name
-                            registry_dirty = True
-                        if proj_name not in known_projects:
-                            reg.setdefault("projects", []).append(
-                                {"name": proj_name, "description": "Auto-inferred cohort"}
-                            )
-                            known_projects.add(proj_name)
-                            registry_dirty = True
+                is_active = bool(
+                    pytorch_state.weights_loaded
+                    and pytorch_state.active_checkpoint in {rel_name, f.name, f_str}
+                )
 
-                        ckpts.append(
-                            {
-                                "id": f"{cdir}/{f.name}",
-                                "filename": f.name,
-                                "folder": cdir,
-                                "path": str(f).replace("\\", "/"),
-                                "size_mb": size_mb,
-                                "size_formatted": size_formatted,
-                                "step": step_num,
-                                "tokens": tokens_num,
-                                "tokens_formatted": tokens_formatted,
-                                "mtime": mtime_str,
-                                "is_active": is_active,
-                                "project": proj_name,
-                            }
-                        )
-                    except Exception:
-                        pass
+                # Project clubbing
+                proj_name = assignments.get(rel_name) or assignments.get(f.name)
+                if not proj_name or proj_name == "Triune-Base · Adaptive CentroidSteer":
+                    proj_name = _infer_project_for_checkpoint(rel_name, size_mb, step_num)
+                    assignments[rel_name] = proj_name
+                    registry_dirty = True
+                if proj_name not in known_projects:
+                    reg.setdefault("projects", []).append(
+                        {"name": proj_name, "description": "Auto-inferred cohort"}
+                    )
+                    known_projects.add(proj_name)
+                    registry_dirty = True
+
+                ckpts.append(
+                    {
+                        "id": f"{cdir}/{rel_name}",
+                        "filename": rel_name,
+                        "folder": cdir,
+                        "path": f_str,
+                        "size_mb": size_mb,
+                        "size_formatted": size_formatted,
+                        "step": step_num,
+                        "tokens": tokens_num,
+                        "tokens_formatted": tokens_formatted,
+                        "mtime": mtime_str,
+                        "is_active": is_active,
+                        "project": proj_name,
+                    }
+                )
+            except Exception:
+                pass
 
         if registry_dirty:
             _save_projects_registry(reg)
@@ -7242,6 +7632,13 @@ if HAS_FASTAPI:
         system_prompt: Optional[str] = None
         default_depth: str = "limbic"
         temperature: float = 0.35
+
+    class AgentSkillCreateRequest(BaseModel):
+        name: str
+        description: str
+        instructions: str = ""
+        triggers: Optional[List[str]] = None
+        helper_code: Optional[str] = None
 
     class TokenizeRequest(BaseModel):
         text: str
@@ -8854,6 +9251,55 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         st = ctrl.shift(persona=req.name, reasoning_depth=req.default_depth)
         return {"status": "success", "state": {"persona": st.persona, "reasoning_depth": st.reasoning_depth}}
 
+    @router.get("/v1/agents/skills")
+    async def list_agent_skills(workspace_path: Optional[str] = None) -> Dict[str, Any]:
+        """List all skills available in the active workspace."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(workspace_path)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        return {"status": "success", "workspace": str(ws_root), "skills": harness.skills.summarize_catalog()}
+
+    @router.get("/v1/agents/skills/{slug}")
+    async def get_agent_skill_detail(slug: str, workspace_path: Optional[str] = None) -> Any:
+        """Return full instructions and helper code for a skill slug."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(workspace_path)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        skill = harness.skills.get(slug)
+        if skill is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found.")
+        return {"status": "success", "skill": skill.to_dict()}
+
+    @router.post("/v1/agents/skills")
+    async def upsert_agent_skill(req: AgentSkillCreateRequest) -> Dict[str, Any]:
+        """Create or update a procedural skill inside the active workspace."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(None)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        skill = harness.skills.create_skill(
+            name=req.name,
+            description=req.description,
+            instructions=req.instructions,
+            triggers=req.triggers,
+            helper_code=req.helper_code,
+        )
+        return {"status": "success", "skill": skill.to_dict()}
+
+    @router.delete("/v1/agents/skills/{slug}")
+    async def delete_agent_skill(slug: str) -> Dict[str, Any]:
+        """Delete a skill from the active workspace skill library."""
+        from lucid_machines.agents import AgentHarness
+
+        ws_root = _resolve_chat_workspace_root(None)
+        harness = AgentHarness(workspace=ws_root, allow_shell=False, allow_writes=False)
+        deleted = harness.skills.delete_skill(slug)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Skill '{slug}' not found.")
+        return {"status": "success", "deleted": True, "slug": slug}
+
     _EXTERNAL_AGENT_MODEL_PREFIXES = (
         "ollama:",
         "gpt-",
@@ -8956,13 +9402,16 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Resolve agent model references across external providers and local Triune/Junkie runtimes."""
 
         def _local_pt_completion(messages, **_kwargs):
-            recent = messages[-6:] if messages else []
+            recent = (
+                [messages[0], *messages[-6:]] if len(messages) > 7 else list(messages)
+            ) if messages else []
             prompt_txt = "\n\n".join(
                 f"{m.get('role', 'user')}: {m.get('content', '')}" for m in recent
             ).strip() or "Hello"
             is_cpu = getattr(getattr(pytorch_state, "device", None), "type", "cpu") == "cpu"
-            default_max = 64 if is_cpu else 256
-            max_tok = max(1, int(_kwargs.get("max_new_tokens") or _kwargs.get("max_tokens") or default_max))
+            default_max = 384 if is_cpu else 1024
+            raw_max = int(_kwargs.get("max_new_tokens") or _kwargs.get("max_tokens") or default_max)
+            max_tok = max(64, min(512 if is_cpu else 2048, raw_max))
             temp = _kwargs.get("temperature")
             temperature = float(0.35 if temp is None else temp)
             with pytorch_state.worker_lock:
@@ -9005,6 +9454,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Execute an autonomous AgentHarness reasoning & tool-use loop for a goal."""
         from lucid_machines.agents import AgentHarness
         from lucid_machines.api.server import _get_env
+        from lucid_machines.api.workspace_routes import workspace_manager
 
         allow_agent_writes = _get_env("ALLOW_AGENT_WRITES").strip().lower() in {"1", "true", "yes"}
         if req.allow_writes and not allow_agent_writes:
@@ -9018,7 +9468,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             )
         chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, req.model)
         harness = AgentHarness(
-            workspace=".",
+            workspace=workspace_manager.root,
             model=chosen_model,
             allow_shell=False,
             allow_writes=bool(req.allow_writes and allow_agent_writes),
@@ -9080,6 +9530,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Dispatch a parallel or sequential specialist team via MultiAgentOrchestrator."""
         from lucid_machines.agents import AgentHarness, MultiAgentOrchestrator
         from lucid_machines.api.server import _get_env
+        from lucid_machines.api.workspace_routes import workspace_manager
 
         allow_agent_writes = _get_env("ALLOW_AGENT_WRITES").strip().lower() in {"1", "true", "yes"}
         if req.allow_writes and not allow_agent_writes:
@@ -9093,7 +9544,7 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             )
         chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, req.model)
         harness = AgentHarness(
-            workspace=".",
+            workspace=workspace_manager.root,
             model=chosen_model,
             allow_shell=False,
             allow_writes=bool(req.allow_writes and allow_agent_writes),

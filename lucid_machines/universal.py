@@ -2,8 +2,8 @@
 
 Enables LucidMachines to operate as a high-performance, 'one-shoe-fits-all' framework
 capable of training, fine-tuning (LoRA/QLoRA), and serving:
-1. Any Dense Transformer (Llama-style, Mistral-style, GPT-style)
-2. Any Mixture-of-Experts (MoE) Transformer (DeepSeek-style, Mixtral-style, Triune-style)
+1. Any Dense Transformer (standard decoder-only architectures)
+2. Any Mixture-of-Experts (MoE) Transformer (routed & shared-expert architectures)
 3. Any Arbitrary User PyTorch Model (via universal instrumentation and memory gating)
 """
 

@@ -1,4 +1,4 @@
-"""Unit tests for Gated DeltaNet, DeepSeek-V3 router dynamic bias, and advanced optimizer features."""
+"""Unit tests for Gated DeltaNet, auxiliary-loss-free router dynamic bias, and optimizer features."""
 
 import math
 import unittest
@@ -151,6 +151,34 @@ class TestGatedDeltaNetAndAdvancements(unittest.TestCase):
         expected_scaled_std = 0.02 / math.sqrt(2 * 18)
         self.assertAlmostEqual(std_scaled, expected_scaled_std, delta=0.005)
         self.assertLess(std_scaled, std_standard)
+
+    def test_centroid_steer_sparse_active_counts_do_not_leak_buffers(self):
+        moe = MoE_FFN(dim=32, num_experts=6, top_k=2, shared_expert=False, use_swiglu=True)
+        opt = CentroidSteerOptimizer(moe, lr=1e-3, rank=8, use_triangular_core=True, use_muon=True)
+        x = torch.randn(2, 8, 32)
+        seen_bucket_counts = []
+        active_schedule = [1, 3, 2, 5, 4, 6, 3, 5]
+        for n_act in active_schedule:
+            opt.zero_grad(set_to_none=True)
+            out = moe(x, update_stats=True)
+            out.sum().backward()
+            for idx, exp in enumerate(moe.experts):
+                for p in exp.parameters():
+                    if idx >= n_act:
+                        p.grad = None
+                    elif p.grad is None:
+                        p.grad = torch.randn_like(p)
+            opt.step()
+            seen_bucket_counts.append(len(getattr(opt, "_bucket_buffers", {})))
+
+        self.assertEqual(len(getattr(opt, "_triangular_buffers", {})), 1)
+        self.assertGreater(seen_bucket_counts[-1], 0)
+        # Constant bound: after the largest subset has appeared, changing K must not add entries
+        self.assertLessEqual(seen_bucket_counts[-1], 2)
+        self.assertEqual(seen_bucket_counts[5], seen_bucket_counts[-1])
+        for exp in moe.experts:
+            for p in exp.parameters():
+                self.assertTrue(torch.isfinite(p).all())
 
 
 if __name__ == "__main__":

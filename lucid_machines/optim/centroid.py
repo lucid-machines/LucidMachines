@@ -17,7 +17,7 @@ except ImportError:
     AdamW8bit = None
 
 
-from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_, bf16_stochastic_round_update_batch_
+from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_batch_
 from lucid_machines.ops.centroid_steer import (
     batched_qr,
     polar_stiefel_retraction,
@@ -128,6 +128,9 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         num_steer_dirs: int = getattr(defaults, "CENTROID_SUBSPACE_DIRS", 4),
         use_rms_steer: bool = False,
         transport_drift_clip: float | None = None,
+        surprise_orth_blend: bool = False,
+        min_parallel_ratio: float = 0.25,
+        max_parallel_ratio: float = 1.0,
         *,
         params=None,
     ):
@@ -162,6 +165,12 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
+        self.surprise_orth_blend = bool(surprise_orth_blend)
+        self.min_parallel_ratio = max(0.0, min(1.0, float(min_parallel_ratio)))
+        self.max_parallel_ratio = max(self.min_parallel_ratio, min(1.0, float(max_parallel_ratio)))
+        self._surprise_level: float = 0.0
+        self._parallel_ratio: float = self.max_parallel_ratio
+        self._surprise_steer_boost: float = 1.0
         self._grassmann_drift_sum: float = 0.0
         self._grassmann_drift_max: float = 0.0
         self._grassmann_drift_count: int = 0
@@ -364,7 +373,11 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     seen_param_ids.add(id(p))
                                     expert_params.append((subname, p))
                         for pos_idx, (subname, p) in enumerate(expert_params):
-                            if (
+                            if "down_proj" in subname:
+                                steer_role = "hidden"
+                            elif "gate_proj" in subname or "up_proj" in subname:
+                                steer_role = "input"
+                            elif (
                                 hasattr(module, "dim")
                                 and hasattr(module, "hidden_dim")
                                 and module.dim != module.hidden_dim
@@ -555,6 +568,19 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         finally:
             self._in_set_lr = False
 
+    def set_surprise_level(self, surprise: float) -> float:
+        """Modulate parallel vs. orthogonal subspace balance based on normalized surprise in [0, 1]."""
+        s = max(0.0, min(1.0, float(surprise)))
+        self._surprise_level = s
+        self._parallel_ratio = self.max_parallel_ratio - s * (self.max_parallel_ratio - self.min_parallel_ratio)
+        self._surprise_steer_boost = 1.0 + 0.5 * s
+        return self._parallel_ratio
+
+    def _effective_steer_scale(self) -> float:
+        if getattr(self, "surprise_orth_blend", False):
+            return float(self.steer_scale) * float(getattr(self, "_surprise_steer_boost", 1.0))
+        return float(self.steer_scale)
+
     def sync_lr_from_param_groups(self):
         """Automatically synchronizes learning rate changes from outer PyTorch lr_schedulers to internal tiers."""
         if hasattr(self, "param_groups") and self.param_groups:
@@ -646,23 +672,25 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
             if not hasattr(self, "_triangular_buffers"):
                 self._triangular_buffers = {}
-            buf_key = (N, device, dtype)
-            if buf_key not in self._triangular_buffers:
-                self._triangular_buffers[buf_key] = {
-                    "batch_mom": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
-                    "batch_var": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
-                    "R_batch": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
-                    "batch_delta_R": torch.zeros(N, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
-                    "step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
-                    "steer_step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
+            buf_key = ("v2", device, dtype)
+            buf = self._triangular_buffers.get(buf_key)
+            if buf is None or buf["batch_mom"].size(0) < N:
+                alloc_n = max(N, len(self.layer_groups))
+                buf = {
+                    "batch_mom": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
+                    "batch_var": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=torch.float32),
+                    "R_batch": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
+                    "batch_delta_R": torch.zeros(alloc_n, self.rank + 1, self.rank + 1, device=device, dtype=dtype),
+                    "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
+                    "steer_step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
                 }
-            buf = self._triangular_buffers[buf_key]
-            batch_mom = buf["batch_mom"]
-            batch_var = buf["batch_var"]
-            R_batch = buf["R_batch"]
-            batch_delta_R = buf["batch_delta_R"]
-            step_vals = buf["step_vals"]
-            steer_step_vals = buf["steer_step_vals"]
+                self._triangular_buffers[buf_key] = buf
+            batch_mom = buf["batch_mom"][:N]
+            batch_var = buf["batch_var"][:N]
+            R_batch = buf["R_batch"][:N]
+            batch_delta_R = buf["batch_delta_R"][:N]
+            step_vals = buf["step_vals"][:N]
+            steer_step_vals = buf["steer_step_vals"][:N]
             R_batch.zero_()
             batch_delta_R.zero_()
 
@@ -747,15 +775,16 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                         return None, None
                     return c_e, None
 
-                bkey = (K, m, n, r, steer_role, device, dtype)
-                if bkey not in self._bucket_buffers:
-                    self._bucket_buffers[bkey] = {
+                bkey = ("v2", m, n, r, steer_role, device, dtype)
+                bbuf = self._bucket_buffers.get(bkey)
+                if bbuf is None or bbuf["QL_stack"].size(0) < K:
+                    bbuf = {
                         "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
                         "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
                     }
-                bbuf = self._bucket_buffers[bkey]
-                QL_stack = bbuf["QL_stack"]
-                QR_stack = bbuf["QR_stack"]
+                    self._bucket_buffers[bkey] = bbuf
+                QL_stack = bbuf["QL_stack"][:K]
+                QR_stack = bbuf["QR_stack"][:K]
 
                 G_raw = torch.stack([g["param"].grad.data for g in g_list], dim=0)
                 G_stack = G_raw if m <= n else G_raw.transpose(1, 2)  # [K, d_small, d_large]
@@ -1222,8 +1251,14 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     border_s = math.hypot(border_s, S_bmm[b_i, r, :r].float().norm().item())
                                 expected_slice = g_tot_norm / max(1.0, math.sqrt(float(r + 1)))
                                 align_gain = min(1.5, max(0.15, border_s / max(1e-12, expected_slice)))
-                                eff_steer = float(self.steer_scale) * util_mult * align_gain
+                                base_steer = self._effective_steer_scale()
+                                eff_steer = base_steer * util_mult * align_gain
                                 scale_mult = 1.0 + eff_steer
+
+                                if getattr(self, "surprise_orth_blend", False):
+                                    par_ratio = float(getattr(self, "_parallel_ratio", 1.0))
+                                    if par_ratio != 1.0:
+                                        delta_stack[b_i, :r, :r] = delta_stack[b_i, :r, :r] * par_ratio
 
                                 delta_stack[b_i, : r + 1, r] = delta_stack[b_i, : r + 1, r] * scale_mult
                                 if self.core_mask_mode == "full":
@@ -1259,7 +1294,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                             live_ortho_updates[b_i] = (
                                                 dW_perp.to(dtype=dtype),
                                                 dw_perp_norm,
-                                                float(self.steer_scale) * util_mult * rho_perp,
+                                                base_steer * util_mult * rho_perp,
                                             )
 
                 if m <= n:
@@ -1463,13 +1498,19 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                             expert = module.experts[expert_idx]
                             with torch.no_grad():
                                 c_in = c.unsqueeze(0).to(device=proj.device, dtype=proj.dtype)
-                                h = expert[0](
-                                    c_in.to(
-                                        dtype=expert[0].weight.dtype if hasattr(expert[0], "weight") else proj.dtype
+                                if hasattr(expert, "hidden_activation"):
+                                    g_w = getattr(getattr(expert, "gate_proj", None), "weight", None)
+                                    h = expert.hidden_activation(
+                                        c_in.to(dtype=g_w.dtype if isinstance(g_w, torch.Tensor) else proj.dtype)
                                     )
-                                )
-                                if len(expert) > 2:
-                                    h = expert[1](h)
+                                else:
+                                    h = expert[0](
+                                        c_in.to(
+                                            dtype=expert[0].weight.dtype if hasattr(expert[0], "weight") else proj.dtype
+                                        )
+                                    )
+                                    if len(expert) > 2:
+                                        h = expert[1](h)
                                 c_projected = h.squeeze(0).to(device=proj.device, dtype=proj.dtype)
                     else:
                         c_projected = c.to(device=proj.device, dtype=proj.dtype)
@@ -1611,21 +1652,23 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
         if not hasattr(self, "_triangular_buffers"):
             self._triangular_buffers = {}
-        buf_key = ("v3", N, device, dtype)
-        if buf_key not in self._triangular_buffers:
-            self._triangular_buffers[buf_key] = {
-                "batch_mom": torch.zeros(N, self.rank, self.rank, device=device, dtype=torch.float32),
-                "batch_var": torch.zeros(N, self.rank, self.rank, device=device, dtype=torch.float32),
-                "R_batch": torch.zeros(N, self.rank, self.rank, device=device, dtype=dtype),
-                "batch_delta_R": torch.zeros(N, self.rank, self.rank, device=device, dtype=dtype),
-                "step_vals": torch.zeros(N, 1, 1, device=device, dtype=torch.float32),
+        buf_key = ("v3", device, dtype)
+        buf = self._triangular_buffers.get(buf_key)
+        if buf is None or buf["batch_mom"].size(0) < N:
+            alloc_n = max(N, len(self.layer_groups))
+            buf = {
+                "batch_mom": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                "batch_var": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                "R_batch": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                "batch_delta_R": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
             }
-        buf = self._triangular_buffers[buf_key]
-        batch_mom = buf["batch_mom"]
-        batch_var = buf["batch_var"]
-        R_batch = buf["R_batch"]
-        batch_delta_R = buf["batch_delta_R"]
-        step_vals = buf["step_vals"]
+            self._triangular_buffers[buf_key] = buf
+        batch_mom = buf["batch_mom"][:N]
+        batch_var = buf["batch_var"][:N]
+        R_batch = buf["R_batch"][:N]
+        batch_delta_R = buf["batch_delta_R"][:N]
+        step_vals = buf["step_vals"][:N]
         R_batch.zero_()
         batch_delta_R.zero_()
 
@@ -1696,15 +1739,16 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             centroid_on_ql = m > n
             k_c = min(n_steer_dirs, d_in)
 
-            bkey = ("v3", chunk_idx, K, m, n, r, steer_role, device, dtype)
-            if bkey not in self._bucket_buffers:
-                self._bucket_buffers[bkey] = {
+            bkey = ("v3", chunk_idx, m, n, r, steer_role, device, dtype)
+            bbuf = self._bucket_buffers.get(bkey)
+            if bbuf is None or bbuf["QL_stack"].size(0) < K:
+                bbuf = {
                     "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
                     "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
                 }
-            bbuf = self._bucket_buffers[bkey]
-            QL_stack = bbuf["QL_stack"]
-            QR_stack = bbuf["QR_stack"]
+                self._bucket_buffers[bkey] = bbuf
+            QL_stack = bbuf["QL_stack"][:K]
+            QR_stack = bbuf["QR_stack"][:K]
 
             G_raw = torch.stack([g["param"].grad.data for g in g_list], dim=0)  # [K, d_out, d_in]
             use_bf16_tc = bool(dtype == torch.bfloat16 and device.type == "cuda")
@@ -2372,7 +2416,18 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     f"Projection shape mismatch: saved {saved['projection'].shape}, expected {expected_shape}"
                 )
         if self.base_optimizer is not None and state_dict.get("base_optimizer") is not None:
-            self.base_optimizer.load_state_dict(state_dict["base_optimizer"])
+            saved_base = state_dict["base_optimizer"]
+            saved_states = saved_base.get("state", {}) if isinstance(saved_base, dict) else {}
+            first_st = next(iter(saved_states.values()), {}) if saved_states else {}
+            is_8bit_cur = type(self.base_optimizer).__name__.endswith("8bit")
+            has_8bit_saved = "state1" in first_st
+            has_fp_saved = "exp_avg" in first_st
+            if (is_8bit_cur and has_fp_saved and not has_8bit_saved) or (
+                not is_8bit_cur and has_8bit_saved and not has_fp_saved
+            ):
+                self.base_optimizer.state.clear()
+            else:
+                self.base_optimizer.load_state_dict(saved_base)
         if self.muon_optimizer is not None and state_dict.get("muon_optimizer") is not None:
             self.muon_optimizer.load_state_dict(state_dict["muon_optimizer"])
         self.step_count = state_dict.get("step_count", 0)

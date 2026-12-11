@@ -119,6 +119,7 @@ def get_kernel_telemetry() -> Dict[str, Any]:
         "fast_muon": ("Newton-Schulz Muon", "In-place polar decomposition"),
         "fast_gla": ("Chunked Gated Linear Attention", "Chunkwise linear attention"),
         "fast_lora": ("Dual-Rank LoRA GEMM", "Analytical low-rank autograd"),
+        "fast_engram_hash": ("Fused N-Gram Hash Engram Index & Lookup", "Triton atomic_cas/atomic_add / vectorized fallback"),
     }
 
     return {

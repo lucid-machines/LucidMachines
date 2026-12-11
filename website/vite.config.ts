@@ -1,16 +1,18 @@
-import { defineConfig, type HtmlTagDescriptor, type Plugin } from 'vite'
+import { defineConfig, loadEnv, type HtmlTagDescriptor, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import siteConfiguration from './.figma/make/site.json' with { type: 'json' }
+import { handleContactRequest } from './api/contact.ts'
 
 
 // Vite config — https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
   // .figma/make/deploy-preview passes `--mode development` for cached-preview builds.
   const emitSourcemaps = mode === 'development'
+  const env = loadEnv(mode, import.meta.dirname, '')
 
   return {
     base: process.env.FIGMA_PUBLIC_URL ? `${process.env.FIGMA_PUBLIC_URL}/` : '/',
@@ -19,8 +21,9 @@ export default defineConfig(({ mode }) => {
       minify: !emitSourcemaps,
     },
     plugins: [
-react(),
+      react(),
       tailwindcss(),
+      localContactApiPlugin(env),
       figmaSiteConfiguration(siteConfiguration),
       figmaErrorOverlayReplay(),
       figmaReactRefreshBoundaryFallback(),
@@ -447,6 +450,84 @@ function figmaLinkedPackageSourcemaps(): Plugin {
       })
       delete map.sourceRoot
       return { code: code.replace(sourceMappingUrl, ''), map }
+    },
+  }
+}
+
+/** Dev-only middleware exposing /api/contact locally using the same handler as Vercel. */
+function localContactApiPlugin(env: Record<string, string>): Plugin {
+  const MAX_BODY_BYTES = 32 * 1024
+
+  return {
+    name: 'local-contact-api',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use('/api/contact', (req, res, next) => {
+        const pathname = (req.url || '/').split('?')[0]
+        if (pathname !== '/' && pathname !== '') {
+          return next()
+        }
+
+        if (req.method !== 'POST') {
+          res.statusCode = 405
+          res.setHeader('Allow', 'POST')
+          res.setHeader('Content-Type', 'application/json; charset=utf-8')
+          res.setHeader('Cache-Control', 'no-store')
+          res.end(JSON.stringify({ error: 'Method not allowed' }))
+          return
+        }
+
+        const chunks: Buffer[] = []
+        let totalBytes = 0
+        let aborted = false
+
+        req.on('data', (chunk: Buffer) => {
+          if (aborted) return
+          totalBytes += chunk.length
+          if (totalBytes > MAX_BODY_BYTES) {
+            aborted = true
+            res.statusCode = 413
+            res.setHeader('Content-Type', 'application/json; charset=utf-8')
+            res.setHeader('Cache-Control', 'no-store')
+            res.end(JSON.stringify({ error: 'Request payload is too large.' }))
+            req.destroy()
+            return
+          }
+          chunks.push(chunk)
+        })
+
+        req.on('end', () => {
+          if (aborted) return
+          void (async () => {
+            const raw = Buffer.concat(chunks).toString('utf8')
+            let parsed: unknown
+            try {
+              parsed = raw ? JSON.parse(raw) : null
+            } catch {
+              res.statusCode = 400
+              res.setHeader('Content-Type', 'application/json; charset=utf-8')
+              res.setHeader('Cache-Control', 'no-store')
+              res.end(JSON.stringify({ error: 'Invalid JSON request body.' }))
+              return
+            }
+
+            const result = await handleContactRequest(parsed, {
+              env: { ...process.env, ...env },
+              clientIp: req.socket.remoteAddress || '',
+            })
+
+            res.statusCode = result.status
+            res.setHeader('Content-Type', 'application/json; charset=utf-8')
+            res.setHeader('Cache-Control', 'no-store')
+            if (result.headers) {
+              for (const [key, value] of Object.entries(result.headers)) {
+                res.setHeader(key, value)
+              }
+            }
+            res.end(JSON.stringify(result.body))
+          })()
+        })
+      })
     },
   }
 }

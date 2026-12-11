@@ -200,7 +200,107 @@ sys.stdout.write(json.dumps(result))
     def __init__(self, python_executable: str) -> None:
         self.python_executable = python_executable
 
+    def _call_in_process(self, op: str, service: str, username: str, password: str = "") -> str:
+        import ctypes
+        from ctypes import wintypes
+
+        ERROR_NOT_FOUND = 1168
+        CRED_TYPE_GENERIC = 1
+        CRED_PERSIST_LOCAL_MACHINE = 2
+
+        class CREDENTIALW(ctypes.Structure):
+            _fields_ = [
+                ("Flags", wintypes.DWORD),
+                ("Type", wintypes.DWORD),
+                ("TargetName", wintypes.LPWSTR),
+                ("Comment", wintypes.LPWSTR),
+                ("LastWritten", wintypes.FILETIME),
+                ("CredentialBlobSize", wintypes.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", wintypes.DWORD),
+                ("AttributeCount", wintypes.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", wintypes.LPWSTR),
+                ("UserName", wintypes.LPWSTR),
+            ]
+
+        advapi32 = ctypes.WinDLL("Advapi32.dll", use_last_error=True)
+        advapi32.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIALW), wintypes.DWORD]
+        advapi32.CredWriteW.restype = wintypes.BOOL
+        advapi32.CredReadW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.POINTER(CREDENTIALW)),
+        ]
+        advapi32.CredReadW.restype = wintypes.BOOL
+        advapi32.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+        advapi32.CredDeleteW.restype = wintypes.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+        advapi32.CredFree.restype = None
+
+        def _win_error() -> None:
+            code = ctypes.get_last_error()
+            raise OSError(code, ctypes.FormatError(code).strip())
+
+        target_name = f"{service}:{username}"
+        if op == "get":
+            credential = ctypes.POINTER(CREDENTIALW)()
+            if not advapi32.CredReadW(target_name, CRED_TYPE_GENERIC, 0, ctypes.byref(credential)):
+                code = ctypes.get_last_error()
+                if code == ERROR_NOT_FOUND:
+                    return ""
+                _win_error()
+            try:
+                blob = ctypes.string_at(
+                    credential.contents.CredentialBlob, credential.contents.CredentialBlobSize
+                )
+                return blob.decode("utf-8")
+            finally:
+                advapi32.CredFree(credential)
+        elif op == "set":
+            secret = password.encode("utf-8")
+            if len(secret) > 2560:
+                raise ValueError("Credential exceeds the Windows Credential Manager 2560-byte limit")
+            blob = ctypes.create_string_buffer(secret)
+            credential = CREDENTIALW(
+                Flags=0,
+                Type=CRED_TYPE_GENERIC,
+                TargetName=target_name,
+                Comment="LucidMachines Studio credential",
+                LastWritten=wintypes.FILETIME(),
+                CredentialBlobSize=len(secret),
+                CredentialBlob=ctypes.cast(blob, ctypes.POINTER(ctypes.c_ubyte)),
+                Persist=CRED_PERSIST_LOCAL_MACHINE,
+                AttributeCount=0,
+                Attributes=None,
+                TargetAlias=None,
+                UserName=username,
+            )
+            if not advapi32.CredWriteW(ctypes.byref(credential), 0):
+                _win_error()
+            return ""
+        elif op == "delete":
+            if not advapi32.CredDeleteW(target_name, CRED_TYPE_GENERIC, 0):
+                code = ctypes.get_last_error()
+                if code != ERROR_NOT_FOUND:
+                    _win_error()
+            return ""
+        raise ValueError("Unsupported credential operation")
+
     def _call(self, op: str, service: str, username: str, password: str = "") -> str:
+        if (
+            sys.platform == "win32"
+            and self.python_executable
+            and os.path.normcase(os.path.abspath(self.python_executable)) == os.path.normcase(os.path.abspath(sys.executable))
+        ):
+            try:
+                return self._call_in_process(op, service, username, password=password)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise RuntimeError(
+                    "Windows Credential Manager is unavailable to the LucidMachines Studio runtime. Run the Studio setup again to repair its secure-storage component."
+                ) from exc
+
         payload = json.dumps(
             {
                 "op": op,
