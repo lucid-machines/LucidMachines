@@ -121,6 +121,7 @@ if [ ! -f "$V4_CHAT_FINAL" ]; then
         --eval_every 150 \
         --batch_size 1 \
         --grad_accum 4 \
+        --save_every 50 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
