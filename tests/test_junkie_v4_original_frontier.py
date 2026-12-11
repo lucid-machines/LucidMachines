@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import tempfile
 import unittest
 from pathlib import Path
@@ -139,6 +140,10 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
             out = model(inp, memory=loaded_mem, enable_calm_logit_fusion=True, return_dict=True)
             self.assertEqual(tuple(out.logits.shape), (1, 8, 256))
             self.assertGreater(out.episodic_slots_used, 0)
+
+            # Windows cannot delete memmap-backed files while handles are open.
+            del out, model, loaded_mem, idx, mem
+            gc.collect()
 
     def test_variable_suffix_memory_longest_match_and_domain_router(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

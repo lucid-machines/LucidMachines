@@ -61,37 +61,54 @@ if [ ! -f "$V3_CKPT" ]; then
     exit 1
 fi
 
-# Stage 14a: Build NVMeDenseSemanticIndex + VariableSuffixMemory from original shards
+# Stage 14a: Build NVMeDenseSemanticIndex (500K original passages) + VariableSuffixMemory
 CURRENT_STAGE="stage_14a_semantic_memory_pack"
 if [ ! -f "${V3_MEM}/semantic_index/index_meta.json" ]; then
-    log "Stage 14a: Building NVMe Dense Semantic Index + Variable Suffix Memory into ${V3_MEM}"
-    write_status "$CURRENT_STAGE" "running" "Building NVMeDenseSemanticIndex + VariableSuffixMemory from data/junkie_v2_shards"
+    log "Stage 14a: Building 500K-passage NVMe Dense Semantic Index + Variable Suffix Memory into ${V3_MEM}"
+    write_status "$CURRENT_STAGE" "running" "Building 500K-passage NVMeDenseSemanticIndex + VariableSuffixMemory (full_original_stack)"
     python3 -u scripts/build_semantic_memory_pack.py \
         --checkpoint "$V3_CKPT" \
         --memory_dir "$V3_MEM" \
         --tokenizer_path triune_tokenizer.json \
+        --preset full_original_stack \
         --shards_dir data/junkie_v2_shards \
-        --max_passages 50000 \
+        --target_passages 500000 \
         --window_tokens 128 \
-        --num_clusters 256 \
+        --batch_size 512 \
+        --num_clusters 1024 \
+        --suffix_max_passages 25000 \
         --nvfp4 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 14b (1/2): Build 100% Human-Authored + Programmatic Multi-Turn Chat & Instruction Corpus
+# Stage 14b (1/2): Build 100K+ 100% Human-Authored + Programmatic Multi-Turn Chat & Instruction Corpus
 CURRENT_STAGE="stage_14b_chat_sft"
-if [ ! -f "$CHAT_JSONL" ]; then
-    log "Stage 14b (1/2): Building human-authored multi-turn chat & instruction corpus -> ${CHAT_JSONL}"
-    write_status "$CURRENT_STAGE" "running" "Building human-authored chat & instruction corpus (zero LLM distillation)"
+CHAT_COUNT="$(python3 -c 'import json, pathlib; p=pathlib.Path("data/junkie_v4_chat/chat_manifest.json"); print(json.loads(p.read_text()).get("total_conversations", 0) if p.is_file() else 0)')"
+if [ ! -f "$CHAT_JSONL" ] || [ "$CHAT_COUNT" -lt 50000 ]; then
+    log "Stage 14b (1/2): Building 100K+ human-authored multi-turn chat & instruction corpus -> ${CHAT_JSONL} (existing=${CHAT_COUNT})"
+    write_status "$CURRENT_STAGE" "running" "Building 100K+ human-authored chat & instruction corpus (zero LLM distillation)"
     CUDA_VISIBLE_DEVICES='' python3 -u scripts/build_human_chat_sft.py 2>&1 | tee -a "$LOG_FILE"
 fi
 
 # Stage 14b (2/2): Multi-Turn Assistant-Only Chat & Instruction SFT
-if [ ! -f "${V4_CHAT_DIR}/junkie_v4_chat_best.pt" ]; then
+V4_CHAT_FINAL="${V4_CHAT_DIR}/junkie_v4_chat_final.pt"
+V4_CHAT_LATEST="${V4_CHAT_DIR}/junkie_v4_chat_latest.pt"
+V4_CHAT_BEST="${V4_CHAT_DIR}/junkie_v4_chat_best.pt"
+if [ ! -f "$V4_CHAT_FINAL" ]; then
+    if [ -f "$V4_CHAT_LATEST" ]; then
+        SFT_SOURCE_ARGS=(--resume_from "$V4_CHAT_LATEST")
+        SFT_SOURCE_DETAIL="resuming SFT from latest full-state checkpoint"
+    elif [ -f "$V4_CHAT_BEST" ]; then
+        SFT_SOURCE_ARGS=(--warm_start_from "$V4_CHAT_BEST")
+        SFT_SOURCE_DETAIL="warm-starting SFT from model-only best checkpoint with a fresh optimizer"
+    else
+        SFT_SOURCE_ARGS=(--checkpoint "$V3_CKPT")
+        SFT_SOURCE_DETAIL="starting SFT from the V3 checkpoint"
+    fi
     log "Stage 14b (2/2): Training multi-turn Assistant-Only Chat & Instruction SFT -> ${V4_CHAT_DIR}"
-    write_status "$CURRENT_STAGE" "running" "Multi-turn assistant-only Chat & Instruction SFT (400 steps)"
+    write_status "$CURRENT_STAGE" "running" "Multi-turn assistant-only Chat & Instruction SFT; ${SFT_SOURCE_DETAIL} (600 total steps)"
     python3 -u scripts/train_junkie_v4_chat_sft.py \
-        --checkpoint "$V3_CKPT" \
+        "${SFT_SOURCE_ARGS[@]}" \
         --output_dir "$V4_CHAT_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --chat_jsonl "$CHAT_JSONL" \
@@ -100,10 +117,10 @@ if [ ! -f "${V4_CHAT_DIR}/junkie_v4_chat_best.pt" ]; then
         --memory_dir "$V3_MEM" \
         --cartridge_bank "$V3_BANK" \
         --calm_logit_fusion \
-        --steps 400 \
-        --eval_every 100 \
-        --batch_size 2 \
-        --grad_accum 2 \
+        --steps 600 \
+        --eval_every 150 \
+        --batch_size 1 \
+        --grad_accum 4 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi

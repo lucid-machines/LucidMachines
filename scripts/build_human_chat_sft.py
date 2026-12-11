@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a 100% human-authored + programmatic multi-turn chat & instruction SFT corpus (zero LLM distillation)."""
+"""Build a large-scale 100% human-authored + programmatic multi-turn chat & instruction SFT corpus."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _load_dotenv_hf_token() -> None:
                 break
 
 
-def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> list[dict[str, Any]]:
+def generate_programmatic_chat_dialogues(n: int = 8000, *, seed: int = 42) -> list[dict[str, Any]]:
     """Build deterministic original multi-turn dialogues covering identity, memory recall, constraints, and TIR math."""
     rng = random.Random(int(seed))
     names = ["Aarav", "Maya", "Liam", "Sofia", "Kenji", "Nadia", "Elena", "Tariq"]
@@ -49,7 +49,6 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
     for idx in range(max(0, int(n))):
         kind = idx % 5
         if kind == 0:
-            # Multi-turn working memory recall
             name = names[idx % len(names)]
             proj = projects[(idx // len(names)) % len(projects)]
             pin = rng.randint(100, 999)
@@ -60,7 +59,6 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
                 {"role": "assistant", "content": f"You told me the project codename is {proj} and the batch code is {pin}."},
             ]
         elif kind == 1:
-            # Strict formatting constraints (exact bullet count or JSON schema)
             topic = topics[idx % len(topics)]
             if (idx // 5) % 2 == 0:
                 msgs = [
@@ -81,7 +79,6 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
                     {"role": "assistant", "content": json.dumps({"topic": topic, "id": code_id})},
                 ]
         elif kind == 2:
-            # Conversational arithmetic + <calc> tool use
             item = items[idx % len(items)]
             count = rng.randint(4, 25)
             price = rng.randint(6, 40)
@@ -93,7 +90,6 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
                 {"role": "assistant", "content": f"<calc>{total} - 2 * {price}</calc>\n<result>{total - 2 * price}</result>\nWith 2 free, the updated total is ${total - 2 * price}."},
             ]
         elif kind == 3:
-            # Greetings & honest identity
             msgs = [
                 {"role": "user", "content": rng.choice(["hey", "hello!", "who are you?", "can you help me?"])},
                 {"role": "assistant", "content": "Hello! I'm Junkie, built on Lucid Machines. How can I help you today?"},
@@ -101,7 +97,6 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
                 {"role": "assistant", "content": "No, I do not have access to information you have not provided in this conversation or memory store."},
             ]
         else:
-            # Single-word / strict negation instruction following
             a, b = rng.randint(10, 50), rng.randint(51, 99)
             msgs = [
                 {"role": "user", "content": f"Compare {a} and {b}. Reply with ONLY the larger integer and nothing else."},
@@ -112,10 +107,10 @@ def generate_programmatic_chat_dialogues(n: int = 2000, *, seed: int = 42) -> li
     return rows
 
 
-def _collect_oasst1_threads(limit: int, seed: int) -> list[dict[str, Any]]:
+def _collect_oasst_threads(dataset_name: str, limit: int, seed: int) -> list[dict[str, Any]]:
     from datasets import load_dataset
 
-    ds = load_dataset("OpenAssistant/oasst1", split="train")
+    ds = load_dataset(dataset_name, split="train")
     by_id: dict[str, dict[str, Any]] = {}
     children: dict[str, list[str]] = defaultdict(list)
 
@@ -136,7 +131,6 @@ def _collect_oasst1_threads(limit: int, seed: int) -> list[dict[str, Any]]:
         if pid:
             children[pid].append(mid)
 
-    # Walk top-ranked path from each English root to build clean alternating conversations
     roots = [mid for mid, m in by_id.items() if not m["parent_id"] and m["role"] == "user"]
     threads: list[dict[str, Any]] = []
     for root_id in roots:
@@ -159,7 +153,7 @@ def _collect_oasst1_threads(limit: int, seed: int) -> list[dict[str, Any]]:
         while msgs and msgs[-1]["role"] != "assistant":
             msgs.pop()
         if len(msgs) >= 2:
-            threads.append({"source": "OpenAssistant/oasst1", "split": "train", "messages": msgs})
+            threads.append({"source": dataset_name, "split": "train", "messages": msgs})
 
     rng = random.Random(int(seed))
     if len(threads) > limit:
@@ -240,13 +234,96 @@ def _collect_squad_v2_train(limit: int, seed: int) -> list[dict[str, Any]]:
     return ans_items[:n_ans] + unans_items[:n_unans]
 
 
+def _collect_sciq_train(limit: int, seed: int) -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    ds = load_dataset("allenai/sciq", split="train")
+    items: list[dict[str, Any]] = []
+    for row in ds:
+        q = str(row.get("question") or "").strip()
+        ans = str(row.get("correct_answer") or "").strip()
+        sup = str(row.get("support") or "").strip()
+        if not q or not ans:
+            continue
+        resp = f"{ans}. {sup}" if sup else ans
+        items.append(
+            {
+                "source": "allenai/sciq",
+                "split": "train",
+                "messages": [
+                    {"role": "user", "content": f"Explain briefly and answer accurately: {q}"},
+                    {"role": "assistant", "content": resp},
+                ],
+            }
+        )
+    rng = random.Random(int(seed))
+    if len(items) > limit:
+        rng.shuffle(items)
+        items = items[:limit]
+    return items
+
+
+def _collect_trivia_qa_train(limit: int, seed: int) -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    ds = load_dataset("mandarjoshi/trivia_qa", "rc.nocontext", split="train", streaming=True)
+    items: list[dict[str, Any]] = []
+    for row in ds:
+        if len(items) >= limit:
+            break
+        q = str(row.get("question") or "").strip()
+        ans = str((row.get("answer") or {}).get("value") or "").strip()
+        if not q or not ans:
+            continue
+        items.append(
+            {
+                "source": "mandarjoshi/trivia_qa",
+                "split": "train",
+                "messages": [
+                    {"role": "user", "content": q},
+                    {"role": "assistant", "content": ans},
+                ],
+            }
+        )
+    return items
+
+
+def _collect_cnn_dailymail_train(limit: int, seed: int) -> list[dict[str, Any]]:
+    from datasets import load_dataset
+
+    ds = load_dataset("abisee/cnn_dailymail", "3.0.0", split="train", streaming=True)
+    items: list[dict[str, Any]] = []
+    for row in ds:
+        if len(items) >= limit:
+            break
+        art = str(row.get("article") or "").strip()[:1400]
+        hl = str(row.get("highlights") or "").strip()
+        if not art or not hl:
+            continue
+        items.append(
+            {
+                "source": "abisee/cnn_dailymail",
+                "split": "train",
+                "messages": [
+                    {"role": "user", "content": f"Summarize the key points of this article concisely:\n\n{art}"},
+                    {"role": "assistant", "content": hl},
+                ],
+            }
+        )
+    return items
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build 100% human-authored multi-turn chat & instruction JSONL.")
+    parser = argparse.ArgumentParser(description="Build 100K+ 100% human-authored multi-turn chat & instruction JSONL.")
     parser.add_argument("--output_dir", type=Path, default=Path("data/junkie_v4_chat"))
-    parser.add_argument("--oasst_limit", type=int, default=12000)
+    parser.add_argument("--oasst1_limit", type=int, default=12000)
+    parser.add_argument("--oasst2_limit", type=int, default=12000)
     parser.add_argument("--dolly_limit", type=int, default=15000)
-    parser.add_argument("--squad_limit", type=int, default=4000)
-    parser.add_argument("--programmatic_limit", type=int, default=2000)
+    parser.add_argument("--squad_limit", type=int, default=35000)
+    parser.add_argument("--sciq_limit", type=int, default=12000)
+    parser.add_argument("--trivia_limit", type=int, default=25000)
+    parser.add_argument("--cnn_limit", type=int, default=12000)
+    parser.add_argument("--programmatic_limit", type=int, default=8000)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -258,9 +335,13 @@ def main() -> None:
     source_counts: dict[str, int] = {}
 
     for label, fn in (
-        ("OpenAssistant/oasst1", lambda: _collect_oasst1_threads(int(args.oasst_limit), int(args.seed))),
+        ("OpenAssistant/oasst1", lambda: _collect_oasst_threads("OpenAssistant/oasst1", int(args.oasst1_limit), int(args.seed))),
+        ("OpenAssistant/oasst2", lambda: _collect_oasst_threads("OpenAssistant/oasst2", int(args.oasst2_limit), int(args.seed))),
         ("databricks/databricks-dolly-15k", lambda: _collect_dolly_15k(int(args.dolly_limit), int(args.seed))),
         ("rajpurkar/squad_v2", lambda: _collect_squad_v2_train(int(args.squad_limit), int(args.seed))),
+        ("allenai/sciq", lambda: _collect_sciq_train(int(args.sciq_limit), int(args.seed))),
+        ("mandarjoshi/trivia_qa", lambda: _collect_trivia_qa_train(int(args.trivia_limit), int(args.seed))),
+        ("abisee/cnn_dailymail", lambda: _collect_cnn_dailymail_train(int(args.cnn_limit), int(args.seed))),
         ("lucid_programmatic_chat", lambda: generate_programmatic_chat_dialogues(int(args.programmatic_limit), seed=int(args.seed))),
     ):
         try:
@@ -272,7 +353,6 @@ def main() -> None:
             source_counts[label] = 0
             print(f"[HumanChatBuild] WARN {label} skipped: {exc}", flush=True)
 
-    # Deduplicate by conversation hash and shuffle deterministically
     seen: set[str] = set()
     deduped: list[dict[str, Any]] = []
     for r in all_rows:

@@ -45,7 +45,12 @@ tokenized_data.pt
 data/*large*.jsonl
 data/*.bin
 data/junkie_v2_shards/
+data/junkie_v2_sft/
+data/junkie_v4_chat/
 memory_packs/
+
+# Generated release bundles (weights stay local; source lives in scripts/)
+release/
 
 # LaTeX intermediates
 *.aux

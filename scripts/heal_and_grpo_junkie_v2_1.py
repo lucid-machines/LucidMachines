@@ -262,6 +262,29 @@ def _pack_frozen_experts_nvfp4(
     return packed_experts, frozen_params
 
 
+def _configure_trainable_params(
+    model: JunkieV2Transformer,
+    *,
+    max_plastic_experts: int = 8,
+    freeze_embeddings: bool = True,
+) -> None:
+    """Freeze excess plastic experts and optionally freeze token embeddings and the output head."""
+    if freeze_embeddings:
+        model.token_embed.weight.requires_grad_(False)
+        model.final_head.weight.requires_grad_(False)
+
+    for blk in model.loop_core:
+        ffn = getattr(blk, "ffn", None)
+        if not isinstance(ffn, MoE_FFN):
+            continue
+        n_plastic = int(ffn.num_plastic_experts)
+        keep_plastic = n_plastic if max_plastic_experts < 0 else min(n_plastic, max(0, int(max_plastic_experts)))
+        first_trainable = int(ffn.num_experts) - keep_plastic
+        for idx in range(int(ffn.num_logic_experts), int(ffn.num_experts)):
+            for param in ffn.experts[idx].parameters():
+                param.requires_grad_(idx >= first_trainable)
+
+
 @torch.no_grad()
 def _evaluate_val_loss(
     model: JunkieV2Transformer,

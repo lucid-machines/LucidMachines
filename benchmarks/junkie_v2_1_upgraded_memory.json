@@ -1,0 +1,157 @@
+{
+  "hardware": {
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python_version": "3.12.3",
+    "pytorch_version": "2.14.0+cu130",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "gpu_count": 1,
+    "total_vram_gb": 7.93,
+    "compute_capability": "12.0",
+    "cuda_version": "13.0",
+    "driver_version": "621.14",
+    "gpu_temp_c": 63.0,
+    "gpu_power_watts": 35.29,
+    "gpu_sm_clock_mhz": 2700.0
+  },
+  "checkpoint": "checkpoints/junkie_v2_1_upgraded/healed_best.pt",
+  "model_meta": {
+    "architecture": "JunkieV2Transformer",
+    "preset": null,
+    "step": null,
+    "nvfp4": true
+  },
+  "lm_eval": null,
+  "tasks": [
+    "arc_easy",
+    "arc_challenge",
+    "piqa",
+    "hellaswag",
+    "boolq",
+    "winogrande",
+    "mmlu",
+    "gsm8k"
+  ],
+  "modes": {
+    "loops_2": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3,
+          "acc_norm": 0.18
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.2467,
+          "acc_norm": 0.2733
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5333,
+          "acc_norm": 0.5133
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.3067,
+          "acc_norm": 0.3067
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.34,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.5333,
+          "acc_norm": 0.4933
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.1733,
+          "acc_norm": 0.2267
+        },
+        "gsm8k": {
+          "samples": 150,
+          "acc": 0.0,
+          "acc_norm": 0.0,
+          "task_type": "generative"
+        }
+      },
+      "macro_acc": 0.3042,
+      "macro_acc_norm": 0.33,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 1.0,
+        "cortex": 0.0
+      },
+      "avg_layers": 9.0,
+      "avg_loops": 2.0,
+      "theoretical_flop_savings_pct": 35.71,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 1179.853
+    },
+    "adaptive_calm": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.2867,
+          "acc_norm": 0.1533
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.2333,
+          "acc_norm": 0.2867
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5267,
+          "acc_norm": 0.54
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.3,
+          "acc_norm": 0.3
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.3533,
+          "acc_norm": 0.6067
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.4867,
+          "acc_norm": 0.48
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.18,
+          "acc_norm": 0.2067
+        },
+        "gsm8k": {
+          "samples": 150,
+          "acc": 0.0,
+          "acc_norm": 0.0,
+          "task_type": "generative"
+        }
+      },
+      "macro_acc": 0.2958,
+      "macro_acc_norm": 0.3217,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 0.0,
+        "cortex": 1.0
+      },
+      "avg_layers": 14.0,
+      "avg_loops": 4.0,
+      "theoretical_flop_savings_pct": 0.0,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 2223.236
+    }
+  },
+  "calm_tau": 0.2,
+  "calm_entropy_beta": 0.25,
+  "calm_calib_entropy": 3.5,
+  "memory_enabled": true
+}

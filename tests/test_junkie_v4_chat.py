@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import random
+import tempfile
 import unittest
+from pathlib import Path
 
 import torch
 
@@ -16,7 +19,15 @@ from lucid_machines.data.chat_format import (
     format_conversation,
     strip_stop_sequences,
 )
+from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from scripts.build_human_chat_sft import generate_programmatic_chat_dialogues
+from scripts.train_junkie_v4_chat_sft import (
+    _make_resume_checkpoint,
+    _restore_resume_state,
+    _save_resume_checkpoint,
+    _validate_resume_run_config,
+    _warm_start_metadata,
+)
 
 
 class _ByteTokenizer:
@@ -63,6 +74,139 @@ class _ScriptedChatModel(torch.nn.Module):
 
 
 class TestJunkieV4Chat(unittest.TestCase):
+    def test_resume_allows_only_fixed_or_extended_total_steps(self) -> None:
+        saved = {"steps": 600, "lr": 6.0e-5, "batch_size": 2}
+        _validate_resume_run_config(saved, dict(saved))
+        _validate_resume_run_config(saved, {**saved, "steps": 650})
+        with self.assertRaisesRegex(ValueError, "cannot reduce saved total"):
+            _validate_resume_run_config(saved, {**saved, "steps": 599})
+        with self.assertRaisesRegex(ValueError, "lr"):
+            _validate_resume_run_config(saved, {**saved, "steps": 650, "lr": 1.0e-4})
+
+    def test_model_only_best_checkpoint_warm_starts_fresh_optimizer_at_next_step(self) -> None:
+        best_path = Path("junkie_v4_chat_best.pt")
+        checkpoint = {
+            "model_state_dict": {},
+            "stage": "junkie_v4_chat_sft",
+            "step": 150,
+            "val_loss": 0.42,
+        }
+        start_step, best_val, best_step, best_checkpoint_path = _warm_start_metadata(
+            checkpoint,
+            total_steps=600,
+            best_checkpoint_path=best_path,
+        )
+        self.assertEqual((start_step, best_val, best_step, best_checkpoint_path), (151, 0.42, 150, best_path))
+        checkpoint["optimizer_state_dict"] = {}
+        with self.assertRaisesRegex(ValueError, "--resume_from"):
+            _warm_start_metadata(
+                checkpoint,
+                total_steps=600,
+                best_checkpoint_path=best_path,
+            )
+
+    def test_model_only_checkpoint_is_not_resumable(self) -> None:
+        with self.assertRaisesRegex(ValueError, "model-only checkpoint"):
+            _restore_resume_state(
+                {"stage": "junkie_v4_chat_sft", "model_state_dict": {}, "step": 150, "val_loss": 0.4},
+                torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.1),
+                expected_run_config={},
+                expected_model_config={},
+                device=torch.device("cpu"),
+            )
+
+    def test_latest_checkpoint_resume_is_deterministic_on_cpu(self) -> None:
+        def run_steps(model: torch.nn.Module, optimizer: torch.optim.Optimizer, first: int, last: int) -> None:
+            for _ in range(first, last + 1):
+                optimizer.zero_grad()
+                inputs = torch.randn(4, 3) + random.random()
+                targets = torch.randint(0, 2, (4,))
+                loss = torch.nn.functional.cross_entropy(model(inputs), targets)
+                loss.backward()
+                optimizer.step()
+
+        def setup() -> tuple[torch.nn.Module, torch.optim.Optimizer]:
+            model = torch.nn.Linear(3, 2)
+            optimizer = CentroidSteerOptimizer(
+                list(model.parameters()),
+                lr=0.01,
+                weight_decay=0.01,
+                use_muon=True,
+                use_triangular_core=True,
+                surprise_orth_blend=True,
+                use_8bit_base=False,
+            )
+            self.assertIsNotNone(optimizer.muon_optimizer)
+            self.assertIsNotNone(optimizer.base_optimizer)
+            return model, optimizer
+
+        random.seed(13)
+        torch.manual_seed(13)
+        expected_model, expected_optimizer = setup()
+        run_steps(expected_model, expected_optimizer, 1, 4)
+        expected_model_state = {key: value.clone() for key, value in expected_model.state_dict().items()}
+        expected_optimizer_state = expected_optimizer.state_dict()
+        expected_next_python = random.random()
+        expected_next_torch = torch.rand(3)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            random.seed(13)
+            torch.manual_seed(13)
+            interrupted_model, interrupted_optimizer = setup()
+            run_steps(interrupted_model, interrupted_optimizer, 1, 2)
+            checkpoint_path = Path(temp_dir) / "latest.pt"
+            payload = _make_resume_checkpoint(
+                interrupted_model,
+                interrupted_optimizer,
+                model_config={},
+                completed_step=2,
+                best_val=0.5,
+                best_step=1,
+                best_checkpoint_path=Path(temp_dir) / "best.pt",
+                history=[{"step": 1.0, "loss": 0.5, "val_loss": 0.5}],
+                run_config={"seed": 13},
+                device=torch.device("cpu"),
+            )
+            _save_resume_checkpoint(payload, checkpoint_path)
+
+            resumed_model, resumed_optimizer = setup()
+            resumed = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+            resumed_model.load_state_dict(resumed["model_state_dict"], strict=True)
+            completed_step, best_val, best_step, history, _ = _restore_resume_state(
+                resumed,
+                resumed_optimizer,
+                expected_run_config={"seed": 13},
+                expected_model_config={},
+                device=torch.device("cpu"),
+            )
+            self.assertEqual((completed_step, best_val, best_step), (2, 0.5, 1))
+            self.assertEqual(len(history), 1)
+            run_steps(resumed_model, resumed_optimizer, completed_step + 1, 4)
+            actual_next_python = random.random()
+            actual_next_torch = torch.rand(3)
+
+        for key, value in expected_model_state.items():
+            self.assertTrue(torch.equal(value, resumed_model.state_dict()[key]), key)
+        self.assertEqual(expected_optimizer.step_count, resumed_optimizer.step_count)
+
+        def assert_nested_equal(expected, actual, path: str = "optimizer_state") -> None:
+            if torch.is_tensor(expected):
+                self.assertTrue(torch.equal(expected, actual), path)
+            elif isinstance(expected, dict):
+                self.assertEqual(expected.keys(), actual.keys(), path)
+                for key in expected:
+                    assert_nested_equal(expected[key], actual[key], f"{path}.{key}")
+            elif isinstance(expected, (list, tuple)):
+                self.assertEqual(len(expected), len(actual), path)
+                for index, (exp_item, actual_item) in enumerate(zip(expected, actual)):
+                    assert_nested_equal(exp_item, actual_item, f"{path}[{index}]")
+            else:
+                self.assertEqual(expected, actual, path)
+
+        assert_nested_equal(expected_optimizer_state, resumed_optimizer.state_dict())
+        self.assertEqual(expected_next_python, actual_next_python)
+        self.assertTrue(torch.equal(expected_next_torch, actual_next_torch))
+
     def test_format_and_assistant_only_loss_masking(self) -> None:
         tok = _ByteTokenizer()
         msgs = [
