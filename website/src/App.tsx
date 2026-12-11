@@ -843,6 +843,7 @@ export default function App() {
               <div className="model-art-mat">
                 <img
                   src="/dream-mind.webp"
+                  loading="lazy"
                   decoding="async"
                   width="1024"
                   height="1280"
@@ -1447,7 +1448,7 @@ export default function App() {
           <div className="company-layout">
             <div className="company-art" aria-hidden="true" data-reveal="">
               <div className="company-portal" data-parallax="0.05" data-tilt="">
-                <img src="/dream-sky.webp" width="1536" height="864" alt="" decoding="async" />
+                <img src="/dream-sky.webp" width="1536" height="864" alt="" loading="lazy" decoding="async" />
               </div>
               <Symbol className="company-symbol" />
               <span>Independent by nature.</span>
