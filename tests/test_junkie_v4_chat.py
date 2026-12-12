@@ -22,6 +22,9 @@ from lucid_machines.data.chat_format import (
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from scripts.build_human_chat_sft import generate_programmatic_chat_dialogues
 from scripts.train_junkie_v4_chat_sft import (
+    _BalancedChatSampler,
+    _filter_reasoning_for_chat,
+    _load_chat_conversations_with_sources,
     _make_resume_checkpoint,
     _restore_resume_state,
     _save_resume_checkpoint,
@@ -270,6 +273,49 @@ class TestJunkieV4Chat(unittest.TestCase):
         self.assertEqual(r2["turns"], 2)
         # Second turn prompt retains first turn's multi-turn history
         self.assertIn("DeltaCore", model.seen_prompts[1])
+
+    def test_balanced_chat_sampler_and_reasoning_filter(self) -> None:
+        import json
+
+        rows = [
+            {"source": "OpenAssistant/oasst1", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello there"}]},
+            {"source": "OpenAssistant/oasst2", "messages": [{"role": "user", "content": "help"}, {"role": "assistant", "content": "sure thing"}]},
+            {"source": "databricks/databricks-dolly-15k", "messages": [{"role": "user", "content": "explain"}, {"role": "assistant", "content": "details"}]},
+            {"source": "lucid_programmatic_chat", "messages": [{"role": "user", "content": "calc"}, {"role": "assistant", "content": "42"}]},
+            {"source": "rajpurkar/squad_v2", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "fact"}]},
+            {"source": "rajpurkar/squad_v2", "messages": [{"role": "user", "content": "q2"}, {"role": "assistant", "content": "I cannot answer that based on the provided context."}]},
+            {"source": "mandarjoshi/trivia_qa", "messages": [{"role": "user", "content": "t"}, {"role": "assistant", "content": "ans"}]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "chat.jsonl"
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            tagged = _load_chat_conversations_with_sources(p)
+
+        srcs = [s for s, _ in tagged]
+        self.assertIn("rajpurkar/squad_v2_unanswerable", srcs)
+        self.assertIn("rajpurkar/squad_v2", srcs)
+
+        sampler = _BalancedChatSampler(tagged)
+        summary = sampler.summary()
+        unans_prob = summary["rajpurkar/squad_v2_unanswerable"]["prob"]
+        conv_prob = (
+            summary["OpenAssistant/oasst1"]["prob"]
+            + summary["OpenAssistant/oasst2"]["prob"]
+            + summary["databricks/databricks-dolly-15k"]["prob"]
+            + summary["lucid_programmatic_chat"]["prob"]
+        )
+        self.assertLessEqual(unans_prob, 0.03)
+        self.assertGreaterEqual(conv_prob, 0.80)
+
+        filtered = _filter_reasoning_for_chat(
+            [
+                [{"role": "user", "content": "Is the sky blue?"}, {"role": "assistant", "content": "Yes"}],
+                [{"role": "user", "content": "Is 2 > 5?"}, {"role": "assistant", "content": "No"}],
+                [{"role": "user", "content": "Add 12 + 30"}, {"role": "assistant", "content": "12 + 30 = 42. #### 42"}],
+            ]
+        )
+        self.assertEqual(len(filtered), 1)
+        self.assertIn("#### 42", filtered[0][1]["content"])
 
 
 if __name__ == "__main__":

@@ -102,32 +102,37 @@ V4_CHAT_FINAL="${V4_CHAT_DIR}/junkie_v4_chat_final.pt"
 V4_CHAT_LATEST="${V4_CHAT_DIR}/junkie_v4_chat_latest.pt"
 V4_CHAT_BEST="${V4_CHAT_DIR}/junkie_v4_chat_best.pt"
 if [ ! -f "$V4_CHAT_FINAL" ]; then
+    EXTRA_SFT_ARGS=()
     if [ -f "$V4_CHAT_LATEST" ]; then
         SFT_SOURCE_ARGS=(--resume_from "$V4_CHAT_LATEST")
         SFT_SOURCE_DETAIL="resuming SFT from latest full-state checkpoint"
     elif [ -f "$V4_CHAT_BEST" ]; then
         SFT_SOURCE_ARGS=(--warm_start_from "$V4_CHAT_BEST")
-        SFT_SOURCE_DETAIL="warm-starting SFT from model-only best checkpoint with a fresh optimizer"
+        EXTRA_SFT_ARGS=(--reset_best_val_on_warm_start)
+        SFT_SOURCE_DETAIL="warm-starting balanced SFT from model-only best checkpoint with a fresh optimizer"
     else
         SFT_SOURCE_ARGS=(--checkpoint "$V3_CKPT")
-        SFT_SOURCE_DETAIL="starting SFT from the V3 checkpoint"
+        SFT_SOURCE_DETAIL="starting balanced SFT from the V3 checkpoint"
     fi
     log "Stage 14b (2/2): Training multi-turn Assistant-Only Chat & Instruction SFT -> ${V4_CHAT_DIR}"
-    write_status "$CURRENT_STAGE" "running" "Multi-turn assistant-only Chat & Instruction SFT; ${SFT_SOURCE_DETAIL} (600 total steps)"
+    write_status "$CURRENT_STAGE" "running" "Multi-turn assistant-only Chat & Instruction SFT; ${SFT_SOURCE_DETAIL} (950 total steps)"
     python3 -u scripts/train_junkie_v4_chat_sft.py \
         "${SFT_SOURCE_ARGS[@]}" \
+        "${EXTRA_SFT_ARGS[@]}" \
         --output_dir "$V4_CHAT_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --chat_jsonl "$CHAT_JSONL" \
         --reasoning_jsonl "$SFT_JSONL" \
-        --reasoning_ratio 0.25 \
+        --reasoning_ratio 0.10 \
+        --balanced_sampling \
+        --disable_nvme_sync_in_train \
         --memory_dir "$V3_MEM" \
         --cartridge_bank "$V3_BANK" \
         --calm_logit_fusion \
-        --steps 600 \
-        --eval_every 150 \
-        --batch_size 1 \
-        --grad_accum 4 \
+        --steps 950 \
+        --eval_every 100 \
+        --batch_size 2 \
+        --grad_accum 2 \
         --save_every 50 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
@@ -158,6 +163,7 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --memory_dir "$V3_MEM" \
         --cartridge_bank "$V3_BANK" \
         --calm_logit_fusion \
+        --disable_nvme_sync_in_train \
         --gsm8k_train_jsonl "$SFT_JSONL" \
         --steps 200 \
         --group_size 4 \

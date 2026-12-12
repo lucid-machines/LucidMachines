@@ -93,6 +93,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use_8bit_base", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -175,6 +176,10 @@ def main() -> dict[str, Any]:
         if args.memory_dir is not None and (Path(args.memory_dir) / "memory_meta.json").is_file()
         else None
     )
+    if engram_mem is not None and args.disable_nvme_sync_in_train:
+        engram_mem.semantic_index = None
+        engram_mem.suffix_memory = None
+        print("[Junkie v4 RLVR] Disabled NVMe semantic/suffix CPU-sync during training (WDDM guard)", flush=True)
     cart_bank = (
         DeltaNetCartridgeBank.load(args.cartridge_bank)
         if args.cartridge_bank is not None and (Path(args.cartridge_bank) / "bank_meta.json").is_file()

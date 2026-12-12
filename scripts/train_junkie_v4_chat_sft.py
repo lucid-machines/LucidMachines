@@ -43,6 +43,20 @@ from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
 from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
 
+_SQUAD_UNANSWERABLE_ANS = "I cannot answer that based on the provided context."
+
+_DEFAULT_CHAT_SOURCE_WEIGHTS: dict[str, float] = {
+    "OpenAssistant/oasst1": 0.22,
+    "OpenAssistant/oasst2": 0.23,
+    "databricks/databricks-dolly-15k": 0.25,
+    "lucid_programmatic_chat": 0.15,
+    "allenai/sciq": 0.04,
+    "abisee/cnn_dailymail": 0.04,
+    "rajpurkar/squad_v2": 0.025,
+    "rajpurkar/squad_v2_unanswerable": 0.015,
+    "mandarjoshi/trivia_qa": 0.03,
+}
+
 
 def _load_chat_conversations(chat_jsonl: Path, *, max_rows: int = 0) -> list[list[dict[str, str]]]:
     convs: list[list[dict[str, str]]] = []
@@ -58,6 +72,77 @@ def _load_chat_conversations(chat_jsonl: Path, *, max_rows: int = 0) -> list[lis
             if max_rows > 0 and len(convs) >= max_rows:
                 break
     return convs
+
+
+def _load_chat_conversations_with_sources(
+    chat_jsonl: Path, *, max_rows: int = 0
+) -> list[tuple[str, list[dict[str, str]]]]:
+    tagged: list[tuple[str, list[dict[str, str]]]] = []
+    with Path(chat_jsonl).open(encoding="utf-8") as fp:
+        for line in fp:
+            raw = line.strip()
+            if not raw:
+                continue
+            obj = json.loads(raw)
+            msgs = obj.get("messages")
+            if not (isinstance(msgs, list) and len(msgs) >= 2):
+                continue
+            clean_msgs = [{"role": str(m["role"]), "content": str(m["content"])} for m in msgs]
+            src = str(obj.get("source") or "unknown").strip() or "unknown"
+            if src == "rajpurkar/squad_v2":
+                last_asst = next(
+                    (m["content"].strip() for m in reversed(clean_msgs) if m["role"].strip().lower() == "assistant"),
+                    "",
+                )
+                if last_asst == _SQUAD_UNANSWERABLE_ANS:
+                    src = "rajpurkar/squad_v2_unanswerable"
+            tagged.append((src, clean_msgs))
+            if max_rows > 0 and len(tagged) >= max_rows:
+                break
+    return tagged
+
+
+class _BalancedChatSampler:
+    """Source-weighted sampler so conversational/instruction turns are not drowned out by SQuAD/Trivia."""
+
+    def __init__(
+        self,
+        tagged_convs: list[tuple[str, list[dict[str, str]]]],
+        source_weights: Optional[dict[str, float]] = None,
+    ) -> None:
+        weights_cfg = source_weights if source_weights is not None else _DEFAULT_CHAT_SOURCE_WEIGHTS
+        self.by_source: dict[str, list[list[dict[str, str]]]] = {}
+        for src, msgs in tagged_convs:
+            self.by_source.setdefault(src, []).append(msgs)
+        self.sources = sorted(self.by_source.keys())
+        raw_w = [max(1e-6, float(weights_cfg.get(src, 0.05))) for src in self.sources]
+        tot_w = sum(raw_w) or 1.0
+        self.probs = [w / tot_w for w in raw_w]
+
+    def sample(self) -> list[dict[str, str]]:
+        src = random.choices(self.sources, weights=self.probs, k=1)[0]
+        return random.choice(self.by_source[src])
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            src: {"count": len(self.by_source[src]), "prob": round(float(p), 4)}
+            for src, p in zip(self.sources, self.probs)
+        }
+
+
+def _filter_reasoning_for_chat(convs: list[list[dict[str, str]]]) -> list[list[dict[str, str]]]:
+    """Drop single-word binary answers ('Yes'/'No') during chat SFT while preserving CoT reasoning."""
+    trivial = {"yes", "no", "true", "false"}
+    filtered: list[list[dict[str, str]]] = []
+    for msgs in convs:
+        last_asst = next(
+            (m["content"].strip().lower() for m in reversed(msgs) if m["role"].strip().lower() == "assistant"),
+            "",
+        )
+        if last_asst in trivial:
+            continue
+        filtered.append(msgs)
+    return filtered
 
 
 def _load_reasoning_as_chat(reasoning_jsonl: Optional[Path], *, max_rows: int = 8000) -> list[list[dict[str, str]]]:
@@ -196,6 +281,8 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "nvfp4_frozen_logic_experts",
         "use_8bit_base",
         "grad_ckpt_mode",
+        "balanced_sampling",
+        "disable_nvme_sync_in_train",
         "seed",
     )
     config = {
@@ -294,7 +381,7 @@ def _restore_resume_state(
 
 def _prepare_batch(
     tok: Any,
-    pool: list[list[dict[str, str]]],
+    pool: Any,
     *,
     batch_size: int,
     seq_len: int,
@@ -306,7 +393,10 @@ def _prepare_batch(
     for _ in range(max(1, int(batch_size)) * 3):
         if len(seqs_in) >= batch_size:
             break
-        msgs = random.choice(pool)
+        if hasattr(pool, "sample"):
+            msgs = pool.sample()
+        else:
+            msgs = random.choice(pool)
         inp_ids, tgt_ids = build_assistant_only_loss_example(tok, msgs, max_seq_len=seq_len)
         if not inp_ids or not tgt_ids:
             continue
@@ -413,6 +503,13 @@ def main() -> dict[str, Any]:
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use_8bit_base", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
+    parser.add_argument("--balanced_sampling", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--reset_best_val_on_warm_start",
+        action="store_true",
+        help="Reset best_val=inf on warm-start when changing corpus weighting/validation pool",
+    )
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -491,15 +588,49 @@ def main() -> dict[str, Any]:
         else None
     )
 
-    chat_all = _load_chat_conversations(args.chat_jsonl)
-    if len(chat_all) < 10:
-        raise RuntimeError(f"Too few chat rows in {args.chat_jsonl}: {len(chat_all)}")
-    random.shuffle(chat_all)
-    n_val = min(256, max(4, len(chat_all) // 50))
-    val_pool = chat_all[:n_val]
-    train_chat_pool = chat_all[n_val:]
-    reasoning_pool = _load_reasoning_as_chat(args.reasoning_jsonl)
-    print(f"[ChatSFT] train_chat={len(train_chat_pool):,} val_chat={len(val_pool):,} reasoning_replay={len(reasoning_pool):,}", flush=True)
+    tagged_all = _load_chat_conversations_with_sources(args.chat_jsonl)
+    if len(tagged_all) < 10:
+        raise RuntimeError(f"Too few chat rows in {args.chat_jsonl}: {len(tagged_all)}")
+    random.shuffle(tagged_all)
+    n_val = min(256, max(4, len(tagged_all) // 50))
+    if args.balanced_sampling:
+        by_src_tmp: dict[str, list[tuple[str, list[dict[str, str]]]]] = {}
+        for item in tagged_all:
+            by_src_tmp.setdefault(item[0], []).append(item)
+        val_tagged: list[tuple[str, list[dict[str, str]]]] = []
+        train_tagged: list[tuple[str, list[dict[str, str]]]] = []
+        raw_w = {s: _DEFAULT_CHAT_SOURCE_WEIGHTS.get(s, 0.05) for s in by_src_tmp}
+        tot_w = sum(raw_w.values()) or 1.0
+        for src, items in by_src_tmp.items():
+            target_v = max(1, int(round(n_val * (raw_w[src] / tot_w)))) if len(items) > 10 else 0
+            target_v = min(target_v, max(0, len(items) - 1))
+            val_tagged.extend(items[:target_v])
+            train_tagged.extend(items[target_v:])
+        val_pool = [msgs for _, msgs in val_tagged] or [msgs for _, msgs in tagged_all[:n_val]]
+        if len(val_pool) < n_val and len(train_tagged) > n_val:
+            extra = n_val - len(val_pool)
+            val_pool.extend(msgs for _, msgs in train_tagged[:extra])
+            train_tagged = train_tagged[extra:]
+        train_chat_pool: Any = _BalancedChatSampler(train_tagged)
+        print(f"[ChatSFT] Balanced source mix: {json.dumps(train_chat_pool.summary())}", flush=True)
+    else:
+        val_pool = [msgs for _, msgs in tagged_all[:n_val]]
+        train_chat_pool = [msgs for _, msgs in tagged_all[n_val:]]
+
+    raw_reasoning_pool = _load_reasoning_as_chat(args.reasoning_jsonl)
+    reasoning_pool = _filter_reasoning_for_chat(raw_reasoning_pool) if args.balanced_sampling else raw_reasoning_pool
+    print(
+        f"[ChatSFT] train_chat={len(tagged_all) - len(val_pool):,} val_chat={len(val_pool):,} "
+        f"reasoning_replay={len(reasoning_pool):,} (filtered from {len(raw_reasoning_pool):,})",
+        flush=True,
+    )
+
+    saved_sem = getattr(engram_mem, "semantic_index", None) if engram_mem is not None else None
+    saved_suf = getattr(engram_mem, "suffix_memory", None) if engram_mem is not None else None
+    if engram_mem is not None and args.disable_nvme_sync_in_train:
+        engram_mem.semantic_index = None
+        engram_mem.suffix_memory = None
+        print("[ChatSFT] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
     _configure_trainable_params(
         model,
@@ -527,18 +658,21 @@ def main() -> dict[str, Any]:
     run_config = _resume_run_config(args, device)
     if warm_start_ckpt is not None and warm_start_metadata is not None:
         start_step, best_val, best_step, best_checkpoint_path = warm_start_metadata
-        _atomic_torch_save(
-            {
-                "model_state_dict": _export_standard_state_dict(model),
-                "model_config": dict(model.config.__dict__),
-                "stage": "junkie_v4_chat_sft",
-                "step": best_step,
-                "val_loss": best_val,
-            },
-            best_checkpoint_path,
-        )
+        if args.reset_best_val_on_warm_start:
+            best_val = float("inf")
+        else:
+            _atomic_torch_save(
+                {
+                    "model_state_dict": _export_standard_state_dict(model),
+                    "model_config": dict(model.config.__dict__),
+                    "stage": "junkie_v4_chat_sft",
+                    "step": best_step,
+                    "val_loss": best_val,
+                },
+                best_checkpoint_path,
+            )
         print(
-            f"[ChatSFT] warm-starting model weights at step {best_step}; "
+            f"[ChatSFT] warm-starting model weights at step {best_step} (best_val={best_val}); "
             "optimizer state is fresh, so this is not an exact resume",
             flush=True,
         )
@@ -626,22 +760,30 @@ def main() -> dict[str, Any]:
                     )
                     print(f"[ChatSFT {step}/{args.steps}] NEW BEST chat_val={best_val:.4f}", flush=True)
 
-                session = JunkieChatSession(
-                    model,
-                    tok,
-                    device=device,
-                    memory=engram_mem,
-                    cartridge_bank=cart_bank,
-                    memory_alpha=float(args.memory_alpha),
-                    enable_calm_logit_fusion=bool(args.calm_logit_fusion),
-                    use_tir=True,
-                    num_loops=4,
-                )
-                for sp_txt in sample_prompts:
-                    session.reset()
-                    rep = session.reply(sp_txt, max_new_tokens=64, temperature=0.4)
-                    preview = rep["reply"].replace("\n", " ")[:140]
-                    print(f"  [Sample] Q: {sp_txt} -> A: {preview}", flush=True)
+                if engram_mem is not None:
+                    engram_mem.semantic_index = saved_sem
+                    engram_mem.suffix_memory = saved_suf
+                try:
+                    session = JunkieChatSession(
+                        model,
+                        tok,
+                        device=device,
+                        memory=engram_mem,
+                        cartridge_bank=cart_bank,
+                        memory_alpha=float(args.memory_alpha),
+                        enable_calm_logit_fusion=bool(args.calm_logit_fusion),
+                        use_tir=True,
+                        num_loops=4,
+                    )
+                    for sp_txt in sample_prompts:
+                        session.reset()
+                        rep = session.reply(sp_txt, max_new_tokens=64, temperature=0.4)
+                        preview = rep["reply"].replace("\n", " ")[:140]
+                        print(f"  [Sample] Q: {sp_txt} -> A: {preview}", flush=True)
+                finally:
+                    if engram_mem is not None and args.disable_nvme_sync_in_train:
+                        engram_mem.semantic_index = None
+                        engram_mem.suffix_memory = None
 
             dt = time.perf_counter() - t0
             history.append({"step": float(step), "loss": step_loss, "val_loss": float(val_loss if val_loss is not None else best_val)})
