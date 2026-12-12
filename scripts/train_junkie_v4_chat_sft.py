@@ -580,7 +580,10 @@ def main() -> dict[str, Any]:
         print(f"[NVFP4 Pack] packed={packed} frozen experts ({f_params / 1e6:.1f}M params)", flush=True)
     model = model.to(device)
     if hasattr(model, "enable_gradient_checkpointing"):
-        model.enable_gradient_checkpointing(args.grad_ckpt_mode)
+        model.enable_gradient_checkpointing(
+            str(args.grad_ckpt_mode).lower() != "none",
+            mode=str(args.grad_ckpt_mode),
+        )
 
     tok = load_tokenizer(args.tokenizer_path)
     vocab_lim = int(getattr(model, "vocab_size", 32000))
@@ -807,7 +810,12 @@ def main() -> dict[str, Any]:
 
             dt = time.perf_counter() - t0
             history.append({"step": float(step), "loss": step_loss, "val_loss": float(val_loss if val_loss is not None else best_val)})
-            print(f"[ChatSFT {step}/{args.steps}] loss={step_loss:.4f} best_val={best_val:.4f} dt={dt:.1f}s", flush=True)
+            vram_str = (
+                f" vram={torch.cuda.memory_allocated(device) / 1048576:.0f}/{torch.cuda.max_memory_allocated(device) / 1048576:.0f}MiB"
+                if device.type == "cuda"
+                else ""
+            )
+            print(f"[ChatSFT {step}/{args.steps}] loss={step_loss:.4f} best_val={best_val:.4f}{vram_str} dt={dt:.1f}s", flush=True)
 
         if step == 1 or step % max(1, int(args.save_every)) == 0 or step == int(args.steps):
             latest = _make_resume_checkpoint(

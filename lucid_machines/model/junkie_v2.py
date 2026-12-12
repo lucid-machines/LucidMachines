@@ -440,8 +440,11 @@ class JunkieV2Transformer(nn.Module):
         self.config.vocab_size = new_vocab
         return dict(self._composite_id_map)
 
-    def enable_gradient_checkpointing(self, enabled: bool = True, mode: str = "moe") -> None:
+    def enable_gradient_checkpointing(self, enabled: bool | str = True, mode: str = "moe") -> None:
         """Toggle selective activation checkpointing across Prelude, Loop Core, and Coda blocks."""
+        if isinstance(enabled, str):
+            mode = enabled
+            enabled = enabled.lower() != "none"
         eff_mode = "none" if (not enabled or str(mode).lower() == "none") else str(mode).lower()
         use_ckpt = eff_mode != "none"
         for blk in (*self.prelude, *self.loop_core, *self.coda):

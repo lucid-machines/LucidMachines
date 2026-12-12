@@ -169,7 +169,10 @@ def main() -> dict[str, Any]:
         print(f"[NVFP4 Pack] packed={packed} frozen experts ({f_params / 1e6:.1f}M params)", flush=True)
     model = model.to(device)
     if hasattr(model, "enable_gradient_checkpointing"):
-        model.enable_gradient_checkpointing(args.grad_ckpt_mode)
+        model.enable_gradient_checkpointing(
+            str(args.grad_ckpt_mode).lower() != "none",
+            mode=str(args.grad_ckpt_mode),
+        )
 
     tok = load_tokenizer(args.tokenizer_path)
     engram_mem = (
