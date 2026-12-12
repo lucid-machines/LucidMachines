@@ -120,6 +120,15 @@ reflex_logits, limbic_logits, cortex_logits, route_logits = model.forward_all_ex
 # Launch Polysom Studio Desktop App (`polysom` / `lucid-machines studio` aliases also supported)
 kcx studio --port 8000
 
+# List saved conversations without loading a model
+kcx sessions
+kcx sessions --workspace . --json
+
+# Use the same project folder as Studio. Copy an ID from the history sidebar
+# or kcx sessions, then replace SESSION_ID below.
+kcx chat --resume SESSION_ID
+kcx chat --session-id experiment-01
+
 # Start embedded OpenAI-compatible API & UI server
 kcx serve --port 8000
 

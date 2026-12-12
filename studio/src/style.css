@@ -6101,6 +6101,7 @@ body {
 }
 
 .chat-history-item:hover .chat-history-actions,
+.chat-history-item:focus-within .chat-history-actions,
 .chat-history-item.active .chat-history-actions {
   display: flex;
 }
@@ -10166,6 +10167,8 @@ body {
 
 /* C. Workspace / Agent IDE View */
 .ps-ide-shell {
+  container: workspace / inline-size;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -10615,14 +10618,23 @@ body {
     max-width: 100%;
     max-height: 360px;
   }
+}
+
+@container workspace (max-width: 980px) {
   .ps-ide-body {
     flex-direction: column;
+    overflow-y: auto;
+    gap: 8px;
   }
+  .ps-ide-body > .ps-split-handle { display: none; }
+  .ps-ide-editor-pane { flex: 1 0 360px; min-width: 0; }
   .ps-ide-sidebar,
   .ps-ide-cockpit {
     width: 100% !important;
-    max-height: 260px;
+    min-width: 0;
+    flex: 0 0 240px;
   }
+  .ps-ide-cockpit { flex-basis: 380px; }
 }
 
 /* R4 Ambient Perceptual Layer (0 CSS gradients, 0 emojis, WCAG contrast preserved) */

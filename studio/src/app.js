@@ -6224,23 +6224,16 @@
     const [activeSessionId, setActiveSessionId] = useState(() => {
       try {
         const storedId = localStorage.getItem('lucid_machines_active_session_id') || localStorage.getItem('triune_active_session_id');
-        if (storedId) return storedId;
+        if (storedId && chatSessions.some(s => s.id === storedId)) return storedId;
       } catch (_) {}
-      return 'session_default';
+      return chatSessions[0].id;
     });
     const [chatHistorySearch, setChatHistorySearch] = useState('');
     const [chatSidebarOpen, setChatSidebarOpen] = useState(true);
     const [renamingSessionId, setRenamingSessionId] = useState(null);
     const [renameTitleInput, setRenameTitleInput] = useState('');
 
-    const [messages, setMessages] = useState([
-      {
-        sender: 'Polysom Studio',
-        text: 'Welcome to Polysom Studio by Lucid Machines. Choose a model or provider, then send a prompt to begin. Backend connection status is shown above.',
-        time: 'Just now',
-        isAssistant: true
-      }
-    ]);
+    const [messages, setMessages] = useState(() => chatSessions.find(s => s.id === activeSessionId)?.messages || []);
     const chatInputRef = useRef('');
     const [isGenerating, setIsGenerating] = useState(false);
     const [inferenceWarmupStatus, setInferenceWarmupStatus] = useState('unknown');
@@ -6452,7 +6445,14 @@
     const [wsActiveTabPath, setWsActiveTabPath] = useState('');
     const [wsCursorPos, setWsCursorPos] = useState({ line: 1, col: 1 });
     const [wsShowGitDiff, setWsShowGitDiff] = useState(false);
-    const [wsLastSaveDiff, setWsLastSaveDiff] = useState('');
+    const [wsSwitching, setWsSwitching] = useState(false);
+    const hasDirtyFiles = wsOpenTabs.some(tab => tab.dirty);
+    useEffect(() => {
+      if (!hasDirtyFiles) return;
+      const guard = ev => { ev.preventDefault(); ev.returnValue = ''; };
+      window.addEventListener('beforeunload', guard);
+      return () => window.removeEventListener('beforeunload', guard);
+    }, [hasDirtyFiles]);
     const [wsIsSaving, setWsIsSaving] = useState(false);
     const [wsTerminalOpen, setWsTerminalOpen] = useState(true);
     const [wsTerminalCmd, setWsTerminalCmd] = useState('git status');
@@ -6755,15 +6755,53 @@
       refreshWorkspaceState();
     }, []);
 
+    const beginWorkspaceSwitch = () => {
+      if (wsSwitching) return false;
+      if (wsIsSaving || wsLoopRunning || wsTerminalRunning || wsIsSearching || isGenerating) {
+        showToast('Finish the current operation before switching folders.');
+        return false;
+      }
+      if (hasDirtyFiles && !window.confirm('Switching folders will discard unsaved edits. Continue?')) return false;
+      setWsSwitching(true);
+      return true;
+    };
+
+    const activateWorkspace = async (data, root) => {
+      setWsRoot(root);
+      setWsFolderInput(root);
+      if (Array.isArray(data.recent)) setWsRecentWorkspaces(data.recent);
+      setWsOpenTabs([]);
+      setWsActiveTabPath('');
+      setWsTreeEntries([]);
+      setWsExpandedDirs({});
+      setWsSearchMatches([]);
+      setWsSearchQuery('');
+      setWsNewFileName('');
+      setWsShowGitDiff(false);
+      setWsGitInfo({ is_git: false, entries: [], diff: '' });
+      setWsIndexStatus(null);
+      setChatAttachedFiles([]);
+      setWsAgentContextFile('');
+      setWsTerminalLogs([]);
+      setWsTerminalExitCode(null);
+      setWsTerminalCmd('git status');
+      setWsLoopEvents([]);
+      setWsPendingApprovals({});
+      setWsLoopRunId('');
+      setWsLastSuggestedFollowups([]);
+      setWsFollowupInput('');
+      setWsLoopSessionId(`sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`);
+      await refreshWorkspaceState();
+      showToast(`Opened workspace: ${root}`);
+    };
+
     const handleWorkspaceOpenFolder = async (folderPath = null) => {
       const target = (folderPath !== null ? folderPath : wsFolderInput).trim();
       if (!target) {
         showToast('Enter a workspace folder path to open.');
         return;
       }
-      if (wsOpenTabs.some(t => t.dirty) && !window.confirm('You have unsaved file changes in open tabs. Switch workspace anyway?')) {
-        return;
-      }
+      if (!beginWorkspaceSwitch()) return;
       try {
         const res = await apiFetch('/v1/workspace/open', {
           method: 'POST',
@@ -6772,20 +6810,16 @@
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || data.message || `Open failed (${res.status})`);
-        setWsRoot(data.root || target);
-        setWsFolderInput(data.root || target);
-        if (Array.isArray(data.recent)) setWsRecentWorkspaces(data.recent);
-        setWsOpenTabs([]);
-        setWsActiveTabPath('');
-        setWsExpandedDirs({});
-        await refreshWorkspaceState();
-        showToast(`Opened workspace: ${data.root || target}`);
+        await activateWorkspace(data, data.root || target);
       } catch (err) {
         showToast(`Open workspace failed: ${err.message}`);
+      } finally {
+        setWsSwitching(false);
       }
     };
 
     const handleWorkspacePickFolder = async () => {
+      if (!beginWorkspaceSwitch()) return;
       try {
         const res = await apiFetch('/v1/workspace/pick', { method: 'POST' });
         const data = await res.json();
@@ -6796,16 +6830,12 @@
         }
         if (data.cancelled) return;
         if (data.ok && data.root) {
-          setWsRoot(data.root);
-          setWsFolderInput(data.root);
-          if (Array.isArray(data.recent)) setWsRecentWorkspaces(data.recent);
-          setWsOpenTabs([]);
-          setWsActiveTabPath('');
-          await refreshWorkspaceState();
-          showToast(`Opened workspace: ${data.root}`);
+          await activateWorkspace(data, data.root);
         }
       } catch (err) {
         showToast(`Browse folder failed: ${err.message}`);
+      } finally {
+        setWsSwitching(false);
       }
     };
 
@@ -6864,7 +6894,8 @@
           size: data.size || 0,
           dirty: false
         };
-        setWsOpenTabs(prev => [...prev.filter(t => t.relPath !== rel), tabObj]);
+        setWsOpenTabs(prev => prev.some(t => t.relPath === rel && t.dirty)
+          ? prev : [...prev.filter(t => t.relPath !== rel), tabObj]);
         setWsActiveTabPath(rel);
         setWsShowGitDiff(false);
         const lineNum = targetLine || 1;
@@ -6884,7 +6915,7 @@
     const handleWorkspaceSaveFile = async (tabPath = null) => {
       const targetRel = tabPath || wsActiveTabPath;
       const tab = wsOpenTabs.find(t => t.relPath === targetRel);
-      if (!tab || wsIsSaving) return;
+      if (!tab || wsIsSaving || wsSwitching || !tab.dirty) return;
       setWsIsSaving(true);
       try {
         const res = await apiFetch('/v1/workspace/file', {
@@ -6895,13 +6926,14 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || `Save failed (${res.status})`);
         setWsOpenTabs(prev => prev.map(t => t.relPath === tab.relPath
-          ? { ...t, savedContent: t.content, dirty: false, size: data.bytes_written ?? t.size }
+          ? { ...t, savedContent: tab.content, dirty: t.content !== tab.content,
+              lastDiff: data.diff || 'Saved without line changes.', size: data.bytes_written ?? t.size }
           : t));
-        if (data.diff) setWsLastSaveDiff(data.diff);
-        else setWsLastSaveDiff(`Saved ${tab.relPath} (${data.bytes_written ?? 0} bytes, no line diff).`);
-        const gRes = await apiFetch('/v1/workspace/git');
-        if (gRes.ok) setWsGitInfo(await gRes.json());
         showToast(`Saved ${tab.relPath}`);
+        try {
+          const gRes = await apiFetch('/v1/workspace/git');
+          if (gRes.ok) setWsGitInfo(await gRes.json());
+        } catch (_) { showToast('File saved. Git status unavailable.'); }
       } catch (err) {
         showToast(`Save failed: ${err.message}`);
       } finally {
@@ -7510,7 +7542,7 @@
       };
       window.addEventListener('keydown', handleGlobalKeyDown);
       return () => window.removeEventListener('keydown', handleGlobalKeyDown);
-    }, [activeTab, selectedNodeId, selectedNodeIds, frames, nodes, edges, wsActiveTabPath, wsOpenTabs, wsIsSaving, dagUndoStack, dagRedoStack]);
+    }, [activeTab, selectedNodeId, selectedNodeIds, frames, nodes, edges, wsActiveTabPath, wsOpenTabs, wsIsSaving, wsSwitching, dagUndoStack, dagRedoStack]);
 
     // LoRA Fine-Tuner State
     const [loraConfig, setLoraConfig] = useState({
@@ -8720,91 +8752,60 @@
     }, [messages, isGenerating, activeTab]);
 
     // Fetch and synchronize conversation history from disk and localStorage
-    const fetchChatSessions = async () => {
-      try {
-        const res = await apiFetch('/v1/chat/sessions');
-        const data = await res.json();
-        if (data && Array.isArray(data.sessions) && data.sessions.length > 0) {
-          setChatSessions(data.sessions);
-          try {
-            localStorage.setItem('lucid_machines_chat_sessions', JSON.stringify(data.sessions));
-          } catch (_) {}
-          const activeSession = data.sessions.find(s => s.id === activeSessionId) || data.sessions[0];
-          if (activeSession && Array.isArray(activeSession.messages) && activeSession.messages.length > 0) {
-            setActiveSessionId(activeSession.id);
-            setMessages(activeSession.messages);
-          }
-        }
-      } catch (_) {}
+    const latestChat = useRef(messages);
+    latestChat.current = messages;
+    const pendingChatWrite = useRef(Promise.resolve());
+    const persistConversation = (session, remove = false) => {
+      const write = pendingChatWrite.current.then(async () => {
+        const response = await apiFetch('/v1/chat/sessions' + (remove ? '/' + encodeURIComponent(session.id) : ''), {
+          method: remove ? 'DELETE' : 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: remove ? undefined : JSON.stringify(session)
+        });
+        if (!response.ok) throw new Error((await response.json()).detail || 'History unavailable');
+      });
+      pendingChatWrite.current = write.catch(() => {});
+      return write;
     };
 
     useEffect(() => {
-      fetchChatSessions();
+      let cancelled = false;
+      const initial = messages;
+      apiFetch('/v1/chat/sessions').then(async res => {
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'History unavailable');
+        if (cancelled || initial !== latestChat.current || !Array.isArray(data.sessions) || !data.sessions.length) return;
+        const selected = data.sessions.find(s => s.id === activeSessionId) || data.sessions[0];
+        setChatSessions(data.sessions);
+        setActiveSessionId(selected.id);
+        setMessages(selected.messages || []);
+      }).catch(err => {
+        if (!cancelled) showToast(`Using local history. ${err.message}`);
+      });
+      return () => { cancelled = true; };
     }, []);
 
-    // Keep active session messages in sync with chatSessions and persist
-    const chatSyncMountedRef = useRef(false);
     useEffect(() => {
-      if (!activeSessionId) return;
       try {
         localStorage.setItem('lucid_machines_active_session_id', activeSessionId);
-      } catch (_) {}
+        localStorage.setItem('lucid_machines_chat_sessions', JSON.stringify(chatSessions));
+      } catch (_) { showToast('Could not cache conversations on this device.'); }
+    }, [chatSessions, activeSessionId]);
 
-      const isInitialSync = !chatSyncMountedRef.current;
-      chatSyncMountedRef.current = true;
-
-      setChatSessions(prevSessions => {
-        let titleUpdated = false;
-        const updated = prevSessions.map(s => {
-          if (s.id === activeSessionId) {
-            let nextTitle = s.title;
-            if ((!s.title || s.title === 'New Conversation' || s.title === 'Initial Research Session') && messages.length > 1) {
-              const firstUserMsg = messages.find(m => !m.isAssistant && m.sender !== 'System');
-              if (firstUserMsg && firstUserMsg.text) {
-                nextTitle = firstUserMsg.text.trim().slice(0, 32) + (firstUserMsg.text.length > 32 ? '...' : '');
-                titleUpdated = true;
-              }
-            }
-            return {
-              ...s,
-              title: nextTitle,
-              messages,
-              updated_at: new Date().toISOString()
-            };
-          }
-          return s;
-        });
-
-        if (!updated.some(s => s.id === activeSessionId)) {
-          updated.unshift({
-            id: activeSessionId,
-            title: 'Conversation',
-            messages,
-            created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
-          });
-        }
-
-        try {
-          localStorage.setItem('lucid_machines_chat_sessions', JSON.stringify(updated));
-        } catch (_) {}
-
-        if (!isInitialSync && messages.length > 1) {
-          const cur = updated.find(s => s.id === activeSessionId);
-          if (cur) {
-            apiFetch('/v1/chat/sessions', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(cur)
-            }).catch(() => {});
-          }
-        }
-
-        return updated;
-      });
-    }, [messages, activeSessionId]);
+    useEffect(() => {
+      if (isGenerating || !activeSessionId) return;
+      const current = chatSessions.find(s => s.id === activeSessionId);
+      if (!current || current.messages === messages) return;
+      const first = messages.find(m => !m.isAssistant && m.sender !== 'System')?.text?.trim();
+      const automatic = !current.title || ['New Conversation', 'Initial Research Session'].includes(current.title);
+      const title = automatic && first ? first.slice(0, 32) + (first.length > 32 ? '...' : '') : current.title;
+      const updated = { ...current, title, messages, updated_at: new Date().toISOString() };
+      setChatSessions(prev => prev.map(s => s.id === activeSessionId ? updated : s));
+      persistConversation(updated).catch(err => showToast(`Chat saved locally only. ${err.message}`));
+    }, [messages, activeSessionId, isGenerating]);
 
     const handleNewChat = () => {
+      if (isGenerating) return showToast('Stop generation before starting a new chat.');
       const newId = `session_${Date.now()}`;
       const defaultGreeting = [
         {
@@ -8828,6 +8829,7 @@
     };
 
     const handleSelectSession = (session) => {
+      if (isGenerating) return showToast('Stop generation before switching chats.');
       if (session.id === activeSessionId) return;
       setActiveSessionId(session.id);
       setMessages(session.messages || []);
@@ -8839,29 +8841,25 @@
         setRenamingSessionId(null);
         return;
       }
-      setChatSessions(prev => prev.map(s => s.id === sessionId ? { ...s, title: trimmed } : s));
       const targetSession = chatSessions.find(s => s.id === sessionId);
       if (targetSession) {
         try {
-          await apiFetch('/v1/chat/sessions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...targetSession, title: trimmed })
-          });
-        } catch (_) {}
+          await persistConversation({ ...targetSession, title: trimmed });
+          setChatSessions(prev => prev.map(s => s.id === sessionId ? { ...s, title: trimmed } : s));
+        } catch (err) { return showToast(`Rename failed: ${err.message}`); }
       }
       setRenamingSessionId(null);
       showToast('Renamed conversation');
     };
 
     const handleDeleteSession = async (sessionId) => {
+      if (isGenerating) return showToast('Stop generation before deleting a chat.');
       if (!confirm('Are you sure you want to delete this conversation?')) return;
+      try {
+        await persistConversation({ id: sessionId }, true);
+      } catch (err) { return showToast(`Delete failed: ${err.message}`); }
       const remaining = chatSessions.filter(s => s.id !== sessionId);
       setChatSessions(remaining);
-      try {
-        localStorage.setItem('lucid_machines_chat_sessions', JSON.stringify(remaining));
-        await apiFetch(`/v1/chat/sessions/${sessionId}`, { method: 'DELETE' });
-      } catch (_) {}
 
       if (sessionId === activeSessionId) {
         if (remaining.length > 0) {
@@ -13030,6 +13028,16 @@
       }
     };
 
+    const openChatBranch = session => {
+      if (isGenerating) return showToast('Stop generation before opening a branch.');
+      setChatSessions(prev => [session, ...prev]);
+      setActiveSessionId(session.id);
+      setMessages(session.messages);
+      setPlaygroundMode('chat');
+      persistConversation(session).catch(err => showToast(`Branch saved locally only. ${err.message}`));
+      showToast('Opened a new conversation branch');
+    };
+
     const handleForkSession = (messageIndex) => {
       const currentSession = chatSessions.find(s => s.id === activeSessionId) || { title: 'Conversation' };
       const slicedMessages = messages.slice(0, messageIndex + 1);
@@ -13045,10 +13053,7 @@
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
-      setChatSessions(prev => [newSession, ...prev]);
-      setActiveSessionId(newId);
-      setMessages(slicedMessages);
-      showToast(`Branched conversation from turn #${messageIndex + 1}`);
+      openChatBranch(newSession);
     };
 
     const handleBranchFromToken = (prefixText) => {
@@ -13065,11 +13070,7 @@
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString()
       };
-      setChatSessions(prev => [newSession, ...prev]);
-      setActiveSessionId(newId);
-      setMessages(branchMessages);
-      setPlaygroundMode('chat');
-      showToast('Branched into Chat from token!');
+      openChatBranch(newSession);
     };
 
     const handleArenaBattle = async (overridePrompt = null) => {
@@ -13219,6 +13220,7 @@
     };
 
     const handleClearChat = () => {
+      if (isGenerating || !window.confirm('Clear all messages from this conversation?')) return;
       setMessages([
         {
           sender: 'Polysom Studio',
@@ -14397,7 +14399,7 @@
             const filteredSessions = chatSessions.filter(s => {
               if (!chatHistorySearch) return true;
               const q = chatHistorySearch.toLowerCase();
-              return (s.title && s.title.toLowerCase().includes(q)) ||
+              return s.id.toLowerCase().includes(q) || (s.title && s.title.toLowerCase().includes(q)) ||
                 (s.messages && s.messages.some(m => m.text && m.text.toLowerCase().includes(q)));
             });
 
@@ -14415,7 +14417,7 @@
                 e('div', { className: 'chat-history-search-wrap' },
                   e('input', {
                     className: 'chat-history-search-input',
-                    placeholder: 'Search conversations...',
+                    placeholder: 'Search chats or KCX ID',
                     value: chatHistorySearch,
                     onChange: ev => setChatHistorySearch(ev.target.value)
                   })
@@ -14425,9 +14427,16 @@
                     filteredSessions.map(session => {
                       const isAct = session.id === activeSessionId;
                       const isRenaming = renamingSessionId === session.id;
+                      const count = (session.messages || []).filter(m => !m.isAssistant && m.sender !== 'System').length;
+                      const date = new Date(typeof session.updated_at === 'number' ? session.updated_at * 1000 : session.updated_at);
+                      const stamp = Number.isNaN(date.getTime()) ? '' : date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
                       return e('div', {
                         key: session.id,
                         className: `chat-history-item ${isAct ? 'active' : ''}`,
+                        tabIndex: 0,
+                        onKeyDown: ev => {
+                          if (ev.target === ev.currentTarget && ev.key === 'Enter') handleSelectSession(session);
+                        },
                         onClick: () => !isRenaming && handleSelectSession(session)
                       },
                         e('div', { className: 'chat-history-item-content' },
@@ -14448,10 +14457,22 @@
                             e('span', { className: 'chat-history-item-title', title: session.title }, session.title || 'Conversation')
                           ),
                           e('span', { className: 'chat-history-item-meta' },
-                            `${(session.messages || []).length} turns · ${session.updated_at ? String(session.updated_at).slice(5, 16) : 'recently'}`
+                            `${count} ${count === 1 ? 'turn' : 'turns'}${stamp ? ' · ' + stamp : ''}`
                           )
                         ),
                         e('div', { className: 'chat-history-actions' },
+                          count > 0 && e('button', {
+                            className: 'btn-history-action',
+                            title: 'Copy session ID for kcx chat --resume',
+                            'aria-label': 'Copy KCX session ID',
+                            onClick: async ev => {
+                              ev.stopPropagation();
+                              try {
+                                await navigator.clipboard.writeText(session.id);
+                                showToast('Session ID copied. Use kcx chat --resume <ID> in this workspace.');
+                              } catch (_) { window.prompt('KCX session ID', session.id); }
+                            }
+                          }, renderIcon('copy', 12)),
                           e('button', {
                             className: 'btn-history-action',
                             title: 'Rename conversation',
@@ -15308,7 +15329,7 @@
                             { sender: 'User', text: arenaPrompt, time: new Date().toLocaleTimeString(), isAssistant: false },
                             { sender: `${chosenConfig.model} (${chosenConfig.route.toUpperCase()})`, text: chosenText, time: new Date().toLocaleTimeString(), isAssistant: true }
                           ];
-                          setChatSessions(prev => [{
+                          openChatBranch({
                             id: forkedId,
                             title: `Arena ${arenaWinner}: ${String(arenaPrompt || 'Battle').slice(0, 28)}`,
                             messages: forkedMsgs,
@@ -15316,10 +15337,7 @@
                             parentTurn: 1,
                             created_at: nowIso,
                             updated_at: nowIso
-                          }, ...prev]);
-                          setActiveSessionId(forkedId);
-                          setPlaygroundMode('chat');
-                          showToast(`Forked Candidate ${arenaWinner} into new Chat session`);
+                          });
                         }
                       }, 'Fork Winner to Chat'),
                       e('button', { className: 'btn-clear-chat', style: { fontSize: '11px', padding: '2px 8px' }, onClick: () => setArenaWinner(null) }, 'Dismiss')
@@ -15906,7 +15924,7 @@
                 );
               });
             };
-            const diffText = wsLastSaveDiff || (wsGitInfo && wsGitInfo.diff) || '';
+            const diffText = activeTabObj?.lastDiff || (wsGitInfo && wsGitInfo.diff) || '';
             const diffLines = diffText ? diffText.split('\n') : [];
 
             return e('div', { className: 'ps-ide-shell' },
@@ -15959,7 +15977,7 @@
               ),
 
               // 3-Pane IDE Body: Explorer/Search | Multi-tab Editor | Live Agentic Cockpit
-              e('div', { className: `ps-ide-body ${wsSidebarOpen ? '' : 'sidebar-collapsed'}` },
+              e('div', { inert: wsSwitching ? '' : undefined, className: `ps-ide-body ${wsSidebarOpen ? '' : 'sidebar-collapsed'}` },
                 // Left Pane: File Explorer + Workspace Search
                 wsSidebarOpen && e('aside', { className: 'ps-ide-sidebar', style: { width: `${wsSidebarWidth}px` } },
                   e('div', { style: { display: 'flex', gap: '4px', padding: '8px', borderBottom: '1px solid var(--border-color)', background: 'var(--bg-card)' } },
@@ -16044,6 +16062,7 @@
                       ? e('span', { style: { fontSize: '11.5px', color: 'var(--text-muted)', padding: '3px 6px' } }, 'No file tabs open')
                       : wsOpenTabs.map(tab => e('div', {
                           key: tab.relPath,
+                          title: tab.relPath,
                           className: `ps-ide-tab ${wsActiveTabPath === tab.relPath ? 'active' : ''}`,
                           onClick: () => { setWsActiveTabPath(tab.relPath); setWsShowGitDiff(false); }
                         },
@@ -16072,15 +16091,15 @@
                         type: 'button',
                         className: 'btn-action start',
                         style: { padding: '4px 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center', gap: '4px' },
-                        disabled: wsIsSaving,
+                        disabled: wsIsSaving || !activeTabObj.dirty,
                         onClick: () => handleWorkspaceSaveFile(activeTabObj.relPath)
-                      }, [renderIcon('save', 11), wsIsSaving ? 'Saving...' : 'Save (Ctrl+S)']),
+                      }, [renderIcon('save', 11), wsIsSaving ? 'Saving...' : activeTabObj.dirty ? 'Save (Ctrl+S)' : 'Saved']),
                       e('button', {
                         type: 'button',
                         className: `btn-sec ${wsShowGitDiff ? 'active' : ''}`,
                         style: { padding: '4px 9px', fontSize: '11.5px' },
                         onClick: () => setWsShowGitDiff(p => !p)
-                      }, wsShowGitDiff ? 'Editor' : 'Diff'),
+                      }, wsShowGitDiff ? 'Editor' : activeTabObj.lastDiff ? 'Last save' : 'Repo diff'),
                       e('button', {
                         type: 'button',
                         className: 'btn-sec',

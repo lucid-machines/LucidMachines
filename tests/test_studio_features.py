@@ -158,6 +158,28 @@ def test_tokenizer_inspect_unloaded_and_loaded(studio_client):
         _restore_pytorch_state(snap)
 
 
+def test_polysom_kcx_session_handoff(studio_client, monkeypatch, tmp_path):
+    from lucid_machines.api import routes
+    from lucid_machines.cli import _chat_sessions_file, _load_chat_session_messages, _save_chat_session_messages
+
+    path = _chat_sessions_file(tmp_path)
+    monkeypatch.setattr(routes, "CHAT_SESSIONS_FILE", path)
+    endpoint = "/v1/chat/sessions"
+    branch = {"id": "branch1", "title": "Experiment", "parentSessionId": "original",
+              "messages": [{"sender": "User", "text": "Hi", "isAssistant": False}]}
+    assert studio_client.post(endpoint, json=branch).status_code == 200
+    turns = _load_chat_session_messages(tmp_path, "branch1")
+    assert turns == [{"role": "user", "content": "Hi"}]
+    turns.append({"role": "assistant", "content": "Hello"})
+    _save_chat_session_messages(tmp_path, "branch1", "test", turns)
+    row = studio_client.get(endpoint).json()["sessions"][0]
+    assert row["parentSessionId"] == "original"
+    assert row["messages"][1]["text"] == "Hello"
+    path.write_text("{")
+    assert studio_client.post(endpoint, json=branch).status_code == 500
+    assert path.read_text() == "{"
+
+
 def test_chat_completions_supports_sampling_and_logprobs(studio_client):
     snap = _snapshot_pytorch_state()
     try:
@@ -184,7 +206,7 @@ def test_chat_completions_supports_sampling_and_logprobs(studio_client):
                 "stream": False,
             },
         )
-        assert res.status_code == 200
+        assert res.status_code == 200, res.text
         payload = res.json()
         assert "choices" in payload and len(payload["choices"]) == 1
         assert "telemetry" in payload

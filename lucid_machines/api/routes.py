@@ -743,27 +743,20 @@ if HAS_FASTAPI:
         _save_projects_registry(reg)
 
     def _get_chat_sessions() -> List[Dict[str, Any]]:
-        """Load stored conversation history sessions."""
-        if CHAT_SESSIONS_FILE.is_file():
-            try:
-                with open(CHAT_SESSIONS_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, list):
-                        return data
-                    if isinstance(data, dict) and "sessions" in data:
-                        return data["sessions"]
-            except Exception:
-                pass
-        return []
+        from lucid_machines.chat_store import read_sessions
+
+        try:
+            return read_sessions(CHAT_SESSIONS_FILE)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=500, detail="Cannot read chat history. Check checkpoints/chat_sessions.json.") from exc
 
     def _save_chat_sessions(sessions: List[Dict[str, Any]]) -> None:
-        """Persist conversation history sessions to disk."""
+        from lucid_machines.chat_store import write_sessions
+
         try:
-            CHAT_SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            with open(CHAT_SESSIONS_FILE, "w", encoding="utf-8") as f:
-                json.dump(sessions, f, indent=2)
-        except Exception:
-            pass
+            write_sessions(CHAT_SESSIONS_FILE, sessions)
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Could not save chat history. Check disk space and permissions.") from exc
 
     class RealPyTorchEngineState:
         def __init__(self):
@@ -6539,6 +6532,9 @@ if HAS_FASTAPI:
     class ChatSessionSaveRequest(BaseModel):
         id: str
         title: str
+        parentSessionId: Optional[str] = None
+        parentSessionTitle: Optional[str] = None
+        parentTurn: Optional[int] = None
         messages: List[Dict[str, Any]] = []
         created_at: Optional[str] = None
         updated_at: Optional[str] = None
@@ -7584,7 +7580,7 @@ if HAS_FASTAPI:
         sessions = _get_chat_sessions()
         import datetime
 
-        now_iso = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
 
         found = False
         for s in sessions:
@@ -7602,6 +7598,8 @@ if HAS_FASTAPI:
                     "title": req.title or "New Conversation",
                     "messages": req.messages,
                     "created_at": req.created_at or now_iso,
+                    **{key: getattr(req, key) for key in ("parentSessionId", "parentSessionTitle", "parentTurn")
+                       if getattr(req, key) is not None},
                     "updated_at": now_iso,
                 },
             )

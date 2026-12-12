@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,7 @@ def main(argv: list[str] | None = None) -> None:
         _save_chat_session_messages,
     )
 
+    history = _load_chat_session_messages(ws_dir, args.resume, new_id=args.session_id)
     is_byok = _is_byok_or_api_model_name(getattr(args, "model", None))
     is_auto_tool_mode = bool(tools_enabled and (not args.model or str(args.model).strip().lower() == "auto"))
 
@@ -241,6 +243,8 @@ def main(argv: list[str] | None = None) -> None:
         ("Route", args.depth.upper() if is_triune_model else mode_label.upper()),
         ("Sampling", f"temp={active_temp}  ·  max_tokens={active_max_tokens}  ·  rep={args.repetition_penalty}"),
     ]
+    if session_id:
+        session_rows.append(("Conversation", f"{session_id} · {len(history)} messages restored"))
     if tools_enabled or skills_enabled:
         session_rows.append(("Agent Features", f"tools={'on' if tools_enabled else 'off'}  ·  skills={'on' if skills_enabled else 'off'}  ·  attached={len(attached_files)}"))
     if args.adapter:
@@ -261,7 +265,6 @@ def main(argv: list[str] | None = None) -> None:
         footer="Type `/help` for slash commands, `/clear` to reset context, or `exit` to quit.",
     )
 
-    history: list[dict[str, str]] = _load_chat_session_messages(ws_dir, getattr(args, "resume", None))
     tty = is_tty()
     user_prefix = "\n\033[1;33myou > \033[0m" if tty else "\nYou: "
 
@@ -288,6 +291,9 @@ def main(argv: list[str] | None = None) -> None:
 
             if low in {"/clear", "clear"}:
                 history.clear()
+                if session_id:
+                    session_id = f"session_{time.time_ns()}"
+                    render_notice(f"Previous conversation preserved. New session: {session_id}", level="info")
                 render_notice("Conversation history cleared.", level="success")
                 continue
 
@@ -352,16 +358,16 @@ def main(argv: list[str] | None = None) -> None:
                 continue
 
             if low == "/sessions":
-                import json as _json
+                from lucid_machines.chat_store import read_sessions
 
                 sf = _chat_sessions_file(ws_dir)
                 if sf.is_file():
                     try:
-                        sdata = _json.loads(sf.read_text(encoding="utf-8")).get("sessions") or {}
+                        sdata = read_sessions(sf)
                         render_table(
                             f"Saved Chat Sessions ({len(sdata)})",
                             [("Session ID", "left", "cyan"), ("Title", "left", "white")],
-                            [[k, str((v or {}).get("title") or k)[:60]] for k, v in (sdata.items() if isinstance(sdata, dict) else [])],
+                            [[s["id"], str(s.get("title") or s["id"])[:60]] for s in sdata],
                         )
                     except Exception:
                         render_notice("Could not parse chat_sessions.json.", level="warn")
@@ -555,7 +561,12 @@ def main(argv: list[str] | None = None) -> None:
                     pad_token_id=pad_id,
                     eos_token_id=eos_id,
                 )
-                spec_res = spec_gen.generate(prompt, max_new_tokens=active_max_tokens)
+                previous = "".join(f"{m['role'].capitalize()}: {m['content']}\n" for m in history[-8:])
+                spec_prompt = f"{previous}User: {prompt}\nAssistant:" if previous else prompt
+                spec_res = spec_gen.generate(spec_prompt, max_new_tokens=active_max_tokens)
+                history.extend([{"role": "user", "content": prompt}, {"role": "assistant", "content": str(spec_res["text"])}])
+                if session_id:
+                    _save_chat_session_messages(ws_dir, session_id, str(source), history)
                 print(f"{route_badge_ansi('SPEC')} {spec_res['text']}")
                 dim_open, dim_close = ("\033[2m", "\033[0m") if tty else ("", "")
                 print(
@@ -563,8 +574,8 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 continue
 
-            effective_prompt = f"{ws_ctx_block}\n\n{prompt}" if ws_ctx_block else prompt
-            prompt_is_formatted = bool(ws_ctx_block)
+            effective_prompt = prompt
+            prompt_is_formatted = False
             if has_chat_tmpl and not hasattr(model, "init_cache"):
                 history.append({"role": "user", "content": prompt})
                 msgs_tmpl = ([{"role": "system", "content": ws_ctx_block}] if ws_ctx_block else []) + history
@@ -597,6 +608,8 @@ def main(argv: list[str] | None = None) -> None:
                 repetition_penalty=args.repetition_penalty,
                 max_new_tokens=active_max_tokens,
                 prompt_is_formatted=prompt_is_formatted,
+                system_prompt=ws_ctx_block or None,
+                conversation_history=history[-8:] if not prompt_is_formatted else None,
                 on_text=_stream_delta,
                 return_info=True,
             )

@@ -1041,6 +1041,7 @@ def generate_response(
     max_new_tokens: int = 100,
     prompt_is_formatted: bool = False,
     system_prompt: str | None = None,
+    conversation_history: list[dict[str, str]] | None = None,
     seed: int | None = None,
     cancel_event=None,
     on_text=None,
@@ -1063,12 +1064,15 @@ def generate_response(
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(int(seed))
 
+    history_text = "".join(f"{m['role'].capitalize()}: {m['content']}\n" for m in (conversation_history or []))
+    fallback = (f"System: {system_prompt}\n" if system_prompt else "") + history_text + f"User: {prompt}\nAssistant:"
     if prompt_is_formatted:
         formatted = prompt
     elif hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
         chat_msgs: list[dict[str, str]] = []
         if system_prompt:
             chat_msgs.append({"role": "system", "content": system_prompt})
+        chat_msgs.extend(conversation_history or [])
         chat_msgs.append({"role": "user", "content": prompt})
         try:
             formatted = tokenizer.apply_chat_template(
@@ -1077,29 +1081,20 @@ def generate_response(
                 add_generation_prompt=True,
             )
         except Exception:
-            formatted = (
-                f"System: {system_prompt}\nUser: {prompt}\nAssistant:"
-                if system_prompt
-                else f"User: {prompt}\nAssistant:"
-            )
+            formatted = fallback
     else:
-        formatted = (
-            f"System: {system_prompt}\nUser: {prompt}\nAssistant:"
-            if system_prompt
-            else f"User: {prompt}\nAssistant:"
-        )
+        formatted = fallback
     token_ids = tokenizer.encode(formatted).ids
     if not token_ids:
         raise ValueError("The configured tokenizer returned no prompt tokens")
     vocab_size = tokenizer.get_vocab_size()
     model_vocab = int(getattr(model, "vocab_size", vocab_size) or vocab_size)
-    track_vocab = max(vocab_size, model_vocab)
-    if any(token_id < 0 or token_id >= vocab_size for token_id in token_ids):
+    dynamic_vocab = hasattr(tokenizer, "decomp_rules")
+    input_limit = vocab_size if dynamic_vocab else min(vocab_size, model_vocab)
+    if any(token_id < 0 or token_id >= input_limit for token_id in token_ids):
         raise ValueError("Tokenizer prompt IDs exceed the active model vocabulary")
     ids = torch.tensor(token_ids, dtype=torch.long, device=device).unsqueeze(0)
     generated: list[int] = []
-    seen = torch.zeros(track_vocab, dtype=torch.bool, device=device)
-    token_counts = torch.zeros(track_vocab, dtype=torch.float32, device=device)
     is_lucid_model = (
         hasattr(model, "init_cache")
         or getattr(model, "_is_lucid", False)
@@ -1165,6 +1160,11 @@ def generate_response(
         else:
             logits, cache = _forward_generation_step(model, ids, cache, force_depth)
 
+        # A checkpoint can have a padded or smaller head than the tokenizer.
+        # Track exactly the logits we sample, including dynamic composites.
+        logits_limit = logits.shape[-1] if dynamic_vocab else min(vocab_size, logits.shape[-1])
+        seen = torch.zeros(logits_limit, dtype=torch.bool, device=device)
+        token_counts = torch.zeros(logits_limit, dtype=torch.float32, device=device)
         decode_depth = force_depth
         if is_lucid_model and decode_depth is None and getattr(model, "last_depth_choice", None) is not None:
             decode_depth = int(model.last_depth_choice[0].item())
@@ -1175,7 +1175,6 @@ def generate_response(
                 cancelled = True
                 break
             next_logits = logits[0, -1].float()
-            logits_limit = vocab_size if not hasattr(tokenizer, "decomp_rules") else seen.numel()
             if next_logits.numel() > logits_limit:
                 # Guard against unmapped dynamic composite IDs or padded vocab
                 next_logits = next_logits[:logits_limit]

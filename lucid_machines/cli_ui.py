@@ -551,6 +551,7 @@ def render_help_overview(prog: str | None = None) -> None:
                     "Self-learning cognitive agent harness (adaptive personas, skills, memory, --workspace, --mode)",
                 ),
                 ("chat", "Interactive terminal chat (supports checkpoints, HF, NVFP4, --transmute, or ollama:tag)"),
+                ("sessions", "Find a Polysom conversation to resume with chat --resume <ID>"),
                 ("infer", "Single-turn streaming generation with Reflex / Limbic / Cortex telemetry"),
                 ("scan", "Scan PC for Ollama (live status), Hugging Face, vLLM, Hermes, LM Studio & checkpoints"),
                 ("transmute", "Convert HF/SafeTensors into 3-Tier Triune (early-exit heads or native surgical KL)"),

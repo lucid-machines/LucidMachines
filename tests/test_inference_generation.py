@@ -49,6 +49,19 @@ class _Model:
 
 
 class TestSharedGeneration(unittest.TestCase):
+    def test_resume_with_tokenizer_larger_than_output_head(self):
+        tokenizer = _Tokenizer()
+        tokenizer.get_vocab_size = lambda: 12
+        model = _Model()
+        model.vocab_size = 8
+        response = generate_response(
+            model, tokenizer, "follow up", device="cpu", pad_token_id=0, eos_token_id=7,
+            temperature=0, max_new_tokens=3, repetition_penalty=1.2,
+            conversation_history=[{"role": "user", "content": "first"}, {"role": "assistant", "content": "reply"}],
+        )
+        self.assertEqual(response, "3")
+        self.assertEqual(tokenizer.prompts, ["User: first\nAssistant: reply\nUser: follow up\nAssistant:"])
+
     def test_locks_adaptive_route_after_prefill(self) -> None:
         model = _Model()
         tokenizer = _Tokenizer()

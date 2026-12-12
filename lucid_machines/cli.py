@@ -362,6 +362,9 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available CLI Commands")
+    sessions = subparsers.add_parser("sessions", help="List saved Polysom and KCX chats without loading a model")
+    sessions.add_argument("--workspace", default=".")
+    sessions.add_argument("--json", action="store_true")
 
     # 1. Studio command
     studio_parser = subparsers.add_parser("studio", help="Launch Polysom Studio Native Desktop / Browser Application")
@@ -1047,34 +1050,24 @@ def _chat_sessions_file(workspace: str | Path = ".") -> Path:
     return Path(workspace).expanduser().resolve(strict=False) / "checkpoints" / "chat_sessions.json"
 
 
-def _load_chat_session_messages(workspace: str | Path, session_id: str | None) -> list[dict[str, str]]:
-    if not session_id:
+def _load_chat_session_messages(
+    workspace: str | Path, session_id: str | None, *, new_id: str | None = None,
+) -> list[dict[str, str]]:
+    from lucid_machines.chat_store import read_sessions, turns
+
+    if session_id and new_id:
+        raise ValueError("Use either --resume or --session-id, not both.")
+    if not (session_id or new_id):
         return []
-    path = _chat_sessions_file(workspace)
-    if not path.is_file():
+    rows = read_sessions(_chat_sessions_file(workspace))
+    if new_id:
+        if any(row["id"] == new_id for row in rows):
+            raise ValueError(f"Conversation '{new_id}' already exists. Use --resume {new_id} to continue it.")
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        sessions = data.get("sessions") if isinstance(data, dict) else None
-        if isinstance(sessions, dict) and session_id in sessions:
-            msgs = sessions[session_id].get("messages") or []
-            return [
-                {"role": ("assistant" if m.get("isAssistant") or m.get("role") == "assistant" else "user"), "content": str(m.get("text") or m.get("content") or "")}
-                for m in msgs
-                if str(m.get("text") or m.get("content") or "").strip()
-            ]
-        if isinstance(sessions, list):
-            for s in sessions:
-                if isinstance(s, dict) and s.get("id") == session_id:
-                    msgs = s.get("messages") or []
-                    return [
-                        {"role": ("assistant" if m.get("isAssistant") or m.get("role") == "assistant" else "user"), "content": str(m.get("text") or m.get("content") or "")}
-                        for m in msgs
-                        if str(m.get("text") or m.get("content") or "").strip()
-                    ]
-    except Exception:
-        pass
-    return []
+    for row in rows:
+        if row["id"] == session_id:
+            return turns(row)
+    raise ValueError(f"Conversation '{session_id}' not found. Run kcx sessions to list conversations.")
 
 
 def _save_chat_session_messages(
@@ -1083,44 +1076,33 @@ def _save_chat_session_messages(
     model_name: str,
     history: list[dict[str, str]],
 ) -> None:
+    from datetime import datetime, timezone
+    from lucid_machines.chat_store import read_sessions, turns, write_sessions
+
     if not session_id:
         return
-    from lucid_machines.agents._storage import atomic_write_json
-
     path = _chat_sessions_file(workspace)
-    data: dict[str, Any] = {}
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                data = raw
-        except Exception:
-            data = {}
-    sessions = data.get("sessions")
-    if not isinstance(sessions, dict):
-        sessions = {}
-    title = next((m["content"][:48] for m in history if m.get("role") == "user" and m.get("content")), session_id)
-    now_str = time.strftime("%H:%M:%S")
-    sessions[session_id] = {
-        "id": session_id,
-        "title": title,
-        "model": model_name,
-        "updated_at": time.time(),
-        "messages": [
-            {
-                "id": f"kcx-{idx}",
-                "sender": "You" if m.get("role") == "user" else model_name,
-                "role": m.get("role", "user"),
-                "text": m.get("content", ""),
-                "isAssistant": m.get("role") == "assistant",
-                "time": now_str,
-            }
-            for idx, m in enumerate(history)
-        ],
+    rows = read_sessions(path)
+    previous = next((s for s in rows if s["id"] == session_id), {})
+    prior = turns(previous)
+    if prior != history[:len(prior)]:
+        raise ValueError("Conversation changed. Resume it with --resume or choose a new --session-id.")
+    now = datetime.now(timezone.utc)
+    messages = list(previous.get("messages", []))
+    for m in history[len(prior):]:
+        messages.append({
+            "id": f"kcx-{len(messages)}",
+            "sender": "User" if m["role"] == "user" else model_name,
+            "role": m["role"], "text": m["content"],
+            "isAssistant": m["role"] == "assistant", "time": now.astimezone().strftime("%H:%M:%S"),
+        })
+    title = next((m["content"][:48] for m in history if m["role"] == "user"), session_id)
+    current = {
+        "created_at": now.isoformat(), **previous, "id": session_id,
+        "title": previous.get("title") or title, "model": model_name,
+        "updated_at": now.isoformat(), "messages": messages,
     }
-    data["sessions"] = sessions
-    data["activeSessionId"] = session_id
-    atomic_write_json(path, data)
+    write_sessions(path, [current, *(s for s in rows if s["id"] != session_id)])
 
 
 def _assemble_cli_workspace_context(
@@ -1213,6 +1195,25 @@ def main() -> None:
 
     parser = build_cli_parser(prog=prog)
     args = parser.parse_args(argv)
+
+    if args.command == "sessions":
+        from lucid_machines.chat_store import read_sessions, turns
+
+        try:
+            rows = read_sessions(_chat_sessions_file(args.workspace))
+        except (OSError, ValueError) as exc:
+            _cli_fail(str(exc), code=1, use_json=args.json, command="sessions")
+        items = [{"id": s["id"], "title": s.get("title") or s["id"],
+                  "turns": sum(m["role"] == "user" for m in turns(s))} for s in rows]
+        if args.json:
+            _emit_json({"sessions": items})
+        elif items:
+            render_table("Saved conversations", [("ID", "left", "cyan"), ("Title", "left", "white"), ("Turns", "right", "green")],
+                         [[s["id"], s["title"], str(s["turns"])] for s in items])
+            render_notice("Continue with kcx chat --resume <ID> in the same workspace.", level="info")
+        else:
+            render_notice("No conversations yet. Start one with kcx chat --session-id demo.", level="info")
+        return
 
     if args.command == "studio":
         from lucid_machines.desktop import launch_desktop_app
@@ -1383,7 +1384,10 @@ def main() -> None:
             chat_args.extend(["--session-id", args.session_id])
         if getattr(args, "resume", None):
             chat_args.extend(["--resume", args.resume])
-        chat_main(chat_args)
+        try:
+            chat_main(chat_args)
+        except (OSError, ValueError) as exc:
+            _cli_fail(str(exc), code=1, use_json=False, command="chat")
 
     elif args.command in ("infer", "inference", "generate"):
         use_json = bool(getattr(args, "json", False))
@@ -1408,7 +1412,10 @@ def main() -> None:
         use_tools = bool(getattr(args, "tools", False))
         use_skills = bool(getattr(args, "skills", False))
         session_id = getattr(args, "resume", None) or getattr(args, "session_id", None)
-        prior_hist = _load_chat_session_messages(ws_dir, getattr(args, "resume", None))
+        try:
+            prior_hist = _load_chat_session_messages(ws_dir, args.resume, new_id=args.session_id)
+        except (OSError, ValueError) as exc:
+            _cli_fail(str(exc), code=1, use_json=use_json, command="infer")
 
         if use_tools or _is_byok_or_api_model_name(getattr(args, "model", None)):
             ws_ctx_block, matched_slugs, root_hash = _assemble_cli_workspace_context(
@@ -1452,6 +1459,7 @@ def main() -> None:
                 res_loop = run_agent_loop(
                     harness=harness,
                     goal=full_goal,
+                    conversation_history=prior_hist,
                     mode="react",
                     autonomy=getattr(args, "autonomy", "autonomous_sandbox"),
                     active_file=attached_files[0] if attached_files else None,
@@ -1588,6 +1596,7 @@ def main() -> None:
             ol_messages: list[dict[str, str]] = []
             if system_prompt:
                 ol_messages.append({"role": "system", "content": system_prompt})
+            ol_messages.extend(prior_hist[-8:])
             ol_messages.append({"role": "user", "content": prompt})
 
             if not use_json:
@@ -1610,6 +1619,10 @@ def main() -> None:
             except Exception as exc:
                 _cli_fail(f"Ollama inference failed: {exc}", code=1, use_json=use_json, command="infer")
 
+            if session_id:
+                _save_chat_session_messages(ws_dir, session_id, source, [
+                    *prior_hist, {"role": "user", "content": prompt}, {"role": "assistant", "content": ol_res["text"]},
+                ])
             if use_json:
                 _emit_json(
                     {
@@ -1732,6 +1745,7 @@ def main() -> None:
                     repetition_penalty=args.repetition_penalty,
                     max_new_tokens=args.max_tokens,
                     system_prompt=system_prompt,
+                    conversation_history=prior_hist[-8:],
                     seed=seed_val,
                     on_text=_on_text if stream else None,
                     return_info=True,
@@ -1744,6 +1758,10 @@ def main() -> None:
             if getattr(model, "_exit_manager", None) is not None and hasattr(model._exit_manager, "remove_hooks"):
                 model._exit_manager.remove_hooks()
 
+        if session_id:
+            _save_chat_session_messages(ws_dir, session_id, source, [
+                *prior_hist, {"role": "user", "content": prompt}, {"role": "assistant", "content": res["text"]},
+            ])
         route_used = res.get("route", last_route[0])
         vram_gb = round(torch.cuda.memory_allocated(device) / (1024**3), 2) if device.type == "cuda" else 0.0
         if use_json:
