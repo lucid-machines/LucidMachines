@@ -697,11 +697,11 @@
   const POLYSOM_LOGO_FALLBACK = 'assets/polysom-logo.svg';
   const renderPolysomLogo = (size = 32, extraStyle = {}) => {
     return e('svg', {
-      viewBox: '0 0 64 64',
+      viewBox: '0 0 48 48',
       width: size,
       height: size,
       role: 'img',
-      'aria-label': 'Polysom Studio Emblem',
+      'aria-label': 'Lucid Machines emblem',
       fill: 'none',
       style: {
         width: `${size}px`,
@@ -712,11 +712,11 @@
         ...extraStyle
       }
     },
-      e('rect', { x: 4, y: 4, width: 56, height: 56, rx: 14, fill: 'var(--bg-surface, #161426)', stroke: 'var(--primary, #8b5cf6)', strokeWidth: 2 }),
-      e('polygon', { points: '32,12 50,24 44,48 20,48 14,24', stroke: 'var(--primary, #8b5cf6)', strokeWidth: 2.2, fill: 'none' }),
-      e('circle', { cx: 32, cy: 32, r: 7, stroke: 'var(--accent-emerald, #10b981)', strokeWidth: 2, fill: 'none' }),
-      e('circle', { cx: 32, cy: 32, r: 2.5, fill: 'var(--primary, #8b5cf6)' }),
-      e('path', { d: 'M32 12v13M14 24l11 8M50 24l-11 8', stroke: 'var(--primary, #8b5cf6)', strokeWidth: 1.5, opacity: 0.7 })
+      e('path', { key: 'lid', d: 'M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z', stroke: 'currentColor', strokeWidth: 1.5 }),
+      e('path', { key: 'lashes', d: 'm8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4', stroke: 'currentColor', strokeWidth: 1.2 }),
+      e('ellipse', { key: 'iris', cx: 24, cy: 25, rx: 8.5, ry: 10.5, fill: 'currentColor' }),
+      e('ellipse', { key: 'pupil', cx: 24, cy: 25, rx: 3, ry: 5.5, fill: 'var(--bg-surface, #161426)' }),
+      e('circle', { key: 'glint', cx: 27, cy: 21, r: 1.8, fill: 'var(--bg-surface, #161426)' })
     );
   };
   const renderTriuneLogo = renderPolysomLogo;
