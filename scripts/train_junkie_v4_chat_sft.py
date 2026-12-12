@@ -36,7 +36,6 @@ from lucid_machines.data import load_tokenizer  # noqa: E402
 from lucid_machines.data.chat_format import build_assistant_only_loss_example  # noqa: E402
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
-from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
@@ -444,18 +443,24 @@ def _eval_chat_val_loss(
             with ctx_fn():
                 out = model(
                     x,
+                    targets=y,
                     num_loops=4,
                     return_dict=True,
-                    return_coda_hidden=True,
+                    use_chunked_ce=True,
+                    ce_chunk_size=1024,
+                    ignore_index=-100,
                     memory=memory,
                     cartridge_bank=cartridge_bank,
                     memory_alpha=memory_alpha,
-                    enable_calm_logit_fusion=calm_logit_fusion,
+                    enable_calm_logit_fusion=False,
                 )
-                if getattr(out, "coda_hidden", None) is not None:
-                    loss = chunked_cross_entropy_from_hidden(out.coda_hidden, model.lm_head, y)
-                else:
-                    loss = F.cross_entropy(out.logits.float().reshape(-1, out.logits.size(-1)), y.reshape(-1), ignore_index=-100)
+                loss = getattr(out, "lm_loss", None)
+                if loss is None:
+                    loss = F.cross_entropy(
+                        out.logits.float().reshape(-1, out.logits.size(-1)),
+                        y.reshape(-1),
+                        ignore_index=-100,
+                    )
                 losses.append(float(loss.item()))
     finally:
         random.setstate(rng_state)
@@ -710,25 +715,31 @@ def main() -> dict[str, Any]:
             with ctx_fn():
                 out = model(
                     x,
+                    targets=y,
                     num_loops=int(t_loops),
                     return_dict=True,
-                    return_coda_hidden=True,
+                    use_chunked_ce=True,
+                    ce_chunk_size=1024,
+                    ignore_index=-100,
                     memory=engram_mem,
                     cartridge_bank=cart_bank,
                     memory_alpha=float(args.memory_alpha),
-                    enable_calm_logit_fusion=bool(args.calm_logit_fusion),
+                    enable_calm_logit_fusion=False,
                 )
-                if getattr(out, "coda_hidden", None) is not None:
-                    loss = chunked_cross_entropy_from_hidden(out.coda_hidden, model.lm_head, y)
-                else:
-                    loss = F.cross_entropy(out.logits.float().reshape(-1, out.logits.size(-1)), y.reshape(-1), ignore_index=-100)
+                loss = getattr(out, "lm_loss", None)
+                if loss is None:
+                    loss = F.cross_entropy(
+                        out.logits.float().reshape(-1, out.logits.size(-1)),
+                        y.reshape(-1),
+                        ignore_index=-100,
+                    )
                 (loss / float(max(1, int(args.grad_accum)))).backward()
                 step_loss += float(loss.detach().item()) / float(max(1, int(args.grad_accum)))
 
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
 
-        if step == 1 or step % 10 == 0 or step % int(args.eval_every) == 0 or step == int(args.steps):
+        if step == 1 or step == start_step or step % 10 == 0 or step % int(args.eval_every) == 0 or step == int(args.steps):
             val_loss = None
             if step == 1 or step % int(args.eval_every) == 0 or step == int(args.steps):
                 val_loss = _eval_chat_val_loss(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import random
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -14,7 +14,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from lucid_machines.data.chat_format import format_conversation
-from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden
 from lucid_machines.trainer.evaluation import forward_causal_lm
 from lucid_machines.trainer.grpo import VerifiableTask, verify_rollout
 from lucid_machines.trainer.junkie_evolution import VerifiedReplayBuffer
@@ -315,22 +314,41 @@ class SelfBootstrappingRLVRTrainer:
             rollout_texts.append(self._decode(c_ids))
         return rollout_comp_ids, rollout_texts
 
+    def _amp_ctx(self) -> Any:
+        if self.device.type == "cuda" and torch.cuda.is_bf16_supported():
+            return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        return nullcontext()
+
+    def _single_sequence_logprobs(
+        self, seq: list[int], prompt_len: int, max_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        L = len(seq)
+        seq_t = torch.tensor(seq, dtype=torch.long, device=self.device).unsqueeze(0)
+        start = min(max_len - 1, max(0, prompt_len - 1))
+        end = max(start, min(max_len - 1, L - 1))
+        right_pad = max(0, (max_len - 1) - end)
+        if end <= start or L < 2:
+            zeros = torch.zeros((1, max(0, max_len - 1)), dtype=torch.float32, device=self.device)
+            return zeros, zeros
+
+        with self._amp_ctx():
+            logits, _ = forward_causal_lm(self.model, seq_t[:, :-1], force_depth=2)
+        comp_logits = logits[:, start:end, :].float()
+        comp_targets = seq_t[:, 1 + start : 1 + end]
+        comp_lp = F.log_softmax(comp_logits, dim=-1).gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)
+        tok_lp = F.pad(comp_lp, (start, right_pad))
+        mask = F.pad(torch.ones_like(comp_lp), (start, right_pad))
+        return tok_lp, mask
+
     def _sequence_logprobs(self, full_seqs: list[list[int]], prompt_len: int) -> tuple[torch.Tensor, torch.Tensor]:
         max_len = max(len(s) for s in full_seqs)
-        B = len(full_seqs)
-        padded = torch.zeros((B, max_len), dtype=torch.long, device=self.device)
-        comp_mask = torch.zeros((B, max_len - 1), dtype=torch.float32, device=self.device)
-        for bi, seq in enumerate(full_seqs):
-            L = len(seq)
-            padded[bi, :L] = torch.tensor(seq, dtype=torch.long, device=self.device)
-            if L > prompt_len:
-                comp_mask[bi, prompt_len - 1 : L - 1] = 1.0
-
-        logits, _ = forward_causal_lm(self.model, padded[:, :-1], force_depth=2)
-        targets = padded[:, 1:]
-        log_probs = F.log_softmax(logits.float(), dim=-1)
-        tok_lp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        return tok_lp * comp_mask, comp_mask.clamp_min(0.0)
+        rows_lp: list[torch.Tensor] = []
+        rows_mask: list[torch.Tensor] = []
+        for seq in full_seqs:
+            lp_i, mask_i = self._single_sequence_logprobs(seq, prompt_len, max_len)
+            rows_lp.append(lp_i)
+            rows_mask.append(mask_i)
+        return torch.cat(rows_lp, dim=0), torch.cat(rows_mask, dim=0)
 
     def _rft_replay_step(self) -> Optional[float]:
         if not self.verified_traces:
@@ -350,20 +368,29 @@ class SelfBootstrappingRLVRTrainer:
         if comp_start > 0:
             targets[:, :comp_start] = -100
 
-        used_chunked = False
         loss = None
-        if hasattr(self.model, "lm_head") and isinstance(getattr(self.model, "lm_head"), nn.Module):
+        with self._amp_ctx():
             try:
-                out = self.model(inp, num_loops=2, return_coda_hidden=True, return_dict=True)
-                hidden = getattr(out, "coda_hidden", None)
-                if hidden is not None:
-                    loss = chunked_cross_entropy_from_hidden(hidden, self.model.lm_head, targets)
-                    used_chunked = True
+                out = self.model(
+                    inp,
+                    targets=targets,
+                    num_loops=2,
+                    return_dict=True,
+                    use_chunked_ce=True,
+                    ce_chunk_size=1024,
+                    ignore_index=-100,
+                    enable_calm_logit_fusion=False,
+                )
+                loss = getattr(out, "lm_loss", None)
             except TypeError:
-                pass
-        if not used_chunked or loss is None:
-            logits, _ = forward_causal_lm(self.model, inp, force_depth=2)
-            loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
+                loss = None
+            if loss is None:
+                logits, _ = forward_causal_lm(self.model, inp, force_depth=2)
+                loss = F.cross_entropy(
+                    logits.float().reshape(-1, logits.size(-1)),
+                    targets.reshape(-1),
+                    ignore_index=-100,
+                )
 
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -407,18 +434,27 @@ class SelfBootstrappingRLVRTrainer:
 
         self.model.train()
         self.optimizer.zero_grad()
-        new_lp, mask = self._sequence_logprobs(full_seqs, len(prompt_ids))
+        max_len = max(len(s) for s in full_seqs)
         denom = mask.sum().clamp_min(1.0)
-        ratio = torch.exp((new_lp - old_lp).clamp(-10.0, 10.0))
-        adv_exp = adv.unsqueeze(1)
-        surr1 = ratio * adv_exp
-        surr2 = ratio.clamp(1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_exp
-        pg_loss = -(torch.minimum(surr1, surr2) * mask).sum() / denom
+        pg_loss_val = 0.0
+        kl_loss_val = 0.0
+        loss_val = 0.0
+        for bi, seq in enumerate(full_seqs):
+            new_lp_i, mask_i = self._single_sequence_logprobs(seq, len(prompt_ids), max_len)
+            ratio_i = torch.exp((new_lp_i - old_lp[bi : bi + 1]).clamp(-10.0, 10.0))
+            adv_i = adv[bi].view(1, 1)
+            surr1_i = ratio_i * adv_i
+            surr2_i = ratio_i.clamp(1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_i
+            pg_loss_i = -(torch.minimum(surr1_i, surr2_i) * mask_i).sum() / denom
 
-        kl_diff = (ref_lp - new_lp).clamp(-10.0, 10.0)
-        kl_loss = ((torch.exp(kl_diff) - kl_diff - 1.0) * mask).sum() / denom
-        loss = pg_loss + self.kl_coef * kl_loss
-        loss.backward()
+            kl_diff_i = (ref_lp[bi : bi + 1] - new_lp_i).clamp(-10.0, 10.0)
+            kl_loss_i = ((torch.exp(kl_diff_i) - kl_diff_i - 1.0) * mask_i).sum() / denom
+            loss_i = pg_loss_i + self.kl_coef * kl_loss_i
+            loss_i.backward()
+            pg_loss_val += float(pg_loss_i.detach().item())
+            kl_loss_val += float(kl_loss_i.detach().item())
+            loss_val += float(loss_i.detach().item())
+
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
 
@@ -431,9 +467,9 @@ class SelfBootstrappingRLVRTrainer:
             "step": float(self.step_idx),
             "task_id": task.task_id,
             "category": task.category,
-            "loss": float(loss.detach().item()),
-            "pg_loss": float(pg_loss.detach().item()),
-            "kl_loss": float(kl_loss.detach().item()),
+            "loss": loss_val,
+            "pg_loss": pg_loss_val,
+            "kl_loss": kl_loss_val,
             "mean_reward": float(mean_r.item()),
             "max_reward": float(reward_t.max().item()),
             "verified_traces": len(self.verified_traces),
