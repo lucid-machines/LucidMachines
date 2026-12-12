@@ -93,6 +93,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use_8bit_base", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--centroid_rank", type=int, default=64)
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
     parser.add_argument("--device", type=str, default="auto")
@@ -191,15 +192,21 @@ def main() -> dict[str, Any]:
         max_plastic_experts=int(args.max_trainable_plastic_experts),
         freeze_embeddings=bool(args.freeze_embeddings),
     )
-    trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = CentroidSteerOptimizer(
-        trainable,
+        model,
         lr=float(args.lr),
         weight_decay=0.01,
+        rank=int(args.centroid_rank),
         use_muon=True,
         use_triangular_core=True,
         surprise_orth_blend=True,
+        transport_drift_clip=1.0,
         use_8bit_base=bool(args.use_8bit_base),
+    )
+    print(
+        f"[Junkie v4 RLVR] CentroidSteerOptimizer groups: expert_subspace={len(optimizer.layer_groups)} "
+        f"muon={len(optimizer.muon_params)} base_8bit={len(optimizer.non_expert_params)} rank={args.centroid_rank}",
+        flush=True,
     )
 
     gen = ProgrammaticOriginalTaskGenerator(seed=int(args.seed))
