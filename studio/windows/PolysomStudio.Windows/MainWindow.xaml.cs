@@ -24,6 +24,9 @@ public partial class MainWindow : Window
     private bool _closing;
     private bool _backendRestarting;
     private Task? _backendMonitor;
+    private Task? _webViewWarmup;
+    private CoreWebView2Environment? _webViewEnvironment;
+    private bool _webViewHooksInstalled;
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
@@ -79,6 +82,10 @@ public partial class MainWindow : Window
                 StatusText.Text = $"Starting the local model engine ({nativeEngineTag})…";
             _pythonPath ??= FindPython(_workspaceRoot);
             _port = await FindStudioPortAsync();
+            // Warm the browser process while the Python backend boots. Creating
+            // WebView2 costs a second or more, and it has nothing to do with the
+            // engine, so overlapping them shortens time-to-first-paint.
+            _webViewWarmup ??= WarmWebViewEnvironmentAsync();
             StartBackend(_workspaceRoot, _pythonPath, _port);
 
             var baseUri = new Uri($"http://127.0.0.1:{_port}/");
@@ -197,20 +204,31 @@ public partial class MainWindow : Window
         catch (UnauthorizedAccessException) { }
     }
 
-    private async Task ShowStudioAsync(Uri baseUri)
-    {
-        StatusText.Text = "Opening Studio…";
-        var userDataFolder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LucidMachines", "PolysomStudio", "WebView2");
-        Directory.CreateDirectory(userDataFolder);
+    private static string WebViewUserDataFolder => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "LucidMachines", "PolysomStudio", "WebView2");
 
-        var options = new CoreWebView2EnvironmentOptions
-        {
-            AdditionalBrowserArguments = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan --renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-extensions --disable-component-update"
-        };
-        var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
-        await StudioView.EnsureCoreWebView2Async(env);
+    private static CoreWebView2EnvironmentOptions WebViewEnvironmentOptions() => new()
+    {
+        AdditionalBrowserArguments = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan --renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-extensions --disable-component-update"
+    };
+
+    private async Task WarmWebViewEnvironmentAsync()
+    {
+        if (_webViewEnvironment is not null) return;
+        Directory.CreateDirectory(WebViewUserDataFolder);
+        _webViewEnvironment = await CoreWebView2Environment.CreateAsync(
+            null, WebViewUserDataFolder, WebViewEnvironmentOptions());
+    }
+
+    private async Task PrepareWebViewAsync()
+    {
+        Directory.CreateDirectory(WebViewUserDataFolder);
+        // The launch panel is drawn behind an HwndHost, so the control itself must
+        // stay collapsed until the backend is ready. Only the browser process is
+        // warmed early; that is where most of the setup latency lives.
+        await WarmWebViewEnvironmentAsync();
+        await StudioView.EnsureCoreWebView2Async(_webViewEnvironment);
         // Match the web shell's first paint so navigation never flashes white.
         StudioView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 12, 11, 10);
         try
@@ -223,7 +241,14 @@ public partial class MainWindow : Window
         StudioView.CoreWebView2.Settings.IsStatusBarEnabled = false;
         StudioView.CoreWebView2.Settings.IsZoomControlEnabled = false;
         StudioView.CoreWebView2.Settings.IsPinchZoomEnabled = false;
-        StudioView.CoreWebView2.NavigationStarting += (_, args) =>
+        AttachWebViewHooks(StudioView.CoreWebView2);
+    }
+
+    private void AttachWebViewHooks(CoreWebView2 core)
+    {
+        if (_webViewHooksInstalled) return;
+        _webViewHooksInstalled = true;
+        core.NavigationStarting += (_, args) =>
         {
             if (Uri.TryCreate(args.Uri, UriKind.Absolute, out var target) &&
                 IPAddress.TryParse(target.Host, out var address) && IPAddress.IsLoopback(address) && target.Port == _port)
@@ -232,7 +257,7 @@ public partial class MainWindow : Window
             args.Cancel = true;
             OpenExternal(args.Uri);
         };
-        StudioView.CoreWebView2.NewWindowRequested += (_, args) =>
+        core.NewWindowRequested += (_, args) =>
         {
             args.Handled = true;
             OpenExternal(args.Uri);
@@ -240,7 +265,7 @@ public partial class MainWindow : Window
 
         try
         {
-            StudioView.CoreWebView2.WebMessageReceived += (_, args) =>
+            core.WebMessageReceived += (_, args) =>
             {
                 try
                 {
@@ -263,12 +288,46 @@ public partial class MainWindow : Window
 
         try
         {
-            StudioView.CoreWebView2.AddHostObjectToScript("polysomNative", new PolysomNativeBridge(_workspaceRoot));
+            core.AddHostObjectToScript("polysomNative", new PolysomNativeBridge(_workspaceRoot));
         }
         catch { }
+    }
 
-        StartupPanel.Visibility = Visibility.Collapsed;
-        StudioView.Visibility = Visibility.Visible;
+    private async Task ShowStudioAsync(Uri baseUri)
+    {
+        StatusText.Text = "Opening Studio…";
+        if (_webViewWarmup is not null)
+        {
+            try
+            {
+                await _webViewWarmup;
+            }
+            catch (Exception)
+            {
+                // Warmup is best effort; the real setup below reports failures.
+                _webViewWarmup = null;
+            }
+        }
+        await PrepareWebViewAsync();
+
+        // Keep the launch panel up until the page has actually rendered, so the
+        // hand-off is one clean cut instead of an empty dark frame.
+        var revealed = false;
+        void Reveal(object? sender, CoreWebView2NavigationCompletedEventArgs args)
+        {
+            if (revealed) return;
+            revealed = true;
+            StudioView.CoreWebView2.NavigationCompleted -= Reveal;
+            if (!args.IsSuccess)
+            {
+                StatusText.Text = $"Studio UI failed to load ({args.WebErrorStatus}). Use Try again to retry.";
+                return;
+            }
+            StartupPanel.Visibility = Visibility.Collapsed;
+            StudioView.Visibility = Visibility.Visible;
+            StudioView.Focus();
+        }
+        StudioView.CoreWebView2.NavigationCompleted += Reveal;
         StudioView.Source = baseUri;
     }
 
