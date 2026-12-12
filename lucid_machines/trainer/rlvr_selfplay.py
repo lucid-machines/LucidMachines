@@ -6,7 +6,7 @@ import json
 import random
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import sympy as sp
 import torch
@@ -440,20 +440,46 @@ class SelfBootstrappingRLVRTrainer:
             "rft_loss": float(rft_loss) if rft_loss is not None else -1.0,
         }
 
-    def train(self, steps: int, tasks: list[VerifiableTask], *, log_every: int = 5) -> dict[str, Any]:
+    def train(
+        self,
+        steps: int,
+        tasks: list[VerifiableTask],
+        *,
+        log_every: int = 5,
+        start_step: int = 0,
+        checkpoint_every: int = 0,
+        checkpoint_fn: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
         if not tasks:
             raise ValueError("tasks list must be non-empty")
         history: list[dict[str, Any]] = []
         n_steps = max(1, int(steps))
+        start_step = max(0, int(start_step))
+        self.step_idx = start_step
+        total_steps = start_step + n_steps
         for s in range(n_steps):
             task = tasks[s % len(tasks)]
             metrics = self.train_step(task)
             history.append(metrics)
-            if s == 0 or (s + 1) % max(1, int(log_every)) == 0 or s + 1 == n_steps:
+            done = start_step + s + 1
+            if s == 0 or done % max(1, int(log_every)) == 0 or done == total_steps:
                 print(
-                    f"[SelfPlay RLVR {s + 1}/{n_steps}] cat={task.category} reward={metrics['mean_reward']:.3f} "
+                    f"[SelfPlay RLVR {done}/{total_steps}] cat={task.category} reward={metrics['mean_reward']:.3f} "
                     f"loss={metrics['loss']:.4f} verified={metrics['verified_traces']}",
                     flush=True,
+                )
+            if (
+                checkpoint_fn is not None
+                and int(checkpoint_every) > 0
+                and done % int(checkpoint_every) == 0
+                and done != total_steps
+            ):
+                checkpoint_fn(
+                    {
+                        "rlvr_step": done,
+                        "verified_traces": len(self.verified_traces),
+                        "history": history,
+                    }
                 )
         summary = {
             "steps": n_steps,

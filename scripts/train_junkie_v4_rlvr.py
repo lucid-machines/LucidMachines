@@ -96,6 +96,13 @@ def main() -> dict[str, Any]:
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--resume_from",
+        type=Path,
+        default=None,
+        help="Resumable junkie_v4_rlvr_latest.pt; restores weights and step counter",
+    )
+    parser.add_argument("--save_every", type=int, default=25, help="Write junkie_v4_rlvr_latest.pt every N steps")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
@@ -121,10 +128,28 @@ def main() -> dict[str, Any]:
         flush=True,
     )
 
+    resume_ckpt: Optional[dict[str, Any]] = None
+    start_step = 0
+    verified_traces_seed = 0
+    source_ckpt = Path(args.checkpoint)
+    if args.resume_from is not None and Path(args.resume_from).is_file():
+        try:
+            resume_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=True)
+        except Exception:
+            resume_ckpt = torch.load(args.resume_from, map_location="cpu", weights_only=False)
+        start_step = int(resume_ckpt.get("rlvr_step", 0) or 0)
+        verified_traces_seed = int(resume_ckpt.get("verified_traces", 0) or 0)
+        source_ckpt = Path(args.resume_from)
+        print(
+            f"[Junkie v4 SelfPlay RLVR] resuming from {source_ckpt} at step {start_step}/{int(args.steps)} "
+            f"(optimizer state is fresh)",
+            flush=True,
+        )
+
     try:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        ckpt = torch.load(source_ckpt, map_location="cpu", weights_only=True)
     except Exception:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        ckpt = torch.load(source_ckpt, map_location="cpu", weights_only=False)
 
     model = build_junkie_v2_from_checkpoint(
         ckpt,
@@ -176,6 +201,10 @@ def main() -> dict[str, Any]:
     tasks = gen.generate_mixed_tasks(int(args.num_programmatic_tasks))
     tasks.extend(_load_gsm8k_train_tasks(args.gsm8k_train_jsonl, limit=max(0, int(args.num_programmatic_tasks) // 3)))
     random.shuffle(tasks)
+    # Keep the task stream identical to an uninterrupted run after a resume.
+    offset = start_step % max(1, len(tasks))
+    if offset:
+        tasks = tasks[offset:] + tasks[:offset]
 
     trainer = SelfBootstrappingRLVRTrainer(
         model=model,
@@ -193,17 +222,63 @@ def main() -> dict[str, Any]:
         rft_every=int(args.rft_every),
         use_tir=bool(args.use_tir),
     )
-    summary = trainer.train(int(args.steps), tasks)
 
-    ckpt_payload = {
+    def _checkpoint(reason: str, step: int, verified: int, extra: Optional[dict[str, Any]] = None) -> None:
+        payload = {
+            "model_state_dict": _export_standard_state_dict(model),
+            "model_config": dict(model.config.__dict__),
+            "stage": "junkie_v4_original_rlvr",
+            "steps": int(args.steps),
+            "rlvr_step": int(step),
+            "verified_traces": int(verified),
+            "resume_reason": reason,
+        }
+        if extra:
+            payload.update(extra)
+        if reason == "periodic":
+            print(f"[Junkie v4] Periodic checkpoint at step {step} -> {out_dir / 'junkie_v4_rlvr_latest.pt'}", flush=True)
+        _atomic_torch_save(payload, out_dir / "junkie_v4_rlvr_latest.pt")
+
+    def _save_periodic(state: dict[str, Any]) -> None:
+        _checkpoint(
+            "periodic",
+            int(state.get("rlvr_step", 0)),
+            int(state.get("verified_traces", 0)),
+            {"history": state.get("history", [])[-20:]},
+        )
+
+    remaining_steps = max(0, int(args.steps) - start_step)
+    if remaining_steps == 0:
+        summary = {
+            "steps": int(args.steps),
+            "verified_traces": verified_traces_seed,
+            "replay_path": str(out_dir / "verified_replay.sqlite"),
+            "final_mean_reward": 0.0,
+            "history": [],
+        }
+        print("[Junkie v4] RLVR already complete; re-writing final artefacts", flush=True)
+    else:
+        summary = trainer.train(
+            remaining_steps,
+            tasks,
+            start_step=start_step,
+            checkpoint_every=max(1, int(args.save_every)),
+            checkpoint_fn=_save_periodic,
+        )
+        summary["steps"] = int(args.steps)
+
+    final_payload = {
         "model_state_dict": _export_standard_state_dict(model),
         "model_config": dict(model.config.__dict__),
         "stage": "junkie_v4_original_rlvr",
         "steps": int(args.steps),
         "verified_traces": int(summary["verified_traces"]),
     }
-    _atomic_torch_save(ckpt_payload, out_dir / "junkie_v4_final.pt")
-    _atomic_torch_save(ckpt_payload, out_dir / "junkie_v4_best.pt")
+    _atomic_torch_save(final_payload, out_dir / "junkie_v4_final.pt")
+    _atomic_torch_save(final_payload, out_dir / "junkie_v4_best.pt")
+    latest = out_dir / "junkie_v4_rlvr_latest.pt"
+    if latest.is_file():
+        latest.unlink(missing_ok=True)
     _atomic_write_json(out_dir / "rlvr_run_summary.json", summary)
     print(f"[Junkie v4] Saved checkpoint -> {out_dir / 'junkie_v4_best.pt'}", flush=True)
     return summary

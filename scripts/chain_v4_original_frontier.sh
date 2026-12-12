@@ -130,9 +130,15 @@ fi
 CURRENT_STAGE="stage_14c_selfplay_rlvr"
 if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
     log "Stage 14c: Running 100% Original Self-Play RLVR + TIR (${V4_DIR})"
+    RLVR_RESUME_ARGS=()
+    if [ -f "${V4_DIR}/junkie_v4_rlvr_latest.pt" ]; then
+        RLVR_RESUME_ARGS=(--resume_from "${V4_DIR}/junkie_v4_rlvr_latest.pt")
+        log "Stage 14c: Resuming from ${V4_DIR}/junkie_v4_rlvr_latest.pt"
+    fi
     write_status "$CURRENT_STAGE" "running" "Self-Play RLVR + TIR across programmatic tasks and GSM8K train split"
     python3 -u scripts/train_junkie_v4_rlvr.py \
         --checkpoint "${V4_CHAT_DIR}/junkie_v4_chat_best.pt" \
+        "${RLVR_RESUME_ARGS[@]}" \
         --output_dir "$V4_DIR" \
         --tokenizer_path triune_tokenizer.json \
         --memory_dir "$V3_MEM" \
@@ -142,6 +148,7 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --steps 200 \
         --group_size 4 \
         --max_new_tokens 96 \
+        --save_every 25 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
