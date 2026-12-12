@@ -2,20 +2,43 @@
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
-        Title="Polysom Studio — Lucid Machines" Height="900" Width="1440" MinHeight="640" MinWidth="960"
+        Title="Polysom Studio - Lucid Machines" Height="900" Width="1440" MinHeight="640" MinWidth="960"
         Icon="..\polysom.ico"
         Background="{StaticResource StudioBackground}" Foreground="{StaticResource StudioForeground}"
         Closing="Window_Closing">
   <Grid>
     <wv2:WebView2 x:Name="StudioView" Visibility="Collapsed" />
-    <Border x:Name="StartupPanel" Background="{StaticResource StudioBackground}" Padding="36">
+    <Border x:Name="StartupPanel" Background="{StaticResource StudioBackground}" Padding="36" Opacity="1">
+      <Border.Triggers>
+        <EventTrigger RoutedEvent="FrameworkElement.Loaded">
+          <BeginStoryboard>
+            <Storyboard>
+              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.2" />
+            </Storyboard>
+          </BeginStoryboard>
+        </EventTrigger>
+      </Border.Triggers>
       <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="560">
-        <TextBlock Text="POLYSOM STUDIO" Foreground="{StaticResource StudioForeground}"
-                   FontSize="25" FontWeight="Bold" HorizontalAlignment="Center" />
-        <TextBlock x:Name="StatusText" Text="Starting the local model engine…" Margin="0,14,0,0"
-                   Foreground="#C9CDD4" FontSize="15" TextAlignment="Center" TextWrapping="Wrap" />
-        <ProgressBar x:Name="StartupProgress" IsIndeterminate="True" Height="4" Margin="0,24,0,0"
-                     Background="#30343B" Foreground="{StaticResource StudioAccent}" />
+        <Viewbox Width="58" Height="58" HorizontalAlignment="Center">
+          <Canvas Width="48" Height="48">
+            <Path Data="M3,25 C13,10 35,10 45,25 C35,40 13,40 3,25 Z"
+                  Stroke="{StaticResource StudioForeground}" StrokeThickness="1.5" />
+            <Path Data="M8,17 L5,13 M19,16 L17,11 M27,12 L27,4 M35,16 L37,11 M41,17 L44,13 M14,37 L12,41 M26,37 L26,43 M36,37 L38,41"
+                  Stroke="{StaticResource StudioForeground}" StrokeThickness="1.2"
+                  StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+            <Ellipse Canvas.Left="15.5" Canvas.Top="14.5" Width="17" Height="21" Fill="{StaticResource StudioForeground}" />
+            <Ellipse Canvas.Left="21" Canvas.Top="19.5" Width="6" Height="11" Fill="{StaticResource StudioBackground}" />
+            <Ellipse Canvas.Left="25.2" Canvas.Top="19.2" Width="3.6" Height="3.6" Fill="{StaticResource StudioBackground}" />
+          </Canvas>
+        </Viewbox>
+        <TextBlock Text="Polysom Studio" Foreground="{StaticResource StudioForeground}"
+                   FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,16,0,0" />
+        <TextBlock Text="LUCID MACHINES" Foreground="{StaticResource StudioAccent}"
+                   FontSize="11" FontWeight="Medium" HorizontalAlignment="Center" Margin="0,6,0,0" />
+        <TextBlock x:Name="StatusText" Text="Starting the local model engine..." Margin="0,26,0,0"
+                   Foreground="#B8AFA4" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" />
+        <ProgressBar x:Name="StartupProgress" IsIndeterminate="True" Height="3" Width="240" Margin="0,20,0,0"
+                     Background="#221E1A" Foreground="{StaticResource StudioAccent}" BorderThickness="0" />
         <Button x:Name="RetryButton" Content="Try again" Visibility="Collapsed" Margin="0,22,0,0"
                 Padding="16,8" HorizontalAlignment="Center" Click="RetryButton_Click" />
         <Button x:Name="SetupButton" Content="Install / repair Studio environment" Visibility="Collapsed" Margin="0,8,0,0"
