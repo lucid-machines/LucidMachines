@@ -3,8 +3,8 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Startup="Application_Startup">
   <Application.Resources>
-    <SolidColorBrush x:Key="StudioBackground" Color="#0A0B0E" />
-    <SolidColorBrush x:Key="StudioForeground" Color="#F3F4F6" />
-    <SolidColorBrush x:Key="StudioAccent" Color="#6366F1" />
+    <SolidColorBrush x:Key="StudioBackground" Color="#0C0B0A" />
+    <SolidColorBrush x:Key="StudioForeground" Color="#F4EEE6" />
+    <SolidColorBrush x:Key="StudioAccent" Color="#D99B76" />
   </Application.Resources>
 </Application>

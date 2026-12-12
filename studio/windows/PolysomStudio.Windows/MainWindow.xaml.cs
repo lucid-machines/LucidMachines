@@ -207,10 +207,12 @@ public partial class MainWindow : Window
 
         var options = new CoreWebView2EnvironmentOptions
         {
-            AdditionalBrowserArguments = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan --renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-gpu-shader-disk-cache --disable-extensions --disable-component-update --enable-low-end-device-mode"
+            AdditionalBrowserArguments = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan --renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-extensions --disable-component-update"
         };
         var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, options);
         await StudioView.EnsureCoreWebView2Async(env);
+        // Match the web shell's first paint so navigation never flashes white.
+        StudioView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 12, 11, 10);
         try
         {
             await StudioView.CoreWebView2.Profile.ClearBrowsingDataAsync(
