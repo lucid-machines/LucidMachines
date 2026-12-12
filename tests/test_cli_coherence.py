@@ -372,7 +372,8 @@ def test_train_steer_mode_and_packaging_eye_svg() -> None:
     )
     assert res_cent["config"]["steer_mode"] == "centroid"
 
-    assert "#7b3f3c" in POLYSOM_SVG_ICON
+    assert "Impossible-eye" in POLYSOM_SVG_ICON
+    assert "#903728" in POLYSOM_SVG_ICON
     assert "#f4ecda" in POLYSOM_SVG_ICON
     assert "gradient" not in POLYSOM_SVG_ICON.lower()
 

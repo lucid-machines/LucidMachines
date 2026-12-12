@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { canvasScale, frameClock } from "./canvasBudget";
 
 interface HeroCanvasProps {
   refracted: boolean;
@@ -356,6 +357,11 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
   useEffect(() => {
     const nextTarget = refracted ? 1 : 0;
     if (nextTarget === targetRef.current) return;
+    if (!triggerDrawRef.current) {
+      // The CSS fallback has no render loop to finish a portal transition.
+      targetRef.current = progressRef.current = nextTarget;
+      return;
+    }
     animFromRef.current = progressRef.current;
     targetRef.current = nextTarget;
     animStartRef.current = performance.now();
@@ -408,28 +414,43 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
     let desertTex: WebGLTexture | null = null;
     let skyTex: WebGLTexture | null = null;
     let bothLoaded = false;
+    let painted = false;
     let inView = true;
     let targetPx = 0;
     let targetPy = 0;
     let smoothPx = 0;
     let smoothPy = 0;
 
+    const frame = frameClock();
+    let lastScroll = -1;
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(320, Math.floor((rect.width || window.innerWidth) * dpr));
-      const h = Math.max(200, Math.floor((rect.height || window.innerHeight) * dpr));
+      const width = canvas.clientWidth || window.innerWidth;
+      const height = canvas.clientHeight || window.innerHeight;
+      // Both paintings are 1536 x 864. Supersampling them on a 4K screen
+      // spends millions of extra shader invocations without adding detail.
+      const dpr = canvasScale(width, height, window.devicePixelRatio, 1536 * 864);
+      const w = Math.max(1, Math.floor(width * dpr));
+      const h = Math.max(1, Math.floor(height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
+        gl.viewport(0, 0, w, h);
+        if (bothLoaded && frozenProgress !== null) drawFrame(performance.now());
       }
-      gl.viewport(0, 0, canvas.width, canvas.height);
     };
-    resize();
 
     const drawFrame = (now: number) => {
       rafId = 0;
-      if (closed || !bothLoaded) return;
+      if (closed || !bothLoaded || (frozenProgress === null && (!inView || document.hidden))) return;
+      const scrollY = window.scrollY;
+      const interacting = animStartRef.current !== null || scrollY !== lastScroll ||
+        Math.abs(targetPx - smoothPx) + Math.abs(targetPy - smoothPy) > 0.01;
+      const elapsed = frame(now, interacting ? 60 : 24);
+      if (!elapsed && frozenProgress === null) {
+        scheduleFrame();
+        return;
+      }
+      lastScroll = scrollY;
 
       if (frozenProgress !== null) {
         progressRef.current = frozenProgress;
@@ -445,9 +466,10 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         }
       }
 
-      smoothPx += (targetPx - smoothPx) * 0.07;
-      smoothPy += (targetPy - smoothPy) * 0.07;
-      const scrollNorm = Math.min(1, Math.max(0, window.scrollY / Math.max(1, window.innerHeight)));
+      const easing = 1 - Math.pow(0.93, elapsed * 0.06);
+      smoothPx += (targetPx - smoothPx) * easing;
+      smoothPy += (targetPy - smoothPy) * easing;
+      const scrollNorm = Math.min(1, Math.max(0, scrollY / Math.max(1, window.innerHeight)));
 
       gl.useProgram(program);
       if (vao) gl.bindVertexArray(vao);
@@ -465,10 +487,12 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
       if (uScroll) gl.uniform1f(uScroll, scrollNorm);
       if (uPointer) gl.uniform2f(uPointer, smoothPx, smoothPy);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      if (frozenProgress === null && !document.hidden && inView) {
-        rafId = window.requestAnimationFrame(drawFrame);
+      if (!painted) {
+        painted = true;
+        setReady(true);
       }
+
+      scheduleFrame();
     };
 
     const scheduleFrame = () => {
@@ -483,7 +507,18 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         rafId = window.requestAnimationFrame(drawFrame);
       }
     };
-    triggerDrawRef.current = scheduleFrame;
+    resize();
+
+    // Leave the CSS paintings and portal usable if the GPU context goes away.
+    const onContextLost = () => {
+      closed = true;
+      triggerDrawRef.current = null;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      animStartRef.current = null;
+      onTransRef.current?.(false);
+      setReady(false);
+    };
+    canvas.addEventListener("webglcontextlost", onContextLost);
 
     const desertImg = new Image();
     const skyImg = new Image();
@@ -501,8 +536,11 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         desertTex = createTextureFromImage(gl, 0, desertImg);
         skyTex = createTextureFromImage(gl, 1, skyImg);
         bothLoaded = true;
-        setReady(true);
-        drawFrame(performance.now());
+        if (frozenProgress !== null) drawFrame(performance.now());
+        else {
+          triggerDrawRef.current = scheduleFrame;
+          scheduleFrame();
+        }
       }
     };
 
@@ -548,6 +586,8 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         : null;
     observer?.observe(canvas);
 
+    const resizeObserver = new ResizeObserver(resize);
+    resizeObserver.observe(canvas);
     window.addEventListener("resize", resize, { passive: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
     window.addEventListener("pointerleave", onPointerLeave, { passive: true });
@@ -556,10 +596,12 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
     return () => {
       closed = true;
       triggerDrawRef.current = null;
+      canvas.removeEventListener("webglcontextlost", onContextLost);
       desertImg.removeEventListener("load", tryCompleteLoad);
       skyImg.removeEventListener("load", tryCompleteLoad);
       if (rafId) window.cancelAnimationFrame(rafId);
       observer?.disconnect();
+      resizeObserver.disconnect();
       window.removeEventListener("resize", resize);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerleave", onPointerLeave);

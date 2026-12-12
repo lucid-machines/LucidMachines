@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { canvasScale, frameClock } from "./canvasBudget";
 
 interface ManifoldCanvasProps {
   type: number;
@@ -690,14 +691,17 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     let smoothYaw = userYaw;
     let smoothPitch = userPitch;
     let currentDpr = 1;
+    let w = 680;
+    let h = 420;
+    const frame = frameClock();
 
     const resize = () => {
       // Measure unrotated layout box via clientWidth/clientHeight so panel rotation never causes buffer skew
-      const cw = canvas.clientWidth || 680;
-      const ch = canvas.clientHeight || 420;
-      currentDpr = Math.min(window.devicePixelRatio || 1, 2);
-      const pw = Math.floor(cw * currentDpr);
-      const ph = Math.floor(ch * currentDpr);
+      w = canvas.clientWidth || 680;
+      h = canvas.clientHeight || 420;
+      currentDpr = canvasScale(w, h, window.devicePixelRatio, 1024 * 768);
+      const pw = Math.floor(w * currentDpr);
+      const ph = Math.floor(h * currentDpr);
       if (canvas.width !== pw || canvas.height !== ph) {
         canvas.width = pw;
         canvas.height = ph;
@@ -709,20 +713,26 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
       rafId = 0;
       if (closed || !inView || document.hidden) return;
 
-      const w = canvas.clientWidth || 680;
-      const h = canvas.clientHeight || 420;
+      const elapsed = frame(now, dragging ? 60 : 30);
+      if (!elapsed) {
+        schedule();
+        return;
+      }
+      const steps = elapsed * 0.06;
       const t = now * 0.001;
 
       if (!dragging) {
-        userYaw += velYaw;
-        userPitch += velPitch;
-        velYaw *= 0.92;
-        velPitch *= 0.9;
+        const yawDecay = Math.pow(0.92, steps);
+        const pitchDecay = Math.pow(0.9, steps);
+        userYaw += velYaw * (1 - yawDecay) / 0.08;
+        userPitch += velPitch * (1 - pitchDecay) / 0.1;
+        velYaw *= yawDecay;
+        velPitch *= pitchDecay;
         if (Math.abs(velYaw) < 1e-5) velYaw = 0;
         if (Math.abs(velPitch) < 1e-5) velPitch = 0;
 
         if (type !== 1) {
-          userYaw += 0.002;
+          userYaw += 0.002 * steps;
         }
       }
 
@@ -732,8 +742,9 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
       userPitch = Math.max(-0.45, Math.min(0.58, userPitch));
 
       const idleBreathYaw = type === 1 && !dragging ? Math.sin(t * 0.55) * 0.12 : 0;
-      smoothYaw += (userYaw + idleBreathYaw + hoverX * 0.18 - smoothYaw) * 0.1;
-      smoothPitch += (userPitch + hoverY * 0.14 - smoothPitch) * 0.1;
+      const easing = 1 - Math.pow(0.9, steps);
+      smoothYaw += (userYaw + idleBreathYaw + hoverX * 0.18 - smoothYaw) * easing;
+      smoothPitch += (userPitch + hoverY * 0.14 - smoothPitch) * easing;
 
       // Identity clear across full physical pixel backing store so zero smear stripes remain
       ctx.save();
@@ -820,6 +831,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerup", onUp);
+    canvas.addEventListener("pointercancel", onLeave);
     canvas.addEventListener("pointerleave", onLeave);
     window.addEventListener("resize", resize, { passive: true });
     document.addEventListener("visibilitychange", onVis);
@@ -834,6 +846,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
       canvas.removeEventListener("pointerdown", onDown);
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);
+      canvas.removeEventListener("pointercancel", onLeave);
       canvas.removeEventListener("pointerleave", onLeave);
       window.removeEventListener("resize", resize);
       document.removeEventListener("visibilitychange", onVis);

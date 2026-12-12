@@ -694,31 +694,14 @@
     return null;
   };
 
-  const POLYSOM_LOGO_FALLBACK = 'assets/polysom-logo.svg';
-  const renderPolysomLogo = (size = 32, extraStyle = {}) => {
-    return e('svg', {
-      viewBox: '0 0 48 48',
+  const renderPolysomLogo = (size = 32, extraStyle = {}) =>
+    e('img', {
+      src: 'assets/polysom-logo.svg',
+      alt: 'Lucid Machines',
       width: size,
       height: size,
-      role: 'img',
-      'aria-label': 'Lucid Machines emblem',
-      fill: 'none',
-      style: {
-        width: `${size}px`,
-        height: `${size}px`,
-        display: 'inline-block',
-        verticalAlign: 'middle',
-        flexShrink: 0,
-        ...extraStyle
-      }
-    },
-      e('path', { key: 'lid', d: 'M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z', stroke: 'currentColor', strokeWidth: 1.5 }),
-      e('path', { key: 'lashes', d: 'm8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4', stroke: 'currentColor', strokeWidth: 1.2 }),
-      e('ellipse', { key: 'iris', cx: 24, cy: 25, rx: 8.5, ry: 10.5, fill: 'currentColor' }),
-      e('ellipse', { key: 'pupil', cx: 24, cy: 25, rx: 3, ry: 5.5, fill: 'var(--bg-surface, #161426)' }),
-      e('circle', { key: 'glint', cx: 27, cy: 21, r: 1.8, fill: 'var(--bg-surface, #161426)' })
-    );
-  };
+      style: { display: 'inline-block', verticalAlign: 'middle', flexShrink: 0, borderRadius: '20%', ...extraStyle }
+    });
   const renderTriuneLogo = renderPolysomLogo;
 
   const renderIcon = (name, size = 18, extraStyle = {}) => {

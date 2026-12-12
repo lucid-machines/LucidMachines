@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if (( $# > 1 )) || [[ $# == 1 && $1 != --stop-after-chat ]]; then
+    echo "Usage: $0 [--stop-after-chat]" >&2
+    exit 2
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -22,6 +27,8 @@ STATUS_JSON="${V4_DIR}/v4_chain_status.json"
 LOG_FILE="${V4_DIR}/v4_chain.log"
 CURRENT_STAGE="init"
 mkdir -p "$V4_CHAT_DIR" "$V4_DIR" benchmarks release
+exec 9>"$V4_DIR/.chain.lock"
+flock -n 9 || { echo "Another v4 training chain is active." >&2; exit 1; }
 
 log() {
     printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" | tee -a "$LOG_FILE"
@@ -124,6 +131,13 @@ if [ ! -f "$V4_CHAT_FINAL" ]; then
         --save_every 50 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
+fi
+
+if [[ ${1:-} == --stop-after-chat ]]; then
+    test -s "$V4_CHAT_FINAL"
+    write_status "$CURRENT_STAGE" "paused" "Chat SFT complete; stopped before RLVR by request"
+    log "Chat SFT complete; stopped before RLVR by request"
+    exit 0
 fi
 
 # Stage 14c: 100% Original Self-Play RLVR + Tool-Integrated Reasoning (starting from Chat-tuned checkpoint)

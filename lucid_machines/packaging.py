@@ -18,15 +18,8 @@ from typing import Any, Dict
 
 WORKSPACE_ROOT = Path(__file__).resolve().parent.parent
 
-POLYSOM_SVG_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="256" height="256">
-  <rect width="48" height="48" rx="8" fill="#f4ecda"/>
-  <path d="M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z" fill="none" stroke="#7b3f3c" stroke-width="1.5"/>
-  <path d="m8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4" stroke="#7b3f3c" stroke-width="1.2"/>
-  <ellipse cx="24" cy="25" rx="8.5" ry="10.5" fill="#7b3f3c"/>
-  <ellipse cx="24" cy="25" rx="3" ry="5.5" fill="#f4ecda"/>
-  <circle cx="27" cy="21" r="1.8" fill="#f4ecda"/>
-</svg>
-"""
+# Ship the same icon in desktop bundles and the packaged Studio web client.
+POLYSOM_SVG_ICON = (WORKSPACE_ROOT / "studio" / "src" / "polysom-logo.svg").read_text(encoding="utf-8")
 
 
 def _make_executable(path: Path) -> None:

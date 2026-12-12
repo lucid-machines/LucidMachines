@@ -27,6 +27,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="..\polysom.ico" Link="polysom.ico" />
+    <Resource Include="..\lucid-machines.png" Link="lucid-machines.png" />
     <Content Include="lucid_machines_core.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('lucid_machines_core.dll')" />
   </ItemGroup>
   <ItemGroup>

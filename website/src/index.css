@@ -248,26 +248,9 @@
   color: var(--ink);
 }
 .brand-symbol {
-  width: 42px;
-  height: 42px;
-}
-.brand-letters {
-  display: flex;
-  flex-direction: column;
-}
-.brand-letters strong {
-  font-family: var(--serif);
-  font-size: 36px;
-  font-weight: 400;
-  line-height: 0.76;
-  letter-spacing: -0.045em;
-}
-.brand-letters > span {
-  margin: 8px 0 0 1px;
-  font-size: 8px;
-  font-weight: 600;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
+  display: block;
+  width: 58px;
+  height: 75px;
 }
 .desktop-nav {
   display: flex;
@@ -368,7 +351,8 @@
   position: relative;
   flex: 1 0 auto;
   min-height: max(560px, calc(100svh - 91px));
-  overflow: hidden;
+  /* The oversized artwork must not create a second scrollport on focus. */
+  overflow: clip;
   isolation: isolate;
 }
 .hero-art {
@@ -391,6 +375,13 @@
 }
 .hero-webgl-canvas.is-ready {
   opacity: 1;
+}
+/* Once the canvas has faded in, retire the two full-size fallback layers. */
+.hero-art:has(.hero-webgl-canvas.is-ready) .dream-world {
+  visibility: hidden;
+  will-change: auto;
+  transform: none;
+  transition: visibility 0s 420ms;
 }
 .atmospheric-veil {
   position: absolute;
@@ -511,8 +502,12 @@
 .hero-copy {
   position: relative;
   z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 42px;
   min-height: inherit;
-  padding: 175px var(--gutter) 0;
+  padding: 175px var(--gutter) 62px;
   pointer-events: none;
 }
 .hero-copy h1 {
@@ -533,9 +528,8 @@
   letter-spacing: -0.045em;
 }
 .hero-introduction {
-  position: absolute;
-  bottom: 62px;
-  left: var(--gutter);
+  position: relative;
+  margin-top: auto;
   width: 305px;
   max-width: calc(100% - 48px);
   padding: 22px 25px 23px;
@@ -697,7 +691,7 @@
   padding: 9px 15px;
   border: 1px solid rgb(246 234 214 / 48%);
   border-radius: 30px;
-  background: rgb(246 234 214 / 16%);
+  background: rgb(38 22 32 / 72%);
   color: #f6ead6;
   font-size: 10.5px;
   font-weight: 600;
@@ -1905,14 +1899,8 @@
   color: #f4e5cb;
 }
 .brand-footer .brand-symbol {
-  width: 34px;
-  height: 34px;
-}
-.brand-footer .brand-letters strong {
-  font-size: 29px;
-}
-.brand-footer .brand-letters > span {
-  font-size: 6px;
+  width: 74px;
+  height: 96px;
 }
 .footer-navigation nav {
   display: flex;
@@ -2278,7 +2266,6 @@
     object-position: 60% center;
   }
   .hero-introduction {
-    bottom: 58px;
     width: 280px;
   }
   .dream-seal {
@@ -2597,15 +2584,8 @@
     margin: 0 24px;
   }
   .brand-symbol {
-    width: 36px;
-    height: 36px;
-  }
-  .brand-letters strong {
-    font-size: 31px;
-  }
-  .brand-letters > span {
-    font-size: 9px;
-    margin-top: 7px;
+    width: 48px;
+    height: 62px;
   }
   .hero-overline {
     top: 88px;
@@ -2620,7 +2600,9 @@
   }
   .hero-copy {
     padding-top: 138px;
-    padding-right: 15px;
+    padding-inline: 24px;
+    padding-bottom: 60px;
+    gap: 210px;
   }
   .hero-copy h1 {
     font-size: clamp(56px, 16.5vw, 100px);
@@ -2637,9 +2619,8 @@
     object-position: 59% center;
   }
   .hero-introduction {
-    bottom: 24px;
-    left: 24px;
-    width: min(280px, calc(100% - 48px));
+    width: min(280px, 100%);
+    max-width: 100%;
     padding: 18px;
   }
   .note-heading {
@@ -2655,7 +2636,8 @@
   }
   .dream-seal {
     right: 20px;
-    bottom: 288px;
+    top: 41%;
+    bottom: auto;
     width: 104px;
     height: 104px;
   }
@@ -2672,7 +2654,8 @@
   }
   .perspective-control {
     right: 24px;
-    bottom: 236px;
+    top: calc(41% + 116px);
+    bottom: auto;
     padding: 8px 12px;
     font-size: 10px;
   }
@@ -3748,13 +3731,8 @@
   }
 }
 
-.symbol-iris {
-  transform: translate3d(var(--eye-x, 0px), var(--eye-y, 0px), 0);
-  transform-origin: 24px 25px;
-  will-change: transform;
-}
 .symbol-lid {
-  transform-origin: 24px 25px;
+  transform-origin: 750px 500px;
   animation: eye-blink 9s ease-in-out infinite;
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ImpossibleEye } from "./ImpossibleEye";
 
 export type ContactChannel = "general" | "founder";
 
@@ -184,25 +185,7 @@ export function ContactModal({ preset, onClose, returnFocusTo }: ContactModalPro
       <div className="dialog-content">
         <div className="dialog-header">
           <div className="brand" aria-hidden="true">
-            <svg viewBox="0 0 48 48" fill="none" className="brand-symbol">
-              <path
-                d="M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z"
-                stroke="currentColor"
-                strokeWidth="1.5"
-              />
-              <path
-                d="m8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4"
-                stroke="currentColor"
-                strokeWidth="1.2"
-              />
-              <ellipse cx="24" cy="25" rx="8.5" ry="10.5" fill="currentColor" />
-              <ellipse cx="24" cy="25" rx="3" ry="5.5" fill="var(--symbol-center, var(--paper))" />
-              <circle cx="27" cy="21" r="1.8" fill="var(--symbol-center, var(--paper))" />
-            </svg>
-            <span className="brand-letters">
-              <strong>lucid</strong>
-              <span>machines</span>
-            </span>
+            <ImpossibleEye signature className="brand-symbol" />
           </div>
           <button
             type="button"

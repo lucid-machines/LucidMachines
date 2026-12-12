@@ -1,6 +1,8 @@
+<p align="center"><img src="website/public/lucid-machines.png" width="160" alt="Lucid Machines"></p>
+
 # Lucid Machines (`v1.0.0`) — Triune Architecture, Junkie & Polysom Studio
 
-**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **GitHub:** [https://github.com/lucid-machines/triune](https://github.com/lucid-machines/triune) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
+**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
 
 **Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.0.0** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural flagship model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
 

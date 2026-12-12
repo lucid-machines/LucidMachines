@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ImpossibleEye as Symbol } from "./components/ImpossibleEye";
 import { SystemDrawing } from "./components/SystemDrawing";
 import { SurrealStudy } from "./components/SurrealStudy";
 import { ContactModal, type ContactPreset } from "./components/ContactModal";
@@ -154,30 +155,6 @@ function Arrow({ diagonal = true }: { diagonal?: boolean }) {
   );
 }
 
-function Symbol({ className = "" }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 48 48" fill="none" className={className} aria-hidden="true">
-      <g className="symbol-lid">
-        <path
-          d="M3 25C13 10 35 10 45 25 35 40 13 40 3 25Z"
-          stroke="currentColor"
-          strokeWidth="1.5"
-        />
-        <path
-          d="m8 17-3-4m11-1-2-5m10 3V4m8 8 2-5m6 10 3-4M14 37l-2 4m12-3v6m10-7 2 4"
-          stroke="currentColor"
-          strokeWidth="1.2"
-        />
-      </g>
-      <g className="symbol-iris">
-        <ellipse cx="24" cy="25" rx="8.5" ry="10.5" fill="currentColor" />
-        <ellipse cx="24" cy="25" rx="3" ry="5.5" fill="var(--symbol-center, var(--paper))" />
-        <circle cx="27" cy="21" r="1.8" fill="var(--symbol-center, var(--paper))" />
-      </g>
-    </svg>
-  );
-}
-
 function Brand({ footer = false, onNavigate }: { footer?: boolean; onNavigate?: () => void }) {
   return (
     <a
@@ -186,11 +163,7 @@ function Brand({ footer = false, onNavigate }: { footer?: boolean; onNavigate?: 
       aria-label="Lucid Machines home"
       onClick={onNavigate}
     >
-      <Symbol className="brand-symbol" />
-      <span className="brand-letters">
-        <strong>lucid</strong>
-        <span>machines</span>
-      </span>
+      <Symbol signature className="brand-symbol" />
     </a>
   );
 }
@@ -255,11 +228,10 @@ export default function App() {
     }
 
     const targets = Array.from(document.querySelectorAll<HTMLElement>("[data-reveal]"));
-    for (const el of targets) {
-      if (el.getBoundingClientRect().top < window.innerHeight * 0.96) {
-        el.classList.add("is-visible");
-      }
-    }
+    const initiallyVisible = targets.filter(
+      (el) => el.getBoundingClientRect().top < window.innerHeight * 0.96,
+    );
+    initiallyVisible.forEach((el) => el.classList.add("is-visible"));
     const revealObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
@@ -276,44 +248,54 @@ export default function App() {
     });
 
     let rafId = 0;
-    let lastScrollY = window.scrollY;
-    let curHeroParallax = Math.min(80, lastScrollY * 0.14);
-    let curVel = 0;
-    const parallaxEls = Array.from(document.querySelectorAll<HTMLElement>("[data-parallax]"));
-    const curOffsets = parallaxEls.map(() => 0);
+    const progressBar = document.querySelector<HTMLElement>(".scroll-progress-bar");
+    const heroArt = heroCompRef.current?.querySelector<HTMLElement>(".hero-art");
+    let curHeroParallax = Math.min(80, window.scrollY * 0.14);
+    const parallax = Array.from(document.querySelectorAll<HTMLElement>("[data-parallax]"), el => ({
+      el, factor: Number(el.dataset.parallax), offset: 0, target: 0,
+    }));
+
+    let needsMeasurement = true;
+    let targetHeroParallax = curHeroParallax;
+    const measureScroll = () => {
+      const scrollY = window.scrollY;
+      const height = window.innerHeight;
+      const maxScroll = Math.max(1, rootEl.scrollHeight - height);
+      const progress = Math.min(1, Math.max(0, scrollY / maxScroll));
+      // Batch layout reads before writing transforms. Don't chase the
+      // transformed positions of artwork several screens away.
+      if (!reduced) {
+        for (const item of parallax) {
+          const rect = item.el.getBoundingClientRect();
+          if (rect.bottom < -160 || rect.top > height + 160) {
+            item.target = item.offset;
+            continue;
+          }
+          item.target = (height / 2 - rect.top + item.offset - rect.height / 2) * item.factor;
+        }
+      }
+      progressBar?.style.setProperty("--scroll-progress", progress.toFixed(4));
+      targetHeroParallax = Math.min(80, scrollY * 0.14);
+    };
 
     const stepScrollMotion = () => {
       rafId = 0;
-      const scrollY = window.scrollY;
-      const maxScroll = Math.max(1, rootEl.scrollHeight - window.innerHeight);
-      const progress = Math.min(1, Math.max(0, scrollY / maxScroll));
-      rootEl.style.setProperty("--scroll-progress", progress.toFixed(4));
-
+      if (needsMeasurement) {
+        measureScroll();
+        needsMeasurement = false;
+      }
       if (reduced) return;
 
-      const deltaY = scrollY - lastScrollY;
-      lastScrollY = scrollY;
-      const targetVel = Math.max(-18, Math.min(18, deltaY * 0.35));
-      curVel += (targetVel - curVel) * 0.16;
-      curVel *= 0.92;
-      rootEl.style.setProperty("--scroll-vel", curVel.toFixed(2));
-
-      const targetHeroParallax = Math.min(80, scrollY * 0.14);
       curHeroParallax += (targetHeroParallax - curHeroParallax) * 0.14;
-      rootEl.style.setProperty("--hero-parallax", `${curHeroParallax.toFixed(1)}px`);
+      heroArt?.style.setProperty("--hero-parallax", `${curHeroParallax.toFixed(1)}px`);
 
-      let active = Math.abs(targetHeroParallax - curHeroParallax) > 0.08 || Math.abs(curVel) > 0.05;
+      let active = Math.abs(targetHeroParallax - curHeroParallax) > 0.08;
 
-      for (let i = 0; i < parallaxEls.length; i++) {
-        const el = parallaxEls[i];
-        const factor = parseFloat(el.dataset.parallax || "0.06");
-        const rect = el.getBoundingClientRect();
-        const centerOffset = rect.top + rect.height * 0.5 - window.innerHeight * 0.5;
-        const targetOffset = -centerOffset * factor;
-        const nextOffset = curOffsets[i] + (targetOffset - curOffsets[i]) * 0.12;
-        if (Math.abs(targetOffset - nextOffset) > 0.08) active = true;
-        curOffsets[i] = nextOffset;
-        el.style.setProperty("--parallax-y", `${nextOffset.toFixed(1)}px`);
+      for (const item of parallax) {
+        if (Math.abs(item.target - item.offset) <= 0.08) continue;
+        item.offset += (item.target - item.offset) * 0.12;
+        item.el.style.setProperty("--parallax-y", `${item.offset.toFixed(1)}px`);
+        active = true;
       }
 
       if (active) {
@@ -322,6 +304,7 @@ export default function App() {
     };
 
     const onScroll = () => {
+      needsMeasurement = true;
       if (!rafId) rafId = window.requestAnimationFrame(stepScrollMotion);
     };
     stepScrollMotion();
@@ -342,7 +325,7 @@ export default function App() {
     const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
     if (reduced) return;
 
-    const rootEl = document.documentElement;
+    const irises = document.querySelectorAll<SVGElement>(".symbol-iris");
     let targetEyeX = 0;
     let targetEyeY = 0;
     let curEyeX = 0;
@@ -356,14 +339,12 @@ export default function App() {
       ty: number;
       cx: number;
       cy: number;
-      sx: number;
-      sy: number;
       active: boolean;
     }
 
     const items: SpringItem[] = [];
     document.querySelectorAll<HTMLElement>("[data-tilt]").forEach((el) => {
-      items.push({ el, mode: "tilt", tx: 0, ty: 0, cx: 0, cy: 0, sx: 50, sy: 50, active: false });
+      items.push({ el, mode: "tilt", tx: 0, ty: 0, cx: 0, cy: 0, active: false });
     });
     document.querySelectorAll<HTMLElement>("[data-magnetic]").forEach((el) => {
       items.push({
@@ -373,8 +354,6 @@ export default function App() {
         ty: 0,
         cx: 0,
         cy: 0,
-        sx: 50,
-        sy: 50,
         active: false,
       });
     });
@@ -385,8 +364,9 @@ export default function App() {
 
       curEyeX += (targetEyeX - curEyeX) * 0.14;
       curEyeY += (targetEyeY - curEyeY) * 0.14;
-      rootEl.style.setProperty("--eye-x", `${curEyeX.toFixed(2)}px`);
-      rootEl.style.setProperty("--eye-y", `${curEyeY.toFixed(2)}px`);
+      for (const iris of irises) {
+        iris.setAttribute("transform", `translate(${(curEyeX * 19).toFixed(1)} ${(curEyeY * 8).toFixed(1)})`);
+      }
       if (Math.abs(targetEyeX - curEyeX) > 0.03 || Math.abs(targetEyeY - curEyeY) > 0.03) {
         keepGoing = true;
       }
@@ -399,8 +379,6 @@ export default function App() {
           if (item.mode === "tilt") {
             item.el.style.setProperty("--tilt-rx", `${item.cy.toFixed(2)}deg`);
             item.el.style.setProperty("--tilt-ry", `${item.cx.toFixed(2)}deg`);
-            item.el.style.setProperty("--sheen-x", `${item.sx.toFixed(1)}%`);
-            item.el.style.setProperty("--sheen-y", `${item.sy.toFixed(1)}%`);
           } else {
             item.el.style.setProperty("--mag-x", `${item.cx.toFixed(2)}px`);
             item.el.style.setProperty("--mag-y", `${item.cy.toFixed(2)}px`);
@@ -437,8 +415,6 @@ export default function App() {
         if (item.mode === "tilt") {
           item.tx = nx * 6.5;
           item.ty = -ny * 6.5;
-          item.sx = (nx + 0.5) * 100;
-          item.sy = (ny + 0.5) * 100;
         } else {
           item.tx = nx * 10;
           item.ty = ny * 10;
