@@ -93,6 +93,13 @@ __all__ = [
 def __getattr__(name: str) -> Any:
     module_name = _EXPORT_MODULES.get(name)
     if module_name is None:
+        # Fall back to submodules (``lucid_machines.trainer.finetune``) so that
+        # attribute access keeps working without an eager import at package load.
+        if not name.startswith("_"):
+            try:
+                return importlib.import_module(f".{name}", __name__)
+            except ImportError:
+                pass
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     value = getattr(
         importlib.import_module(module_name, __name__),

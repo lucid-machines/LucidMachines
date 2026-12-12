@@ -58,10 +58,19 @@ except ImportError:
     BaseModel = object
     Field = None
 
-try:
-    from lucid_machines.optim import CentroidSteerOptimizer
-except ImportError:
-    CentroidSteerOptimizer = None
+def _centroid_steer_optimizer_cls() -> Any:
+    """Resolve the CentroidSteer optimizer class on demand.
+
+    Importing ``lucid_machines.optim`` pulls in the model package and the
+    centroid-steer kernels, which costs over a second. The Studio process only
+    needs it when it inspects an existing optimizer, so the import is deferred
+    out of module import and out of start-up.
+    """
+    try:
+        from lucid_machines.optim import CentroidSteerOptimizer as cls
+    except ImportError:
+        return None
+    return cls
 
 try:
     from lucid_machines.execution import ExecutionEngine
@@ -1633,7 +1642,8 @@ if HAS_FASTAPI:
             if restore_optimizer and checkpoint.get("optimizer_state") and self.optimizer:
                 try:
                     opt_state = checkpoint["optimizer_state"]
-                    if isinstance(self.optimizer, CentroidSteerOptimizer):
+                    centroid_cls = _centroid_steer_optimizer_cls()
+                    if centroid_cls is not None and isinstance(self.optimizer, centroid_cls):
                         if "layer_groups" in opt_state and "base_optimizer" in opt_state:
                             self.optimizer.load_state_dict(opt_state)
                         elif "state" in opt_state and "param_groups" in opt_state:
