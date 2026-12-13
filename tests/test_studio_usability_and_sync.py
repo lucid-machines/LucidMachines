@@ -200,10 +200,12 @@ def test_chat_script_argument_parsing():
 
 
 def test_studio_chat_composer_uses_the_normal_send_path():
+    import re
     from pathlib import Path
 
     app_js = (Path(__file__).parents[1] / "studio" / "src" / "app.js").read_text(encoding="utf-8")
-    assert "handleSendMessage(); } }" in app_js
+    normalized = re.sub(r"\s+", " ", app_js)
+    assert "handleSendMessage(); } }" in normalized
     assert "handleSendMessage(ta ? ta.value : chatInput)" not in app_js
     assert "handleSendMessage(ev.target.value)" not in app_js
 

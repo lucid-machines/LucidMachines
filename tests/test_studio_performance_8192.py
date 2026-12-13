@@ -54,8 +54,10 @@ def test_raf_batched_token_rendering_in_streaming():
     assert "flushFighterRender" in app_js
     assert "fighterRafId = requestAnimationFrame(" in app_js
 
-    # 4. Auto-scroll optimization (instant scroll during generation to prevent animation backlog)
-    assert "behavior: 'auto', block: 'end'" in app_js
+    # 4. Auto-scroll optimization (instant jumpToLatest during generation, no smooth-scroll backlog)
+    assert "area.scrollTop = area.scrollHeight" in app_js
+    assert "jumpToLatest()" in app_js
+    assert "behavior: 'smooth'" not in app_js
 
 
 def test_dom_virtualization_and_markdown_highlighter():
