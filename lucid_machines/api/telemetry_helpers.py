@@ -252,7 +252,9 @@ def collect_mind_telemetry(pytorch_state: Any) -> Dict[str, Any]:
                     energy_val = round(float((contr_f.pow(2).sum() / max(1, num_exp)).item()), 5)
                     centroid_energies.append(energy_val)
                 if c_norm > 1e-8 and isinstance(c_snap, torch.Tensor) and c_snap.shape == c_f.shape:
-                    drift_val = round(float((c_f - c_snap.detach().float()).norm().item()), 5)
+                    # Offloaded snapshots may live on CPU even when the layer is on CUDA.
+                    snapshot = c_snap.detach().to(c_f)
+                    drift_val = round(float((c_f - snapshot).norm().item()), 5)
                     centroid_drifts.append(drift_val)
 
             moe_layers.append(
