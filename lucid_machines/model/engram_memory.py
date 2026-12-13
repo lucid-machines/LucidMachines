@@ -31,6 +31,12 @@ from lucid_machines.kernels.fast_engram_hash import (
     fast_engram_update_topk_chunk,
 )
 
+from .tensor_cartridge import (
+    compress_state_tensor,
+    decompress_state_tensor,
+    interference_blend_states,
+)
+
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -75,10 +81,27 @@ class DeltaNetMemoryCartridge:
     sources: list[str] = field(default_factory=list)
     created_at: str = field(default_factory=_now_iso)
     states: dict[str, torch.Tensor] = field(default_factory=dict)
+    compressed_states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    compression_rank: int = 0
 
     @staticmethod
     def _key(section: str, idx: int) -> str:
         return f"{section}.{int(idx)}"
+
+    def _resolve_dense_state(
+        self,
+        key: str,
+        *,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> Optional[torch.Tensor]:
+        raw = self.states.get(key)
+        if raw is not None:
+            return raw.to(device=device, dtype=dtype)
+        comp = self.compressed_states.get(key)
+        if comp is not None:
+            return decompress_state_tensor(comp, device=device, dtype=dtype)
+        return None
 
     def get_state(
         self,
@@ -89,10 +112,9 @@ class DeltaNetMemoryCartridge:
         device: torch.device,
         dtype: torch.dtype,
     ) -> Optional[torch.Tensor]:
-        raw = self.states.get(self._key(section, idx))
-        if raw is None:
+        t = self._resolve_dense_state(self._key(section, idx), device=device, dtype=dtype)
+        if t is None:
             return None
-        t = raw.to(device=device, dtype=dtype)
         if t.size(0) == 1 and batch_size > 1:
             t = t.expand(batch_size, -1, -1, -1).contiguous()
         elif t.size(0) != batch_size:
@@ -111,10 +133,55 @@ class DeltaNetMemoryCartridge:
             s = s[:1]
         max_abs = float(s.abs().max().item()) if s.numel() > 0 else 0.0
         store_dtype = torch.float16 if max_abs <= 60000.0 else torch.float32
-        self.states[self._key(section, idx)] = s.to(device="cpu", dtype=store_dtype).contiguous()
+        k = self._key(section, idx)
+        self.compressed_states.pop(k, None)
+        self.states[k] = s.to(device="cpu", dtype=store_dtype).contiguous()
+
+    def compress_low_rank(self, rank: int = 24, *, min_energy: float = 0.0) -> dict[str, float]:
+        """Factor 4D DeltaNet state tensors into low-rank SVD representations."""
+        if self.compressed_states:
+            self.decompress_all()
+        before_bytes = self.size_bytes()
+        energies: list[float] = []
+        compressed_layers = 0
+        for key in list(self.states.keys()):
+            tensor = self.states[key]
+            if tensor.ndim != 4:
+                continue
+            factors = compress_state_tensor(tensor, rank=int(rank), min_energy=float(min_energy))
+            self.compressed_states[key] = factors
+            del self.states[key]
+            energies.append(float(factors.get("energy_retained", 1.0)))
+            compressed_layers += 1
+        if compressed_layers > 0:
+            self.compression_rank = int(rank)
+        after_bytes = self.size_bytes()
+        ratio = (float(before_bytes) / float(after_bytes)) if after_bytes > 0 else 1.0
+        mean_energy = (sum(energies) / float(len(energies))) if energies else 1.0
+        return {
+            "before_bytes": float(before_bytes),
+            "after_bytes": float(after_bytes),
+            "compression_ratio": float(ratio),
+            "mean_energy_retained": float(mean_energy),
+            "compressed_layers": float(compressed_layers),
+        }
+
+    def decompress_all(self) -> None:
+        """Reconstruct compressed factors back into dense state tensors."""
+        for key in list(self.compressed_states.keys()):
+            comp = self.compressed_states.pop(key)
+            self.states[key] = decompress_state_tensor(comp, device="cpu", dtype=torch.float16).contiguous()
+        self.compression_rank = 0
 
     def size_bytes(self) -> int:
-        return sum(int(t.numel()) * int(t.element_size()) for t in self.states.values())
+        dense_b = sum(int(t.numel()) * int(t.element_size()) for t in self.states.values())
+        comp_b = sum(
+            int(v.numel()) * int(v.element_size())
+            for factors in self.compressed_states.values()
+            for v in factors.values()
+            if torch.is_tensor(v)
+        )
+        return dense_b + comp_b
 
     def save(self, path: str | Path) -> Path:
         out = Path(path)
@@ -130,6 +197,8 @@ class DeltaNetMemoryCartridge:
             "sources": list(self.sources),
             "created_at": self.created_at,
             "states": self.states,
+            "compressed_states": self.compressed_states,
+            "compression_rank": int(self.compression_rank),
         }
         torch.save(payload, tmp)
         os.replace(tmp, out)
@@ -138,6 +207,14 @@ class DeltaNetMemoryCartridge:
     @classmethod
     def load(cls, path: str | Path) -> "DeltaNetMemoryCartridge":
         raw = torch.load(Path(path), map_location="cpu", weights_only=False)
+        comp_loaded: dict[str, dict[str, Any]] = {}
+        for k, factors in (raw.get("compressed_states") or {}).items():
+            if not isinstance(factors, dict):
+                continue
+            comp_loaded[str(k)] = {
+                str(fk): (fv.detach().cpu() if torch.is_tensor(fv) else fv)
+                for fk, fv in factors.items()
+            }
         return cls(
             preset=str(raw.get("preset", "")),
             hidden_dim=int(raw.get("hidden_dim", 0)),
@@ -148,6 +225,8 @@ class DeltaNetMemoryCartridge:
             sources=[str(s) for s in raw.get("sources", [])],
             created_at=str(raw.get("created_at", _now_iso())),
             states={str(k): v.detach().cpu() for k, v in (raw.get("states") or {}).items()},
+            compressed_states=comp_loaded,
+            compression_rank=int(raw.get("compression_rank", 0)),
         )
 
     @classmethod
@@ -155,9 +234,14 @@ class DeltaNetMemoryCartridge:
         cls,
         cartridges: Sequence["DeltaNetMemoryCartridge"],
         weights: Optional[Sequence[float]] = None,
+        *,
+        mode: str = "interference",
     ) -> "DeltaNetMemoryCartridge":
         if not cartridges:
             raise ValueError("Need at least one cartridge to blend")
+        mode_norm = str(mode or "interference").lower()
+        if mode_norm not in {"interference", "linear"}:
+            raise ValueError(f"Unsupported cartridge blend mode: {mode!r}")
         w_list = [1.0] * len(cartridges) if weights is None else [max(0.0, float(w)) for w in weights]
         if len(w_list) != len(cartridges):
             raise ValueError("weights length must match cartridges length")
@@ -169,6 +253,7 @@ class DeltaNetMemoryCartridge:
         all_keys: set[str] = set()
         for c in cartridges:
             all_keys.update(c.states.keys())
+            all_keys.update(c.compressed_states.keys())
 
         ref = cartridges[0]
         blended = cls(
@@ -181,20 +266,28 @@ class DeltaNetMemoryCartridge:
             sources=sorted({s for c in cartridges for s in c.sources}),
         )
         for key in sorted(all_keys):
-            acc: Optional[torch.Tensor] = None
-            active_w = 0.0
+            present_states: list[torch.Tensor] = []
+            present_weights: list[float] = []
             for c, w in zip(cartridges, norm_w):
-                st = c.states.get(key)
-                if st is None or w <= 0.0:
+                if w <= 0.0:
                     continue
-                term = st.float() * float(w)
-                acc = term if acc is None else (acc + term)
-                active_w += w
-            if acc is not None and active_w > 0.0:
-                if active_w < 0.999999:
-                    acc = acc / active_w
-                section, idx_s = key.rsplit(".", 1)
-                blended.set_state(section, int(idx_s), acc)
+                st = c._resolve_dense_state(key, device="cpu", dtype=torch.float32)
+                if st is None:
+                    continue
+                present_states.append(st)
+                present_weights.append(float(w))
+            if not present_states:
+                continue
+            active_w = sum(present_weights)
+            rel_weights = [pw / active_w for pw in present_weights]
+            if mode_norm == "interference":
+                merged = interference_blend_states(present_states, rel_weights)
+            else:
+                merged = torch.zeros_like(present_states[0], dtype=torch.float32)
+                for st, rw in zip(present_states, rel_weights):
+                    merged = merged + float(rw) * st
+            section, idx_s = key.rsplit(".", 1)
+            blended.set_state(section, int(idx_s), merged)
         return blended
 
 

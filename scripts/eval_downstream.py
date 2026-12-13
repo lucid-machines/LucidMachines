@@ -1412,6 +1412,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--calm_calib_entropy", type=float, default=3.5)
     p.add_argument("--auto_calibrate_calm", action="store_true", help="Run split-conformal CALM+JEV calibration before eval")
     p.add_argument("--calm_calib_json", type=Path, default=None, help="Path to load/save ConformalCALMHaltingCalibrator JSON")
+    p.add_argument(
+        "--unitary_loops",
+        action="store_true",
+        help="Enable norm-preserving unitary geodesic loop evolution on JunkieV2Transformer",
+    )
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--nvfp4", action="store_true", help="Pack loaded weights into 4-bit NVFP4Linear for low-VRAM evaluation")
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
@@ -1572,6 +1577,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     calm_calib_summary: Optional[dict[str, Any]] = None
     if isinstance(model, JunkieV2Transformer):
+        if bool(args.unitary_loops):
+            model.config.unitary_loop_evolution = True
         calib_path = Path(args.calm_calib_json) if args.calm_calib_json is not None else None
         if calib_path is not None and calib_path.is_file():
             raw_cal = json.loads(calib_path.read_text(encoding="utf-8"))

@@ -57,6 +57,8 @@ class JunkieV2Config:
     use_memory_gate: bool = False
     use_episodic_cross_attn: bool = False
     use_calm_logit_fuser: bool = False
+    unitary_loop_evolution: bool = False
+    max_geodesic_angle: float = 1.0472
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -491,14 +493,28 @@ class JunkieV2Transformer(nn.Module):
 
         alpha = float(self.config.damping_alpha)
         if t_step == 1:
-            gate = 1.0
+            gate: float | torch.Tensor = 1.0
         else:
             gate = torch.sigmoid(self.recurrent_gate).to(h.dtype)
-        damped = alpha * h + (1.0 - alpha) * h_curr
-        if isinstance(gate, float):
-            out = damped
+
+        if t_step > 1 and bool(getattr(self.config, "unitary_loop_evolution", False)):
+            h_c = h_curr.float()
+            delta = h.float() - h_c
+            h_norm = torch.linalg.vector_norm(h_c, dim=-1, keepdim=True).clamp_min(1e-6)
+            h_unit = h_c / h_norm
+            delta_tan = delta - (delta * h_unit).sum(dim=-1, keepdim=True) * h_unit
+            tan_norm = torch.linalg.vector_norm(delta_tan, dim=-1, keepdim=True)
+            tan_unit = delta_tan / tan_norm.clamp_min(1e-6)
+            gate_f = float(gate) if isinstance(gate, float) else gate.float()
+            max_ang = max(1e-4, float(getattr(self.config, "max_geodesic_angle", 1.0472)))
+            theta = (gate_f * alpha * (tan_norm / h_norm)).clamp(0.0, max_ang)
+            out = (h_norm * (torch.cos(theta) * h_unit + torch.sin(theta) * tan_unit)).to(dtype=h_curr.dtype)
         else:
-            out = h_curr + gate * (damped - h_curr)
+            damped = alpha * h + (1.0 - alpha) * h_curr
+            if isinstance(gate, float):
+                out = damped
+            else:
+                out = h_curr + gate * (damped - h_curr)
         if active_mask is not None and active_mask.shape == out.shape[:2] and not bool(active_mask.all()):
             out = torch.where(active_mask.unsqueeze(-1), out, h_curr)
         return out

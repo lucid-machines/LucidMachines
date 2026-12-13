@@ -225,6 +225,7 @@ class DeltaNetCartridgeBank:
         top_k: int = 2,
         min_sim: float = 0.15,
         temperature: float = 0.10,
+        blend_mode: str = "interference",
     ) -> tuple[Optional[DeltaNetMemoryCartridge], list[dict[str, Any]]]:
         """Select top-K topic cartridges by cosine alignment and blend their recurrent states."""
         if self.centroids is None or self.centroids.shape[0] == 0 or not self.filenames:
@@ -259,8 +260,46 @@ class DeltaNetCartridgeBank:
             routes.append({"cluster": idx, "file": self.filenames[idx], "sim": round(float(sims[idx]), 4), "weight": round(float(w), 4)})
         if not carts:
             return None, []
-        blended = carts[0] if len(carts) == 1 else DeltaNetMemoryCartridge.blend(carts, weights=valid_weights)
+        blended = (
+            carts[0]
+            if len(carts) == 1
+            else DeltaNetMemoryCartridge.blend(carts, weights=valid_weights, mode=blend_mode)
+        )
         return blended, routes
+
+    def compress_bank(
+        self,
+        rank: int = 24,
+        *,
+        min_energy: float = 0.0,
+        save_in_place: bool = True,
+    ) -> dict[str, Any]:
+        """Compress every cartridge in the bank into low-rank tensor factors."""
+        before_total = 0
+        after_total = 0
+        energies: list[float] = []
+        processed = 0
+        for idx, fname in enumerate(self.filenames):
+            cart = self._get_cartridge(idx)
+            if cart is None:
+                continue
+            stats = cart.compress_low_rank(rank=int(rank), min_energy=float(min_energy))
+            before_total += int(stats["before_bytes"])
+            after_total += int(stats["after_bytes"])
+            energies.append(float(stats["mean_energy_retained"]))
+            processed += 1
+            if save_in_place and self.bank_dir is not None:
+                self.bank_dir.mkdir(parents=True, exist_ok=True)
+                cart.save(self.bank_dir / fname)
+        ratio = (float(before_total) / float(after_total)) if after_total > 0 else 1.0
+        mean_energy = (sum(energies) / float(len(energies))) if energies else 1.0
+        return {
+            "num_cartridges": processed,
+            "before_bytes": before_total,
+            "after_bytes": after_total,
+            "compression_ratio": round(ratio, 4),
+            "mean_energy_retained": round(mean_energy, 6),
+        }
 
     def save(self, dir_path: str | Path) -> Path:
         root = Path(dir_path)
