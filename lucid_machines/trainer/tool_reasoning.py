@@ -658,3 +658,119 @@ class ToolIntegratedReasoningEngine:
             "finished": finished,
             "final_answer": extract_final_answer(gen_text),
         }
+
+    @torch.no_grad()
+    def generate_batch(
+        self,
+        prompt: str,
+        *,
+        group_size: int = 4,
+        max_new_tokens: int = 96,
+        num_loops: int = 2,
+        temperatures: Optional[list[float]] = None,
+        top_p: float = 0.95,
+        adaptive_calm: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Generate `group_size` rollouts in one batched KV-cached decode, resuming per-branch only on tool tags."""
+        G = max(1, int(group_size))
+        n_gen = max(0, int(max_new_tokens))
+        if n_gen == 0:
+            return [{"token_ids": [], "generated_text": ""} for _ in range(G)]
+        temps = (
+            (list(temperatures) + [0.7] * G)[:G]
+            if temperatures is not None
+            else [0.1 if g == 0 else 0.7 for g in range(G)]
+        )
+        prompt_ids = self.encode(prompt) or [1]
+        max_seq = int(getattr(self.model, "max_seq_len", 1024) or 1024)
+        eos_id = getattr(self.tokenizer, "eos_token_id", None)
+        pad_tok = int(eos_id) if eos_id is not None else 3
+
+        self.model.eval()
+        win = prompt_ids[-max_seq:]
+        inp = torch.tensor(win, dtype=torch.long, device=self.device).unsqueeze(0).expand(G, -1).contiguous()
+        logits, _, past_key_values = self._forward_step_cached(
+            inp,
+            num_loops=num_loops,
+            adaptive_calm=adaptive_calm,
+            past_key_values=None,
+            use_cache=True,
+        )
+        if past_key_values is None:
+            return [
+                self.generate(
+                    prompt,
+                    max_new_tokens=n_gen,
+                    num_loops=num_loops,
+                    temperature=temps[g],
+                    top_p=top_p,
+                    adaptive_calm=adaptive_calm,
+                )
+                for g in range(G)
+            ]
+
+        gen_ids: list[list[int]] = [[] for _ in range(G)]
+        active = [True] * G
+        needs_tir = [False] * G
+        for step_i in range(n_gen):
+            next_toks = [pad_tok] * G
+            for g in range(G):
+                if not active[g]:
+                    continue
+                tok, _ = self._sample_token(logits[g, -1], temperature=temps[g], top_p=top_p)
+                gen_ids[g].append(tok)
+                next_toks[g] = tok
+                if tok == 3 or (eos_id is not None and tok == int(eos_id)):
+                    active[g] = False
+                    continue
+                g_txt = self.decode(gen_ids[g])
+                if self.max_tool_calls > 0 and ("</calc>" in g_txt or "</python>" in g_txt):
+                    needs_tir[g] = True
+                    active[g] = False
+                elif re.search(r"\\boxed\{[^{}]+\}\s*$", g_txt) or re.search(
+                    r"####\s*[-+]?\d+(?:\.\d+)?\s*\n", g_txt
+                ):
+                    active[g] = False
+
+            if not any(active) or step_i + 1 >= n_gen or len(win) + step_i + 1 >= max_seq:
+                break
+            next_inp = torch.tensor([[t] for t in next_toks], dtype=torch.long, device=self.device)
+            logits, _, past_key_values = self._forward_step_cached(
+                next_inp,
+                num_loops=num_loops,
+                adaptive_calm=adaptive_calm,
+                past_key_values=past_key_values,
+                use_cache=True,
+            )
+
+        for g in range(G):
+            if not needs_tir[g]:
+                continue
+            call_info, _ = execute_closed_tool_tags(
+                self.decode(gen_ids[g]),
+                sandbox_timeout=self.sandbox_timeout,
+                already_handled_spans=set(),
+            )
+            if call_info is not None:
+                inj_str = (
+                    f"\n<result>{call_info['result']}</result>\n"
+                    if call_info["success"]
+                    else f"\n<result>ERROR: {call_info['result']}</result>\n"
+                )
+                inj_ids = self.encode(inj_str)
+                if inj_ids:
+                    rem_inj = max(0, n_gen - len(gen_ids[g]))
+                    gen_ids[g].extend(inj_ids[:rem_inj])
+            rem = max(0, n_gen - len(gen_ids[g]))
+            if rem > 0:
+                tail = self.generate(
+                    prompt + self.decode(gen_ids[g]),
+                    max_new_tokens=rem,
+                    num_loops=num_loops,
+                    temperature=temps[g],
+                    top_p=top_p,
+                    adaptive_calm=adaptive_calm,
+                )
+                gen_ids[g].extend(list(tail["token_ids"])[:rem])
+
+        return [{"token_ids": gen_ids[g], "generated_text": self.decode(gen_ids[g])} for g in range(G)]

@@ -285,14 +285,15 @@ class SelfBootstrappingRLVRTrainer:
         rollout_texts: list[str] = []
 
         if self.use_tir:
-            for g in range(self.group_size):
-                temp_g = 0.1 if g == 0 else self.temperature
-                res = self.tir_engine.generate(
-                    prompt,
-                    max_new_tokens=self.max_new_tokens,
-                    num_loops=2,
-                    temperature=temp_g,
-                )
+            temps = [0.1 if g == 0 else self.temperature for g in range(self.group_size)]
+            batch_res = self.tir_engine.generate_batch(
+                prompt,
+                group_size=self.group_size,
+                max_new_tokens=self.max_new_tokens,
+                num_loops=2,
+                temperatures=temps,
+            )
+            for res in batch_res:
                 c_ids = list(res["token_ids"]) or [prompt_ids[-1]]
                 rollout_comp_ids.append(c_ids)
                 rollout_texts.append(str(res["generated_text"]))

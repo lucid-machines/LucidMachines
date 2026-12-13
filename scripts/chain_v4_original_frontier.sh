@@ -167,7 +167,7 @@ if [ ! -f "${V4_DIR}/junkie_v4_best.pt" ]; then
         --gsm8k_train_jsonl "$SFT_JSONL" \
         --steps 200 \
         --group_size 4 \
-        --max_new_tokens 96 \
+        --max_new_tokens 64 \
         --save_every 25 \
         --grad_ckpt_mode full \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
