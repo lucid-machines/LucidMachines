@@ -139,9 +139,12 @@ class NVMeDenseSemanticIndex:
         if texts is not None:
             if len(texts) != n:
                 raise ValueError(f"texts length {len(texts)} does not match vecs count {n}")
-            self._stage_texts.extend(str(t) for t in texts)
+            if isinstance(texts, list) and all(isinstance(t, str) for t in texts):
+                self._stage_texts.extend(texts)
+            else:
+                self._stage_texts.extend(str(t) for t in texts)
         else:
-            self._stage_texts.extend("" for _ in range(n))
+            self._stage_texts.extend([""] * n)
 
         if next_tok_ids is not None and next_tok_probs is not None and self.next_k > 0:
             ids_a = np.asarray(next_tok_ids, dtype=np.int32)

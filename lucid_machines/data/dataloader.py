@@ -42,8 +42,9 @@ class AsyncDevicePrefetcher:
     eliminating data-transfer and host-paging latency.
     """
 
-    def __init__(self, loader, device: torch.device | str) -> None:
+    def __init__(self, loader, device: torch.device | str, *, cycle: bool = True) -> None:
         self.loader = loader
+        self.cycle = bool(cycle)
         self.iterator = iter(loader)
         self.device = torch.device(device)
         self.is_cuda = self.device.type == "cuda"
@@ -66,6 +67,9 @@ class AsyncDevicePrefetcher:
         try:
             batch = next(self.iterator)
         except StopIteration:
+            if not self.cycle:
+                self.next_batch = None
+                return
             self.iterator = iter(self.loader)
             try:
                 batch = next(self.iterator)

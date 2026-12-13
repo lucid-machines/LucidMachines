@@ -526,6 +526,64 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
         grad_norm = sum(float(p.grad.abs().sum().item()) for p in model.jev_predictor.parameters() if p.grad is not None)
         self.assertGreater(grad_norm, 0.0)
 
+    def test_async_prefetcher_finite_cycle_false_stops_cleanly(self) -> None:
+        from lucid_machines.data.dataloader import AsyncDevicePrefetcher
+
+        items = [(torch.tensor([1, 2]), "a"), (torch.tensor([3, 4]), "b")]
+        pf = AsyncDevicePrefetcher(items, device="cpu", cycle=False)
+        out = list(pf)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0][1], "a")
+        self.assertEqual(out[1][0].tolist(), [3, 4])
+
+    def test_flush_hf_encode_batch_multi_window_and_padded_suffix_parity(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "build_semantic_memory_pack",
+            Path(__file__).resolve().parents[1] / "scripts" / "build_semantic_memory_pack.py",
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        tok = _ByteTokenizer()
+        long_doc = "Alpha beta gamma delta. " * 20  # 480 chars -> > 3 windows of 128
+        yielded = list(
+            mod._flush_hf_encode_batch(
+                "wiki",
+                tok,
+                [long_doc],
+                window_tokens=128,
+                min_tokens=8,
+                max_windows_per_doc=4,
+            )
+        )
+        self.assertGreaterEqual(len(yielded), 3)
+        self.assertLessEqual(len(yielded), 4)
+        self.assertTrue(all(len(snip.strip()) > 0 for _, _, snip in yielded))
+
+        # Verify -1-padded variable-length ingest_token_batch matches per-sequence ingest_token_sequence bit-for-bit
+        seq1 = [10, 11, 12, 13, 99, 10, 11, 12, 13, 99]
+        seq2 = [10, 11, 12, 13, 42, 20, 21]
+        suf_seq = VariableSuffixMemory(min_n=4, max_n=8, topk=4)
+        suf_seq.ingest_token_sequence(seq1)
+        suf_seq.ingest_token_sequence(seq2)
+        suf_seq.compile()
+
+        padded = np.full((2, len(seq1)), -1, dtype=np.int64)
+        padded[0, : len(seq1)] = seq1
+        padded[1, : len(seq2)] = seq2
+        suf_bat = VariableSuffixMemory(min_n=4, max_n=8, topk=4)
+        suf_bat.ingest_token_batch(padded)
+        suf_bat.compile()
+
+        np.testing.assert_array_equal(suf_bat.keys, suf_seq.keys)
+        np.testing.assert_array_equal(suf_bat.lengths, suf_seq.lengths)
+        np.testing.assert_array_equal(suf_bat.counts, suf_seq.counts)
+        np.testing.assert_array_equal(suf_bat.topk_ids, suf_seq.topk_ids)
+        np.testing.assert_array_equal(suf_bat.topk_counts, suf_seq.topk_counts)
+
 
 if __name__ == "__main__":
     unittest.main()
