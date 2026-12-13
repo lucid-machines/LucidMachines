@@ -851,7 +851,7 @@ def main() -> dict[str, Any]:
         "optimizer_was_fresh_at_warm_start": warm_start_from is not None,
         "history": history,
     }
-    _atomic_write_json(out_dir / "chat_sft_metrics.json", summary)
+    _atomic_write_json(summary, out_dir / "chat_sft_metrics.json")
     return summary
 
 

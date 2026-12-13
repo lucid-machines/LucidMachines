@@ -294,7 +294,7 @@ def main() -> dict[str, Any]:
     latest = out_dir / "junkie_v4_rlvr_latest.pt"
     if latest.is_file():
         latest.unlink(missing_ok=True)
-    _atomic_write_json(out_dir / "rlvr_run_summary.json", summary)
+    _atomic_write_json(summary, out_dir / "rlvr_run_summary.json")
     print(f"[Junkie v4] Saved checkpoint -> {out_dir / 'junkie_v4_best.pt'}", flush=True)
     return summary
 
