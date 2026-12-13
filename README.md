@@ -119,7 +119,8 @@ reflex_logits, limbic_logits, cortex_logits, route_logits = model.forward_all_ex
 ```bash
 # Open the interactive launcher in your project folder. Redirected output stays plain help.
 kcx
-# Type / to browse, /scan to find models, /model ollama:tag to select one,
+# Type / to browse, /open PATH to switch projects, /scan to find models,
+# /model ollama:tag to select one (or /model local for the project checkpoint),
 # /sessions to find conversations or /resume ID to continue with the selected model.
 # Plain text starts chat. /exit returns to the launcher, then /exit leaves KCX.
 # Explicit subcommands keep their own model flags.

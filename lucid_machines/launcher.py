@@ -6,12 +6,11 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
-import textwrap
 
-from lucid_machines import __version__
-from lucid_machines.cli_ui import COMMAND_GROUPS, _color, _ink, _terminal_width, render_help_overview
+from lucid_machines.cli_ui import COMMAND_GROUPS, _color, render_help_overview
 
 _COMMANDS = {
+    "open": "Switch project folder and resolve its checkpoint",
     "model": "Select an Ollama, hosted or local model",
     "resume": "Continue a conversation by ID",
     "sessions": "Find saved conversations",
@@ -25,47 +24,22 @@ for group in COMMAND_GROUPS.values():
         _COMMANDS.setdefault(name, description)
 
 
-def _header(target: str) -> None:
-    width = min(96, _terminal_width() - 2)
-    # Pixel-cut wordmark, drawn with background cells rather than glyphs.
-    letters = (
-        "10001  01111  10001",
-        "10010  10000  01010",
-        "11100  10000  00100",
-        "10010  10000  01010",
-        "10001  01111  10001",
-    )
-    wide = _color() and width >= 78
-    space = width - 44 if wide else width - 2
-    cwd = str(Path.cwd())
-    if cwd.startswith(str(Path.home()) + os.sep):
-        cwd = "~" + cwd[len(str(Path.home())):]
-    lines = [f"KCX   /   Lucid Machines   {__version__}", "", cwd, target, ""]
-    print()
-    for i, line in enumerate(lines):
-        if wide:
-            mark = "".join("\033[48;2;217;134;96m  \033[0m" if bit == "1" else "  " for bit in letters[i])
-            print("  " + mark + "    ", end="")
-        elif not line:
-            continue
-        safe = "".join(c for c in line if c.isprintable())
-        if len(safe) > space:
-            safe = "..." + safe[-(space - 3):]
-        print(_ink(safe, "1" if i == 0 else "0") if wide else "  " + safe)
-    print()
-    print(textwrap.fill("  Ask a question, or type / to browse commands.", width))
-    print(_ink("-" * width, "2"))
+def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", context=None):
+    def plain():
+        if context:
+            folder, target = context()
+            print(f"KCX  /  {folder}  /  {target or 'No checkpoint. Use /open or /scan.'}")
+        return input(fallback)
 
-
-def command_reader(commands, fallback="kcx > ", placeholder="Message KCX"):
     if not _color():
-        return lambda: input(fallback)
+        return plain
+
     try:
         from prompt_toolkit import PromptSession
         from prompt_toolkit.completion import Completer, Completion
         from prompt_toolkit.styles import Style
     except ImportError:
-        return lambda: input(fallback)
+        return plain
 
     class Commands(Completer):
         def get_completions(self, document, complete_event):
@@ -86,19 +60,31 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX"):
             "completion-menu.meta.completion.current": "bg:#d98660 #171310",
         }),
     )
-    return lambda: session.prompt([("class:prompt", "  >  ")], placeholder=placeholder)
+    def message():
+        prefix = []
+        if context and not session.app.is_done:
+            from lucid_machines.terminal_cover import cover
+
+            size = session.app.output.get_size()
+            pos = session.default_buffer.cursor_position if "NO_ANIMATION" not in os.environ else 0
+            prefix = cover(size.columns, size.rows, *context(), pos)
+        return prefix + [("class:prompt", "  >  ")]
+
+    return lambda: session.prompt(message, placeholder=[("#8993a1", placeholder)])
 
 
 def launch() -> None:
     from lucid_machines.cli import resolve_default_checkpoint
 
     model = None
-    try:
-        default = resolve_default_checkpoint().name
-    except FileNotFoundError:
-        default = "No checkpoint   /model to select"
-    _header(default)
-    read = command_reader(_COMMANDS)
+    def project():
+        try:
+            return resolve_default_checkpoint().name
+        except FileNotFoundError:
+            return None
+
+    default = project()
+    read = command_reader(_COMMANDS, context=lambda: (str(Path.cwd()), model or default))
     while True:
         try:
             line = read().strip()
@@ -111,16 +97,28 @@ def launch() -> None:
             args = args.strip()
             if line == "/" or name == "help":
                 render_help_overview("kcx", args)
+            elif name == "open":
+                if not args:
+                    print("Use /open <project folder>. Current folder:", Path.cwd())
+                    continue
+                os.chdir(Path(args.strip('"')).expanduser())
+                default = project()
+                model = None
             elif name == "model":
                 if args:
                     model = None if args == "local" else args
-                print("Model:", model or default)
+                print("Model:", model or default or "No checkpoint. Use /scan or /open.")
                 if not args:
                     print("Use /model ollama:tag, /model org/repo or /model local. Find models with /scan.")
             elif name == "resume" and not args:
                 print("Choose an ID below, then type /resume ID.")
                 subprocess.run([sys.executable, "-m", "lucid_machines", "sessions", "--limit", "5"])
             elif not line.startswith("/") or name == "resume" or (name == "chat" and not args):
+                if not model and not default:
+                    default = project()
+                    if not default:
+                        print("Open your project with /open <folder> or run /scan then /model <name>.")
+                        continue
                 from scripts.chat import main as chat
 
                 options = ["--model", model] if model else []

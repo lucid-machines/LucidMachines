@@ -39,7 +39,7 @@ def test_interactive_launcher_routes_once(monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     inputs = iter(["/model ollama:demo", "hello", "/resume session-1", "/exit"])
-    monkeypatch.setattr(launcher, "command_reader", lambda commands: lambda: next(inputs))
+    monkeypatch.setattr(launcher, "command_reader", lambda commands, **kwargs: lambda: next(inputs))
     calls = []
     monkeypatch.setattr(chat, "main", lambda options, initial_prompt: calls.append((options, initial_prompt)))
     launcher.launch()
@@ -47,3 +47,20 @@ def test_interactive_launcher_routes_once(monkeypatch, tmp_path):
         (["--model", "ollama:demo"], "hello"),
         (["--model", "ollama:demo", "--resume", "session-1"], None),
     ]
+
+
+@pytest.mark.parametrize("width,height", [(32, 12), (79, 24), (80, 24), (120, 30)])
+def test_cover_fits_terminal(width, height):
+    from prompt_toolkit.utils import get_cwidth
+    from lucid_machines.terminal_cover import cover
+
+    frames = []
+    for cursor in (0, 8, 75):
+        frame = cover(width, height, "project/" * 40, None, cursor)
+        lines = "".join(s for _, s in frame).splitlines()
+        assert max(map(get_cwidth, lines)) < width
+        assert len(lines) < height
+        assert "/open" in "".join(lines)
+        frames.append(frame)
+    if width >= 79:
+        assert frames[0] != frames[1] != frames[2]
