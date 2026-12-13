@@ -34,6 +34,9 @@ def build_submission_kit(
     hf_bundle_dir: Path,
     checkpoint_path: Path,
     benchmarks_json: Path | None = None,
+    memory_dir: Path | None = Path("checkpoints/junkie_v3_memory_cpu/memory_pack_v3"),
+    cartridge_bank: Path | None = Path("checkpoints/junkie_v3_memory_cpu/cartridge_bank_v3"),
+    calm_calib_json: Path | None = Path("checkpoints/junkie_v5_frontier/calm_jev_calibration.json"),
 ) -> Path:
     """Create all 5 public leaderboard submission bundles cleanly."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -201,34 +204,68 @@ evalplus.evaluate \\
         encoding="utf-8",
     )
 
-    # 5. LMSYS Chatbot Arena & Artificial Analysis (Live OpenAI-Compatible API)
+    # 5. LMSYS Chatbot Arena & Artificial Analysis (Live OpenAI-Compatible Memory-CPU API)
     arena_dir = out_dir / "arena_and_artificial_analysis"
     arena_dir.mkdir(parents=True, exist_ok=True)
+    mem_flag = f' \\\n  --memory_dir "{memory_dir.as_posix()}"' if memory_dir is not None else ""
+    bank_flag = f' \\\n  --cartridge_bank "{cartridge_bank.as_posix()}"' if cartridge_bank is not None else ""
+    calib_flag = f' \\\n  --calm_calib_json "{calm_calib_json.as_posix()}"' if calm_calib_json is not None else ""
     (arena_dir / "serve_junkie_openai_api.sh").write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
 
-# Expose Lucid Machines OpenAI-compatible server (/v1/chat/completions, /v1/models)
-export LUCID_MACHINES_CHECKPOINT="{checkpoint_path.as_posix()}"
-export LUCID_MACHINES_MODEL_NAME="{hf_repo_id}"
-export LUCID_MACHINES_HOST="0.0.0.0"
-export LUCID_MACHINES_PORT="8000"
+# Expose Lucid Machines Junkie v5 Memory-CPU OpenAI-compatible server (/v1/chat/completions, /v1/models)
+export LUCID_MACHINES_HOST="${{LUCID_MACHINES_HOST:-0.0.0.0}}"
+export LUCID_MACHINES_PORT="${{LUCID_MACHINES_PORT:-8000}}"
 
-python3 -m uvicorn lucid_machines.api.server:app \\
+python3 -u scripts/serve_junkie_openai.py \\
+  --checkpoint "{checkpoint_path.as_posix()}" \\
+  --tokenizer_path triune_tokenizer.json \\
+  --model_name "{hf_repo_id}"{mem_flag}{bank_flag}{calib_flag} \\
+  --nvfp4 \\
+  --unitary_loops \\
   --host "$LUCID_MACHINES_HOST" \\
   --port "$LUCID_MACHINES_PORT"
 """,
         encoding="utf-8",
     )
+    intake_payload = {
+        "model_name": hf_repo_id,
+        "provider": "Lucid Machines",
+        "architecture": "JunkieV2ForCausalLM (MoE + GLA/DeltaNet + Memory-CPU + JEV + Conformal CALM)",
+        "weights_access": "open-weights",
+        "hf_repo_id": hf_repo_id,
+        "checkpoint": checkpoint_path.as_posix(),
+        "api_contract": {
+            "base_url": "https://<your-public-domain>/v1",
+            "models_endpoint": "/v1/models",
+            "chat_endpoint": "/v1/chat/completions",
+            "streaming": True,
+            "tools_supported": True,
+            "auth_header": "Authorization: Bearer $LUCID_MACHINES_API_KEY",
+        },
+        "verification_commands": {
+            "endpoint_probe": f"python3 scripts/benchmark_openai_endpoint.py --base_url http://127.0.0.1:8000 --model_name {hf_repo_id}",
+            "full_split_lm_eval": (
+                f"lm_eval --model local-chat-completions "
+                f'--model_args "model={hf_repo_id},base_url=http://127.0.0.1:8000/v1/chat/completions,num_concurrent=1" '
+                f"--tasks mmlu,arc_challenge,gsm8k,hellaswag,winogrande --apply_chat_template"
+            ),
+        },
+        "submission_portal": "https://artificialanalysis.ai/contact",
+    }
+    (arena_dir / "artificial_analysis_intake.json").write_text(
+        json.dumps(intake_payload, indent=2),
+        encoding="utf-8",
+    )
     (arena_dir / "INTEGRATION_CHECKLIST.md").write_text(
         f"""# LMSYS Chatbot Arena (LMArena) & Artificial Analysis Integration Checklist
 
-1. Complete post-training SFT/chat-tuning on `{checkpoint_path.as_posix()}` so multi-turn chat formatting is stable.
-2. Deploy `serve_junkie_openai_api.sh` behind HTTPS with TLS, healthchecks on `GET /v1/models`, and bearer auth (`LUCID_MACHINES_API_KEY`).
-3. Verify streaming/non-streaming responses on `POST /v1/chat/completions` (`model: "{hf_repo_id}"`).
-4. Submit the live public HTTPS endpoint URL, rate limits, and model metadata to:
-   - **LMSYS Chatbot Arena (LMArena)** provider integration intake
-   - **Artificial Analysis** provider endpoint onboarding
+1. Complete full-weight & post-training passes on `{checkpoint_path.as_posix()}` so multi-turn chat, coding, and abstention are strong.
+2. Start the Memory-CPU OpenAI API (`bash {arena_dir.as_posix()}/serve_junkie_openai_api.sh`) and run `python3 scripts/benchmark_openai_endpoint.py` to verify SSE streaming, TTFT/tok-s, and Omniscience probes.
+3. Expose `/v1/models` and `/v1/chat/completions` behind HTTPS TLS with bearer auth (`LUCID_MACHINES_API_KEY`).
+4. Run full-split evaluations (never submit `--max_samples 150` dev subsets as official entries).
+5. Submit `{arena_dir.as_posix()}/artificial_analysis_intake.json` + live HTTPS endpoint via **https://artificialanalysis.ai/contact** and LMArena intake.
 """,
         encoding="utf-8",
     )
@@ -250,19 +287,34 @@ python3 -m uvicorn lucid_machines.api.server:app \\
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare public leaderboard kits for Junkie v2 by Lucid Machines.")
+    parser = argparse.ArgumentParser(description="Prepare public leaderboard kits for Junkie v5 by Lucid Machines.")
     parser.add_argument("--out_dir", type=Path, default=Path("release/leaderboard_kit"))
-    parser.add_argument("--hf_repo_id", type=str, default="LucidMachines/Junkie-v2-1.5B")
-    parser.add_argument("--hf_bundle_dir", type=Path, default=Path("release/hf_junkie_v2_1.5b"))
+    parser.add_argument("--hf_repo_id", type=str, default="LucidMachines/Junkie-v5-2.1B")
+    parser.add_argument("--hf_bundle_dir", type=Path, default=Path("release/hf_junkie_v5_2.1b"))
     parser.add_argument(
         "--checkpoint",
         type=Path,
-        default=Path("checkpoints/junkie_v2_1.5b_sleep_mutated/evolved_best.pt"),
+        default=Path("checkpoints/junkie_v5_frontier/junkie_v4_best.pt"),
     )
     parser.add_argument(
         "--benchmarks_json",
         type=Path,
-        default=Path("benchmarks/junkie_v2_1.5b_post_sleep_memory.json"),
+        default=Path("benchmarks/junkie_v5_mc.json"),
+    )
+    parser.add_argument(
+        "--memory_dir",
+        type=Path,
+        default=Path("checkpoints/junkie_v3_memory_cpu/memory_pack_v3"),
+    )
+    parser.add_argument(
+        "--cartridge_bank",
+        type=Path,
+        default=Path("checkpoints/junkie_v3_memory_cpu/cartridge_bank_v3"),
+    )
+    parser.add_argument(
+        "--calm_calib_json",
+        type=Path,
+        default=Path("checkpoints/junkie_v5_frontier/calm_jev_calibration.json"),
     )
     args = parser.parse_args()
 
@@ -272,6 +324,9 @@ def main() -> None:
         hf_bundle_dir=args.hf_bundle_dir,
         checkpoint_path=args.checkpoint,
         benchmarks_json=args.benchmarks_json if args.benchmarks_json.exists() else None,
+        memory_dir=args.memory_dir,
+        cartridge_bank=args.cartridge_bank,
+        calm_calib_json=args.calm_calib_json,
     )
     print(f"Prepared public leaderboard submission kit in: {out}")
 

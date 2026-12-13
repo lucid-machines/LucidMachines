@@ -233,23 +233,45 @@ def _sample_sft_batch(
     return inps, tgts
 
 
+def _parse_expert_slice(spec: str) -> Optional[tuple[int, int]]:
+    raw = str(spec or "").strip()
+    if not raw:
+        return None
+    if ":" not in raw:
+        raise ValueError(f"Expected --trainable_expert_slice as 'lo:hi', got {spec!r}")
+    lo_s, hi_s = raw.split(":", 1)
+    lo, hi = int(lo_s.strip()), int(hi_s.strip())
+    if lo < 0 or hi <= lo:
+        raise ValueError(f"Invalid expert slice bounds {lo}:{hi}; expected 0 <= lo < hi")
+    return lo, hi
+
+
 def _pack_frozen_experts_nvfp4(
     model: JunkieV2Transformer,
     device: torch.device,
     *,
     max_trainable_plastic: int = 8,
+    unfreeze_all_experts: bool = False,
+    trainable_expert_range: Optional[tuple[int, int]] = None,
 ) -> tuple[int, int]:
     """Pack & freeze logic experts plus excess plastic experts to NVFP4 on GPU to preserve 8 GB headroom."""
+    if unfreeze_all_experts:
+        return 0, 0
     packed_experts = 0
     frozen_params = 0
     for blk in model.loop_core:
         ffn = getattr(blk, "ffn", None)
         if not isinstance(ffn, MoE_FFN):
             continue
+        n_tot = int(ffn.num_experts)
         n_plastic = int(getattr(ffn, "num_plastic_experts", 0))
         keep_plastic = n_plastic if max_trainable_plastic < 0 else min(n_plastic, max(0, int(max_trainable_plastic)))
-        cutoff = max(0, int(ffn.num_experts) - keep_plastic)
-        for idx in range(cutoff):
+        cutoff = max(0, n_tot - keep_plastic)
+        for idx in range(n_tot):
+            in_slice = trainable_expert_range is not None and (trainable_expert_range[0] <= idx < trainable_expert_range[1])
+            is_trainable = in_slice or (idx >= cutoff)
+            if is_trainable:
+                continue
             exp = ffn.experts[idx]
             exp_param_count = sum(int(p.numel()) for p in exp.parameters() if p.requires_grad)
             exp.to(device)
@@ -267,8 +289,10 @@ def _configure_trainable_params(
     *,
     max_plastic_experts: int = 8,
     freeze_embeddings: bool = True,
+    unfreeze_all_experts: bool = False,
+    trainable_expert_range: Optional[tuple[int, int]] = None,
 ) -> None:
-    """Freeze excess plastic experts and optionally freeze token embeddings and the output head."""
+    """Freeze excess plastic experts and optionally freeze embeddings, or unfreeze all/sliced experts."""
     if freeze_embeddings:
         model.token_embed.weight.requires_grad_(False)
         model.final_head.weight.requires_grad_(False)
@@ -277,12 +301,22 @@ def _configure_trainable_params(
         ffn = getattr(blk, "ffn", None)
         if not isinstance(ffn, MoE_FFN):
             continue
+        n_tot = int(ffn.num_experts)
+        if unfreeze_all_experts:
+            for idx in range(n_tot):
+                for param in ffn.experts[idx].parameters():
+                    param.requires_grad_(True)
+            continue
+
         n_plastic = int(ffn.num_plastic_experts)
         keep_plastic = n_plastic if max_plastic_experts < 0 else min(n_plastic, max(0, int(max_plastic_experts)))
-        first_trainable = int(ffn.num_experts) - keep_plastic
-        for idx in range(int(ffn.num_logic_experts), int(ffn.num_experts)):
-            for param in ffn.experts[idx].parameters():
-                param.requires_grad_(idx >= first_trainable)
+        first_trainable = n_tot - keep_plastic
+        for idx in range(n_tot):
+            in_slice = trainable_expert_range is not None and (trainable_expert_range[0] <= idx < trainable_expert_range[1])
+            trainable = in_slice or (idx >= int(ffn.num_logic_experts) and idx >= first_trainable)
+            if trainable_expert_range is not None or trainable or idx >= int(ffn.num_logic_experts):
+                for param in ffn.experts[idx].parameters():
+                    param.requires_grad_(trainable)
 
 
 @torch.no_grad()
@@ -389,6 +423,8 @@ def main() -> None:
     parser.add_argument("--end_coda_alpha", type=float, default=1.0)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max_trainable_plastic_experts", type=int, default=8, help="Cap trainable plastic experts per loop layer (-1 = all)")
+    parser.add_argument("--unfreeze_all_experts", action="store_true", help="Unfreeze all logic+plastic experts in BF16 (skip NVFP4 packing)")
+    parser.add_argument("--trainable_expert_slice", type=str, default="", help="Optional lo:hi range of experts to keep BF16-trainable while packing others")
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True, help="Freeze tied token_embed/final_head during Stage 9 healing")
     parser.add_argument("--centroid_rank", type=int, default=64, help="Subspace rank for CentroidSteerOptimizer expert buffers")
     parser.add_argument(
@@ -432,26 +468,35 @@ def main() -> None:
         ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
 
     load_dtype = torch.bfloat16 if (device.type == "cuda" and caps.bf16_supported) else torch.float32
+    expert_slice = _parse_expert_slice(args.trainable_expert_slice)
+    unfreeze_all = bool(args.unfreeze_all_experts)
+    pack_nvfp4 = bool(args.nvfp4_frozen_logic_experts) and not unfreeze_all
     model = build_junkie_v2_from_checkpoint(
         ckpt,
-        device=(torch.device("cpu") if args.nvfp4_frozen_logic_experts else device),
+        device=(torch.device("cpu") if pack_nvfp4 else device),
         dtype=load_dtype,
         low_cpu_mem=True,
     )
     del ckpt
     gc.collect()
 
-    if args.nvfp4_frozen_logic_experts and device.type == "cuda":
+    if pack_nvfp4 and device.type == "cuda":
         packed_exps, frozen_exp_params = _pack_frozen_experts_nvfp4(
             model,
             device,
             max_trainable_plastic=int(args.max_trainable_plastic_experts),
+            unfreeze_all_experts=unfreeze_all,
+            trainable_expert_range=expert_slice,
         )
         print(f"[NVFP4 Pack] packed={packed_exps} frozen experts ({frozen_exp_params / 1e6:.1f}M params)", flush=True)
     model = model.to(device)
-    if args.freeze_embeddings:
-        model.token_embed.weight.requires_grad_(False)
-        model.final_head.weight.requires_grad_(False)
+    _configure_trainable_params(
+        model,
+        max_plastic_experts=int(args.max_trainable_plastic_experts),
+        freeze_embeddings=bool(args.freeze_embeddings),
+        unfreeze_all_experts=unfreeze_all,
+        trainable_expert_range=expert_slice,
+    )
     if device.type == "cuda":
         torch.cuda.empty_cache()
     if hasattr(model, "enable_gradient_checkpointing"):
