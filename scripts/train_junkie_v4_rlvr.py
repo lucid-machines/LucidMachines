@@ -35,39 +35,44 @@ from lucid_machines.trainer.rlvr_selfplay import (  # noqa: E402
     ProgrammaticOriginalTaskGenerator,
     SelfBootstrappingRLVRTrainer,
 )
+from lucid_machines.trainer.tool_reasoning import extract_final_answer  # noqa: E402
 
 
 def _load_gsm8k_train_tasks(path: Optional[Path], limit: int) -> list[VerifiableTask]:
     if path is None or not Path(path).is_file():
         return []
     tasks: list[VerifiableTask] = []
-    for idx, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
-        if len(tasks) >= int(limit):
-            break
-        raw = line.strip()
-        if not raw:
-            continue
-        obj = json.loads(raw)
-        if str(obj.get("source", "")).startswith("openai/gsm8k"):
-            ans = obj.get("gold_answer")
-            prompt = str(obj.get("prompt") or obj.get("question") or "").strip()
-            if prompt and ans is not None:
-                tasks.append(
-                    VerifiableTask(
-                        task_id=f"gsm8k_train_{idx}",
-                        category="math",
-                        prompt=format_conversation(
-                            [
-                                {
-                                    "role": "user",
-                                    "content": f"{prompt}\nUse <calc>...</calc> if helpful and put your final integer in \\boxed{{...}}.",
-                                }
-                            ],
-                            add_generation_prompt=True,
-                        ),
-                        expected=str(ans),
+    with Path(path).open(encoding="utf-8") as fp:
+        for idx, line in enumerate(fp):
+            if len(tasks) >= int(limit):
+                break
+            raw = line.strip()
+            if not raw:
+                continue
+            obj = json.loads(raw)
+            if str(obj.get("source", "")).startswith("openai/gsm8k"):
+                split_val = str(obj.get("split") or "").strip().lower()
+                if split_val and split_val != "train":
+                    continue
+                ans = obj.get("gold_answer") or extract_final_answer(str(obj.get("target") or ""))
+                prompt = str(obj.get("prompt") or obj.get("question") or "").strip()
+                if prompt and ans is not None and str(ans).strip():
+                    tasks.append(
+                        VerifiableTask(
+                            task_id=f"gsm8k_train_{idx}",
+                            category="math",
+                            prompt=format_conversation(
+                                [
+                                    {
+                                        "role": "user",
+                                        "content": f"{prompt}\nUse <calc>...</calc> if helpful and put your final integer in \\boxed{{...}}.",
+                                    }
+                                ],
+                                add_generation_prompt=True,
+                            ),
+                            expected=str(ans).strip(),
+                        )
                     )
-                )
     return tasks
 
 
