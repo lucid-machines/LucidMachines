@@ -10,7 +10,6 @@ import torch.nn.functional as F
 from lucid_machines.kernels.fast_nvfp4 import (
     NVFP4Linear,
     fwht_16,
-    nvfp4_dequantize_3d,
     nvfp4_dequantize_into,
 )
 from lucid_machines.kernels.fast_swiglu import FastGELU, fast_swiglu
@@ -264,6 +263,25 @@ class _GroupedLinearFn(torch.autograd.Function):
         return gx, gw, None, None
 
 
+_NVFP4_DEQUANT_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_nvfp4_dequant_scratch(
+    device: torch.device,
+    dtype: torch.dtype,
+    shape: tuple[int, int, int],
+) -> torch.Tensor:
+    """Return a single reused per-device scratch view for transient NVFP4 weight dequantization."""
+    if device.type != "cuda" or (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+        return torch.empty(shape, device=device, dtype=dtype)
+    needed = int(shape[0]) * int(shape[1]) * int(shape[2])
+    buf = _NVFP4_DEQUANT_SCRATCH.get(device)
+    if buf is None or buf.dtype != dtype or buf.numel() < needed:
+        buf = torch.empty((needed,), device=device, dtype=dtype)
+        _NVFP4_DEQUANT_SCRATCH[device] = buf
+    return buf[:needed].view(shape)
+
+
 def _assemble_nvfp4_grouped_weights(
     packed_fp4: torch.Tensor,
     scale_fp4: torch.Tensor,
@@ -271,18 +289,18 @@ def _assemble_nvfp4_grouped_weights(
     target_dtype: torch.dtype,
     hadamard: bool,
 ) -> torch.Tensor:
-    """Dequantize stacked 3D NVFP4 expert weights and optionally append BF16 plastic expert weights."""
+    """Dequantize stacked 3D NVFP4 expert weights into shared scratch and optionally append BF16 suffix."""
     e_fp4 = int(packed_fp4.size(0))
     n_out = int(packed_fp4.size(1))
     k_in = int(packed_fp4.size(2)) * 2
-    if w_bf16 is None:
-        return nvfp4_dequantize_3d(packed_fp4, scale_fp4, dtype=target_dtype)
-    e_total = e_fp4 + int(w_bf16.size(0))
-    w_full = torch.empty((e_total, n_out, k_in), device=packed_fp4.device, dtype=target_dtype)
+    e_bf16 = 0 if w_bf16 is None else int(w_bf16.size(0))
+    e_total = e_fp4 + e_bf16
+    w_full = _get_nvfp4_dequant_scratch(packed_fp4.device, target_dtype, (e_total, n_out, k_in))
     nvfp4_dequantize_into(packed_fp4, scale_fp4, w_full[:e_fp4])
-    if hadamard:
-        w_full[:e_fp4] = fwht_16(w_full[:e_fp4])
-    w_full[e_fp4:].copy_(w_bf16.to(dtype=target_dtype))
+    if w_bf16 is not None:
+        if hadamard:
+            w_full[:e_fp4].copy_(fwht_16(w_full[:e_fp4]))
+        w_full[e_fp4:].copy_(w_bf16.to(dtype=target_dtype))
     return w_full
 
 
