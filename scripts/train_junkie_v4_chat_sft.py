@@ -58,6 +58,12 @@ _DEFAULT_CHAT_SOURCE_WEIGHTS: dict[str, float] = {
     "rajpurkar/squad_v2": 0.025,
     "rajpurkar/squad_v2_unanswerable": 0.005,
     "mandarjoshi/trivia_qa": 0.03,
+    "lucid_copy_distractor": 0.16,
+    "lucid_copy_multihop": 0.10,
+    "lucid_copy_abstain": 0.10,
+    "lucid_calc_copy_tir": 0.12,
+    "lucid_python_copy_tir": 0.10,
+    "lucid_multiturn_memory": 0.10,
 }
 
 
@@ -519,6 +525,9 @@ def main() -> dict[str, Any]:
     parser.add_argument("--cartridge_bank", type=Path, default=None)
     parser.add_argument("--memory_alpha", type=float, default=0.12)
     parser.add_argument("--calm_logit_fusion", action="store_true")
+    parser.add_argument("--enable_pointer_copy", action="store_true", help="Enable causal PointerCopyHead over Coda SDPA latents")
+    parser.add_argument("--pointer_copy_dim", type=int, default=128)
+    parser.add_argument("--source_weights_json", type=str, default="", help="Optional JSON dict overriding BalancedChatSampler source weights")
     parser.add_argument("--elastic_loops", type=str, default="2,3,4")
     parser.add_argument(
         "--steps",
@@ -663,12 +672,18 @@ def main() -> dict[str, Any]:
     random.shuffle(tagged_all)
     n_val = min(256, max(4, len(tagged_all) // 50))
     if args.balanced_sampling:
+        custom_source_weights: Optional[dict[str, float]] = None
+        if str(args.source_weights_json).strip():
+            custom_source_weights = {
+                str(k): float(v) for k, v in json.loads(str(args.source_weights_json)).items()
+            }
+        weights_ref = custom_source_weights if custom_source_weights is not None else _DEFAULT_CHAT_SOURCE_WEIGHTS
         by_src_tmp: dict[str, list[tuple[str, list[dict[str, str]]]]] = {}
         for item in tagged_all:
             by_src_tmp.setdefault(item[0], []).append(item)
         val_tagged: list[tuple[str, list[dict[str, str]]]] = []
         train_tagged: list[tuple[str, list[dict[str, str]]]] = []
-        raw_w = {s: _DEFAULT_CHAT_SOURCE_WEIGHTS.get(s, 0.05) for s in by_src_tmp}
+        raw_w = {s: weights_ref.get(s, 0.05) for s in by_src_tmp}
         tot_w = sum(raw_w.values()) or 1.0
         for src, items in by_src_tmp.items():
             target_v = max(1, int(round(n_val * (raw_w[src] / tot_w)))) if len(items) > 10 else 0
@@ -680,7 +695,7 @@ def main() -> dict[str, Any]:
             extra = n_val - len(val_pool)
             val_pool.extend(msgs for _, msgs in train_tagged[:extra])
             train_tagged = train_tagged[extra:]
-        train_chat_pool: Any = _BalancedChatSampler(train_tagged)
+        train_chat_pool: Any = _BalancedChatSampler(train_tagged, source_weights=custom_source_weights)
         print(f"[ChatSFT] Balanced source mix: {json.dumps(train_chat_pool.summary())}", flush=True)
     else:
         val_pool = [msgs for _, msgs in tagged_all[:n_val]]
@@ -716,6 +731,15 @@ def main() -> dict[str, Any]:
         engram_mem.suffix_memory = None
         print("[ChatSFT] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
+    param_roles: dict[str, str] = {}
+    if bool(args.enable_pointer_copy) or getattr(model, "pointer_copy_head", None) is not None:
+        ptr_head = model.enable_pointer_copy(copy_dim=int(args.pointer_copy_dim))
+        for p in ptr_head.parameters():
+            p.requires_grad_(True)
+        for n, _ in ptr_head.named_parameters():
+            param_roles[f"pointer_copy_head.{n}"] = "base"
+        print(f"[ChatSFT] Enabled PointerCopyHead (copy_dim={model.config.pointer_copy_dim})", flush=True)
+
     if dense_core:
         if args.freeze_embeddings:
             model.token_embed.weight.requires_grad_(False)
@@ -740,6 +764,7 @@ def main() -> dict[str, Any]:
         surprise_orth_blend=True,
         transport_drift_clip=1.0,
         use_8bit_base=bool(args.use_8bit_base),
+        param_roles=(param_roles or None),
     )
     print(
         f"[ChatSFT] CentroidSteerOptimizer groups: expert_subspace={len(optimizer.layer_groups)} "
@@ -957,7 +982,12 @@ def main() -> dict[str, Any]:
                 if device.type == "cuda"
                 else ""
             )
-            print(f"[ChatSFT {step}/{args.steps}] loss={step_loss:.4f} best_val={best_val:.4f}{vram_str} dt={dt:.1f}s", flush=True)
+            ptr_str = (
+                f" ptr_b={float(model.pointer_copy_head.gate_proj.bias.item()):+.2f}"
+                if getattr(model, "pointer_copy_head", None) is not None
+                else ""
+            )
+            print(f"[ChatSFT {step}/{args.steps}] loss={step_loss:.4f} best_val={best_val:.4f}{ptr_str}{vram_str} dt={dt:.1f}s", flush=True)
 
         if step == 1 or step % max(1, int(args.save_every)) == 0 or step == int(args.steps):
             latest = _make_resume_checkpoint(

@@ -105,6 +105,8 @@ class JunkieV2Config(PretrainedConfig):
         coda_use_sdpa: bool = False,
         coda_sdpa_alpha: float = 0.0,
         per_token_halting: bool = False,
+        use_pointer_copy: bool = False,
+        pointer_copy_dim: int = 128,
         use_cache: bool = True,
         tie_word_embeddings: bool = True,
         pad_token_id: int = 0,
@@ -152,6 +154,8 @@ class JunkieV2Config(PretrainedConfig):
         self.coda_use_sdpa = bool(coda_use_sdpa)
         self.coda_sdpa_alpha = float(coda_sdpa_alpha)
         self.per_token_halting = bool(per_token_halting)
+        self.use_pointer_copy = bool(use_pointer_copy)
+        self.pointer_copy_dim = max(16, int(pointer_copy_dim))
         self.use_cache = bool(use_cache)
 '''
 
@@ -618,6 +622,59 @@ class JunkieV2Block(nn.Module):
         return x, new_cache
 
 
+class _JunkieV2PointerCopyHead(nn.Module):
+    """Self-contained causal Pointer-Generator Copy Head for standalone HF inference."""
+
+    def __init__(self, hidden_dim: int, copy_dim: int = 128) -> None:
+        super().__init__()
+        self.copy_dim = max(16, int(copy_dim))
+        self.scale = 1.0 / math.sqrt(float(self.copy_dim))
+        self.q_proj = nn.Linear(hidden_dim, self.copy_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_dim, self.copy_dim, bias=False)
+        self.gate_proj = nn.Linear(hidden_dim, 1, bias=True)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        h_norm: torch.Tensor,
+        input_ids: torch.Tensor,
+        *,
+        past_copy_k: Optional[torch.Tensor] = None,
+        past_copy_ids: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q = self.q_proj(h_norm)
+        k = self.k_proj(h_norm)
+        if past_copy_k is not None and past_copy_ids is not None and past_copy_k.size(1) > 0:
+            past_len = int(past_copy_k.size(1))
+            k_all = torch.cat([past_copy_k.to(device=k.device, dtype=k.dtype), k], dim=1)
+            ids_all = torch.cat([past_copy_ids.to(device=input_ids.device, dtype=input_ids.dtype), input_ids], dim=1)
+        else:
+            past_len = 0
+            k_all = k
+            ids_all = input_ids
+        scores = torch.matmul(q.float(), k_all.float().transpose(-1, -2)) * self.scale
+        t_len = int(h_norm.size(1))
+        s_len = int(k_all.size(1))
+        if t_len > 1:
+            row_idx = torch.arange(t_len, device=h_norm.device).unsqueeze(1)
+            col_idx = torch.arange(s_len, device=h_norm.device).unsqueeze(0)
+            scores = scores.masked_fill((col_idx > (past_len + row_idx)).unsqueeze(0), float("-inf"))
+        attn_w = F.softmax(scores, dim=-1)
+        p_copy = torch.sigmoid(self.gate_proj(h_norm).float())
+        p_gen = F.softmax(logits.float(), dim=-1)
+        vocab_size = int(logits.size(-1))
+        valid_ctx = (ids_all >= 0) & (ids_all < vocab_size)
+        safe_ids = ids_all.clamp(0, max(0, vocab_size - 1))
+        masked_w = torch.where(valid_ctx.unsqueeze(1), attn_w, torch.zeros_like(attn_w))
+        p_ptr = torch.zeros_like(p_gen).scatter_add_(
+            dim=-1,
+            index=safe_ids.unsqueeze(1).expand(-1, int(logits.size(1)), -1),
+            src=masked_w,
+        )
+        p_mix = (1.0 - p_copy) * p_gen + p_copy * p_ptr
+        return torch.log(p_mix.clamp_min(1e-9)).to(dtype=logits.dtype), k_all, ids_all
+
+
 class JunkieV2Model(nn.Module):
     """Core Sandwich Prelude -> Elastic Damped Loop Core -> Coda backbone."""
 
@@ -652,6 +709,11 @@ class JunkieV2Model(nn.Module):
         self.recurrent_gate = nn.Parameter(torch.zeros(1))
         self.input_inject_scale = nn.Parameter(torch.tensor(0.25))
         self.final_norm = JunkieV2RMSNorm(config.hidden_dim, eps=config.rms_norm_eps)
+        self.pointer_copy_head: Optional[_JunkieV2PointerCopyHead] = (
+            _JunkieV2PointerCopyHead(config.hidden_dim, copy_dim=int(getattr(config, "pointer_copy_dim", 128)))
+            if bool(getattr(config, "use_pointer_copy", False))
+            else None
+        )
 
     def forward(
         self,
@@ -842,6 +904,19 @@ class JunkieV2ForCausalLM(JunkieV2PreTrainedModel, GenerationMixin):
             num_loops=num_loops,
         )
         logits = self.lm_head(hidden_states)
+        if self.model.pointer_copy_head is not None:
+            past_ck = past_key_values.get("copy_keys") if isinstance(past_key_values, dict) else None
+            past_ci = past_key_values.get("copy_ids") if isinstance(past_key_values, dict) else None
+            logits, new_ck, new_ci = self.model.pointer_copy_head(
+                logits,
+                hidden_states,
+                input_ids,
+                past_copy_k=past_ck,
+                past_copy_ids=past_ci,
+            )
+            if isinstance(out_cache, dict):
+                out_cache["copy_keys"] = new_ck
+                out_cache["copy_ids"] = new_ci
 
         loss = None
         if labels is not None:
@@ -1030,6 +1105,19 @@ def _infer_config_from_state_dict(
     cfg.setdefault("surprise_threshold", 0.15)
     cfg.setdefault("rope_max_seq_len", 8192)
     cfg.setdefault("rms_norm_eps", 1e-6)
+    has_ptr = any(
+        k.startswith("pointer_copy_head.") or k.startswith("_orig_mod.pointer_copy_head.") for k in raw_state
+    )
+    if has_ptr:
+        cfg["use_pointer_copy"] = True
+        ptr_q = raw_state.get("pointer_copy_head.q_proj.weight")
+        if ptr_q is None:
+            ptr_q = raw_state.get("_orig_mod.pointer_copy_head.q_proj.weight")
+        if isinstance(ptr_q, torch.Tensor) and ptr_q.ndim == 2:
+            cfg["pointer_copy_dim"] = int(ptr_q.shape[0])
+    else:
+        cfg["use_pointer_copy"] = False
+    cfg.setdefault("pointer_copy_dim", 128)
     cfg.setdefault("use_cache", True)
     cfg.setdefault("tie_word_embeddings", True)
     return cfg
@@ -1144,8 +1232,10 @@ pipeline_tag: text-generation
 - **Backbone:** Prelude ({hf_config['num_prelude_layers']} layers) -> Damped Elastic Loop Core ({hf_config['num_loop_layers']} layers x {hf_config['default_loops']} default loops) -> Coda ({hf_config['num_coda_layers']} layers)
 - **Sequence Mixing:** Vectorised Gated Linear Attention (GLA) with RoPE (O(T) streaming recurrence)
 - **Feed-Forward:** Split-Plasticity Top-{hf_config['top_k_experts']} MoE ({hf_config['num_experts']} routed experts + shared expert)
+- **Copy Mechanism:** {"Causal Pointer-Generator Copy Head (`copy_dim=" + str(hf_config.get("pointer_copy_dim", 128)) + "`)" if hf_config.get("use_pointer_copy") else "Standard Tied LM Head"}
 - **Hidden Dim:** `{hf_config['hidden_dim']}` (`{hf_config['num_heads']}` heads x `{hf_config['head_dim']}` head_dim)
 - **Vocab Size:** `{hf_config['vocab_size']}`
+- **Publisher:** Lucid Machines ([lucidmachines.co](https://lucidmachines.co) · `@LucidMachinesAi` on X & YouTube)
 
 ## Quickstart (`transformers` `trust_remote_code=True`)
 

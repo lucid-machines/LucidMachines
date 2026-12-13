@@ -17,6 +17,7 @@ from .jev import DualSignalHaltingGate, EMALatentTargetEncoder, JEVLatentPredict
 from .memory_cpu import CALMMemoryLogitFuser, JEVEpisodicCrossAttention
 from .moe import MoE_FFN
 from .norms import RMSNorm, StepConditionedRMSNorm
+from .pointer_copy import PointerCopyHead
 
 
 @dataclass
@@ -59,6 +60,8 @@ class JunkieV2Config:
     use_calm_logit_fuser: bool = False
     unitary_loop_evolution: bool = False
     max_geodesic_angle: float = 1.0472
+    use_pointer_copy: bool = False
+    pointer_copy_dim: int = 128
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -95,6 +98,7 @@ class JunkieV2Output:
     episodic_recalls: int = 0
     episodic_slots_used: int = 0
     calm_fusion_lambda_mean: float = 0.0
+    pointer_copy_prob_mean: float = 0.0
     cartridge_routes: list[dict[str, Any]] = field(default_factory=list)
     past_key_values: Optional[dict[str, Any]] = None
 
@@ -250,10 +254,17 @@ class JunkieV2Transformer(nn.Module):
         self.calm_logit_fuser: Optional[CALMMemoryLogitFuser] = (
             CALMMemoryLogitFuser() if config.use_calm_logit_fuser else None
         )
+        self.pointer_copy_head: Optional[PointerCopyHead] = (
+            PointerCopyHead(self.hidden_dim, copy_dim=int(config.pointer_copy_dim))
+            if bool(config.use_pointer_copy)
+            else None
+        )
         self.apply(self._init_weights)
         self.token_embed.weight = self.final_head.weight
         # Re-apply identity & zero inits after apply(_init_weights)
         with torch.no_grad():
+            if self.pointer_copy_head is not None:
+                self.pointer_copy_head.reset_parameters()
             nn.init.eye_(self.ema_target.proj.weight)
             self.recurrent_gate.zero_()
             if self.engram_gate is not None:
@@ -315,6 +326,18 @@ class JunkieV2Transformer(nn.Module):
                 mod = mod.to(device=ref.device)
             self.calm_logit_fuser = mod
         return self.calm_logit_fuser
+
+    def enable_pointer_copy(self, copy_dim: int = 128) -> PointerCopyHead:
+        """Enable and return the causal PointerCopyHead on matching device/dtype."""
+        self.config.use_pointer_copy = True
+        self.config.pointer_copy_dim = max(16, int(copy_dim))
+        if self.pointer_copy_head is None:
+            head = PointerCopyHead(self.hidden_dim, copy_dim=self.config.pointer_copy_dim)
+            ref = getattr(self.final_norm, "weight", None)
+            if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
+                head = head.to(device=ref.device, dtype=ref.dtype)
+            self.pointer_copy_head = head
+        return self.pointer_copy_head
 
     @torch.no_grad()
     def set_coda_sdpa_alpha(self, alpha: float) -> None:
@@ -748,6 +771,11 @@ class JunkieV2Transformer(nn.Module):
 
         init_coda_states = past_key_values.get("coda") if (caching and past_key_values is not None) else None
         new_coda_states: list[Optional[torch.Tensor]] = []
+        past_copy_k = past_key_values.get("copy_keys") if (caching and past_key_values is not None) else None
+        past_copy_ids = past_key_values.get("copy_ids") if (caching and past_key_values is not None) else None
+        new_copy_keys: Optional[torch.Tensor] = None
+        new_copy_ids: Optional[torch.Tensor] = None
+        copy_prob_mean = 0.0
         active_mask = (
             torch.ones((B_seq, T_seq), dtype=torch.bool, device=x.device)
             if (adaptive_halt and bool(getattr(self.config, "per_token_halting", False)))
@@ -859,20 +887,42 @@ class JunkieV2Transformer(nn.Module):
                 should_halt = ~active_mask.any(dim=1)
             cand_logits: Optional[torch.Tensor] = None
             cand_coda_out: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
+            cand_copy_k: Optional[torch.Tensor] = None
+            cand_copy_ids: Optional[torch.Tensor] = None
+            cand_copy_p: float = 0.0
             if adaptive_halt and t_idx >= int(self.config.min_loops):
                 need_calm = policy == "calm" or (policy in {"calm_jev", "hybrid"} and bool(jev_halt.all().item()))
                 if need_calm:
                     with torch.no_grad():
-                        cand_logits = self._project_head(
-                            h,
-                            update_stats=False,
-                            memory_cartridge=memory_cartridge,
-                            update_cartridge=False,
-                            coda_states=init_coda_states,
-                            cache_offset=cache_offset,
-                            use_cache=caching,
-                            out_coda_states=cand_coda_out,
-                        )
+                        if self.pointer_copy_head is not None:
+                            cand_h_norm = self._run_coda_norm(
+                                h,
+                                update_stats=False,
+                                memory_cartridge=memory_cartridge,
+                                update_cartridge=False,
+                                coda_states=init_coda_states,
+                                cache_offset=cache_offset,
+                                use_cache=caching,
+                                out_coda_states=cand_coda_out,
+                            )
+                            cand_logits, cand_copy_k, cand_copy_ids, cand_copy_p = self.pointer_copy_head.fuse_logits(
+                                self.final_head(cand_h_norm),
+                                cand_h_norm,
+                                input_ids,
+                                past_copy_k=past_copy_k,
+                                past_copy_ids=past_copy_ids,
+                            )
+                        else:
+                            cand_logits = self._project_head(
+                                h,
+                                update_stats=False,
+                                memory_cartridge=memory_cartridge,
+                                update_cartridge=False,
+                                coda_states=init_coda_states,
+                                cache_offset=cache_offset,
+                                use_cache=caching,
+                                out_coda_states=cand_coda_out,
+                            )
                         should_halt, _, _, c_margin, c_ent = self.halting_gate.evaluate_hybrid(
                             h_prev,
                             h,
@@ -891,6 +941,10 @@ class JunkieV2Transformer(nn.Module):
                     halted_early = t_idx < T_loops
                     if cand_logits is not None and not self.training:
                         precomputed_logits = cand_logits
+                        if cand_copy_k is not None:
+                            new_copy_keys = cand_copy_k
+                            new_copy_ids = cand_copy_ids
+                            copy_prob_mean = cand_copy_p
                         if caching and cand_coda_out is not None:
                             new_coda_states = cand_coda_out
                     break
@@ -945,21 +999,31 @@ class JunkieV2Transformer(nn.Module):
                 coda_hidden_val = h_norm
             if caching and coda_capture is not None:
                 new_coda_states = coda_capture
-            lm_loss_val = chunked_cross_entropy_from_hidden(
-                h_norm,
-                self.final_head,
-                targets,
-                chunk_size=int(ce_chunk_size),
-                ignore_index=int(ignore_index),
-                force_chunked=True,
-            )
+            if self.pointer_copy_head is not None:
+                lm_loss_val = self.pointer_copy_head.compute_chunked_loss(
+                    h_norm,
+                    self.final_head,
+                    input_ids,
+                    targets,
+                    chunk_size=min(256, int(ce_chunk_size)),
+                    ignore_index=int(ignore_index),
+                )
+            else:
+                lm_loss_val = chunked_cross_entropy_from_hidden(
+                    h_norm,
+                    self.final_head,
+                    targets,
+                    chunk_size=int(ce_chunk_size),
+                    ignore_index=int(ignore_index),
+                    force_chunked=True,
+                )
             logits = None
         else:
             if precomputed_logits is not None:
                 logits = precomputed_logits
             else:
                 coda_capture = [] if caching else None
-                logits = self._project_head(
+                h_norm_out = self._run_coda_norm(
                     h,
                     update_stats=update_stats,
                     memory_cartridge=memory_cartridge,
@@ -969,8 +1033,17 @@ class JunkieV2Transformer(nn.Module):
                     use_cache=caching,
                     out_coda_states=coda_capture,
                 )
+                logits = self.final_head(h_norm_out)
                 if caching and coda_capture is not None:
                     new_coda_states = coda_capture
+                if self.pointer_copy_head is not None:
+                    logits, new_copy_keys, new_copy_ids, copy_prob_mean = self.pointer_copy_head.fuse_logits(
+                        logits,
+                        h_norm_out,
+                        input_ids,
+                        past_copy_k=past_copy_k,
+                        past_copy_ids=past_copy_ids,
+                    )
             if (
                 logits is not None
                 and (enable_calm_logit_fusion or self.calm_logit_fuser is not None)
@@ -1057,6 +1130,11 @@ class JunkieV2Transformer(nn.Module):
                 "loop_core": new_loop_cache,
                 "coda": new_coda_states,
                 "tail_ids": new_tail_ids,
+                **(
+                    {"copy_keys": new_copy_keys, "copy_ids": new_copy_ids}
+                    if self.pointer_copy_head is not None
+                    else {}
+                ),
             }
             if caching
             else None
@@ -1082,6 +1160,7 @@ class JunkieV2Transformer(nn.Module):
             episodic_recalls=int(episodic_recalls),
             episodic_slots_used=int(episodic_slots_used),
             calm_fusion_lambda_mean=calm_fusion_lambda_mean,
+            pointer_copy_prob_mean=copy_prob_mean,
             cartridge_routes=cartridge_routes,
             past_key_values=out_cache,
         )

@@ -129,9 +129,18 @@ def build_junkie_v2_from_checkpoint(
     has_engram_gate = any(str(k).startswith("engram_gate.") for k in checkpoint["model_state_dict"])
     has_ep_cross = any(str(k).startswith("episodic_cross_attn.") for k in checkpoint["model_state_dict"])
     has_calm_fuser = any(str(k).startswith("calm_logit_fuser.") for k in checkpoint["model_state_dict"])
+    has_pointer_copy = any(
+        str(k).startswith("pointer_copy_head.") or str(k).startswith("_orig_mod.pointer_copy_head.")
+        for k in checkpoint["model_state_dict"]
+    )
     filtered["use_memory_gate"] = bool(raw_cfg.get("use_memory_gate", False) or has_engram_gate)
     filtered["use_episodic_cross_attn"] = bool(raw_cfg.get("use_episodic_cross_attn", False) or has_ep_cross)
     filtered["use_calm_logit_fuser"] = bool(raw_cfg.get("use_calm_logit_fuser", False) or has_calm_fuser)
+    filtered["use_pointer_copy"] = bool(has_pointer_copy)
+    if has_pointer_copy and "pointer_copy_dim" not in filtered:
+        ptr_q = checkpoint["model_state_dict"].get("pointer_copy_head.q_proj.weight")
+        if isinstance(ptr_q, torch.Tensor) and ptr_q.ndim == 2:
+            filtered["pointer_copy_dim"] = int(ptr_q.shape[0])
     if device.type != "cuda":
         filtered["use_fp4"] = False
         filtered["use_fp8"] = False
