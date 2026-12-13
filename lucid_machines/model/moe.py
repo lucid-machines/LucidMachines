@@ -948,6 +948,148 @@ class MoE_FFN(nn.Module):
             "num_plastic_experts": self.num_plastic_experts,
         }
 
+    @staticmethod
+    def _submod_weight_bias(submod: nn.Module) -> tuple[Any, Any]:
+        if hasattr(submod, "original_layer"):
+            orig = submod.original_layer
+            return getattr(orig, "weight", None), getattr(orig, "bias", None)
+        return getattr(submod, "weight", None), getattr(submod, "bias", None)
+
+    @staticmethod
+    def _has_lora_adapter(submod: nn.Module) -> bool:
+        return (
+            hasattr(submod, "lora_A")
+            and submod.lora_A is not None
+            and hasattr(submod, "lora_B")
+            and submod.lora_B is not None
+        )
+
+    def _check_swiglu_batchable(
+        self,
+        *,
+        has_fp8_tensor: bool | None = None,
+        has_packed_weight: bool | None = None,
+    ) -> tuple[bool, bool, bool, bool]:
+        """Return (can_batch_swiglu, all_bg, all_bu, all_bd) for SwiGLUFFN expert lists."""
+        if not self.experts or not all(isinstance(e, SwiGLUFFN) for e in self.experts):
+            return False, False, False, False
+        if self.use_fp4:
+            return False, False, False, False
+        if has_fp8_tensor is None:
+            has_fp8_tensor = any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules())
+        if has_packed_weight is None:
+            has_packed_weight = any(hasattr(m, "packed_weight") for m in self.experts.modules())
+        if has_fp8_tensor or has_packed_weight:
+            return False, False, False, False
+        for e in self.experts:
+            if (
+                self._has_lora_adapter(e.gate_proj)
+                or self._has_lora_adapter(e.up_proj)
+                or self._has_lora_adapter(e.down_proj)
+            ):
+                return False, False, False, False
+            if (
+                self._submod_weight_bias(e.gate_proj)[0] is None
+                or self._submod_weight_bias(e.up_proj)[0] is None
+                or self._submod_weight_bias(e.down_proj)[0] is None
+            ):
+                return False, False, False, False
+        any_bg = any(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
+        all_bg = all(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
+        any_bu = any(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
+        all_bu = all(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
+        any_bd = any(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
+        all_bd = all(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
+        if (any_bg != all_bg) or (any_bu != all_bu) or (any_bd != all_bd):
+            return False, False, False, False
+        return True, all_bg, all_bu, all_bd
+
+    def _get_swiglu_weight_stacks(
+        self,
+        flat_x: torch.Tensor,
+        all_bg: bool,
+        all_bu: bool,
+        all_bd: bool,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Return aligned (flat_x, Wg, Wu, Wd, bg, bu, bd) 3D stacks for batched SwiGLU experts."""
+        wg_list = [self._submod_weight_bias(e.gate_proj)[0] for e in self.experts]
+        wu_list = [self._submod_weight_bias(e.up_proj)[0] for e in self.experts]
+        wd_list = [self._submod_weight_bias(e.down_proj)[0] for e in self.experts]
+        if not torch.is_grad_enabled():
+            cache_sig = (
+                flat_x.device,
+                wg_list[0].dtype,
+                tuple((g.data_ptr(), g._version, u.data_ptr(), u._version, d.data_ptr(), d._version) for g, u, d in zip(wg_list, wu_list, wd_list)),
+            )
+            cached = getattr(self, "_nograd_swiglu_stack_cache", None)
+            if cached is not None and cached[0] == cache_sig:
+                Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = cached[1]
+            else:
+                Wg_s = torch.stack(wg_list, dim=0)
+                Wu_s = torch.stack(wu_list, dim=0)
+                Wd_s = torch.stack(wd_list, dim=0)
+                bg_s = torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bg else None
+                bu_s = torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bu else None
+                bd_s = torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bd else None
+                self._nograd_swiglu_stack_cache = (cache_sig, (Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s))
+        else:
+            if getattr(self, "_nograd_swiglu_stack_cache", None) is not None:
+                self._nograd_swiglu_stack_cache = None
+            Wg_s = self._get_packed_expert_weights(wg_list, "_wg_packed_storage")
+            Wu_s = self._get_packed_expert_weights(wu_list, "_wu_packed_storage")
+            Wd_s = self._get_packed_expert_weights(wd_list, "_wd_packed_storage")
+            bg_s = torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bg else None
+            bu_s = torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bu else None
+            bd_s = torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bd else None
+
+        autocast_on = torch.is_autocast_enabled(flat_x.device.type) if flat_x.is_cuda else torch.is_autocast_enabled()
+        x_out = flat_x
+        if autocast_on and Wg_s.dtype in (torch.bfloat16, torch.float16) and x_out.dtype != Wg_s.dtype:
+            x_out = x_out.to(Wg_s.dtype)
+        elif Wg_s.dtype != x_out.dtype or Wu_s.dtype != x_out.dtype or Wd_s.dtype != x_out.dtype:
+            Wg_s = Wg_s.to(x_out.dtype)
+            Wu_s = Wu_s.to(x_out.dtype)
+            Wd_s = Wd_s.to(x_out.dtype)
+        if bg_s is not None and bg_s.dtype != x_out.dtype:
+            bg_s = bg_s.to(x_out.dtype)
+        if bu_s is not None and bu_s.dtype != x_out.dtype:
+            bu_s = bu_s.to(x_out.dtype)
+        if bd_s is not None and bd_s.dtype != x_out.dtype:
+            bd_s = bd_s.to(x_out.dtype)
+        return x_out, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s
+
+    def _run_swiglu_single_token(
+        self,
+        flat_x: torch.Tensor,
+        sel_idx: torch.Tensor,
+        sel_weights: torch.Tensor,
+        all_bg: bool,
+        all_bu: bool,
+        all_bd: bool,
+    ) -> torch.Tensor:
+        """Evaluate only the selected top-k SwiGLUFFN experts on GPU without Python loops or CPU syncs."""
+        x_al, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = self._get_swiglu_weight_stacks(flat_x, all_bg, all_bu, all_bd)
+        x_sel = x_al.unsqueeze(0).expand(self.top_k, 1, flat_x.size(-1))
+        g_pre = torch.bmm(x_sel, Wg_s[sel_idx].transpose(1, 2))
+        u_pre = torch.bmm(x_sel, Wu_s[sel_idx].transpose(1, 2))
+        if bg_s is not None:
+            g_pre = g_pre + bg_s[sel_idx]
+        if bu_s is not None:
+            u_pre = u_pre + bu_s[sel_idx]
+        h = fast_swiglu(g_pre, u_pre)
+        y_sel = torch.bmm(h, Wd_s[sel_idx].transpose(1, 2))
+        if bd_s is not None:
+            y_sel = y_sel + bd_s[sel_idx]
+        return (y_sel * sel_weights.view(self.top_k, 1, 1).to(y_sel.dtype)).sum(dim=0)
+
     def sparse_forward(
         self,
         x: torch.Tensor,
@@ -1004,9 +1146,48 @@ class MoE_FFN(nn.Module):
                 out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
             return out.reshape(B, T, D)
 
+        can_batch_swiglu, all_bg, all_bu, all_bd = self._check_swiglu_batchable()
+        if N_tok == 1 and can_batch_swiglu and not self.use_fp8:
+            out = self._run_swiglu_single_token(flat_x, top_idx[0], weights[0], all_bg, all_bu, all_bd).to(flat_x.dtype)
+            if self.shared_expert:
+                out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+            return out.reshape(B, T, D)
+
         expert_ids = top_idx.reshape(-1)
         order = expert_ids.argsort(stable=True)
         token_ids = torch.arange(N_tok, device=x.device).repeat_interleave(self.top_k)[order]
+        if (
+            can_batch_swiglu
+            and not self.use_fp8
+            and hasattr(torch, "_grouped_mm")
+            and x.is_cuda
+            and (D % 16 == 0)
+            and (int(getattr(self, "hidden_dim", D * EXPERT_HIDDEN_MULTIPLIER)) % 16 == 0)
+        ):
+            x_al, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = self._get_swiglu_weight_stacks(flat_x, all_bg, all_bu, all_bd)
+            if x_al.dtype in (torch.bfloat16, torch.float16):
+                try:
+                    sorted_e = expert_ids[order]
+                    offs = torch.bincount(sorted_e, minlength=self.num_experts).cumsum(0).to(torch.int32)
+                    x_g = x_al[token_ids].contiguous()
+                    g_pre = torch._grouped_mm(x_g, Wg_s.transpose(1, 2), offs=offs)
+                    u_pre = torch._grouped_mm(x_g, Wu_s.transpose(1, 2), offs=offs)
+                    if bg_s is not None:
+                        g_pre = g_pre + bg_s.squeeze(1)[sorted_e]
+                    if bu_s is not None:
+                        u_pre = u_pre + bu_s.squeeze(1)[sorted_e]
+                    h_g = fast_swiglu(g_pre, u_pre)
+                    y_g = torch._grouped_mm(h_g, Wd_s.transpose(1, 2), offs=offs)
+                    if bd_s is not None:
+                        y_g = y_g + bd_s.squeeze(1)[sorted_e]
+                    w_g = weights.reshape(-1)[order].unsqueeze(-1).to(y_g.dtype)
+                    out = torch.zeros_like(flat_x)
+                    out.index_add_(0, token_ids, (y_g * w_g).to(out.dtype))
+                    if self.shared_expert:
+                        out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+                    return out.reshape(B, T, D)
+                except (RuntimeError, NotImplementedError):
+                    pass
         counts = torch.bincount(expert_ids, minlength=self.num_experts).tolist()
         chunks = flat_x[token_ids].split(counts)
         ys = [self.experts[e](c) for e, c in enumerate(chunks) if c.numel()]
@@ -1197,6 +1378,10 @@ class MoE_FFN(nn.Module):
             and (has_lora_e2 or no_lora_e2)
             and all_weights_present
         )
+        can_batch_swiglu, swiglu_bg, swiglu_bu, swiglu_bd = self._check_swiglu_batchable(
+            has_fp8_tensor=has_fp8_tensor,
+            has_packed_weight=has_packed_weight,
+        )
 
         # During training/grad_accum, keep shared_expert on the default stream to avoid cross-stream AccumulateGrad syncs.
         use_shared_stream = bool(x.is_cuda and self.shared_expert and not is_capturing and not self.training)
@@ -1257,12 +1442,27 @@ class MoE_FFN(nn.Module):
                     y_sel = y_sel + b2_stack[sel_idx].unsqueeze(1).to(y_sel.dtype)
                 weights_sel = flat_vals[0].view(self.top_k, 1, 1).to(y_sel.dtype)
                 out = out + (y_sel * weights_sel).sum(dim=0).to(out.dtype)
+            elif can_batch_swiglu:
+                out = out + self._run_swiglu_single_token(
+                    flat_x, flat_idx[0], flat_vals[0], swiglu_bg, swiglu_bu, swiglu_bd
+                ).to(out.dtype)
             else:
                 chosen_experts = flat_idx[0].tolist()
                 for k_idx, e_idx in enumerate(chosen_experts):
                     w = flat_vals[0, k_idx]
                     out = out + (self.experts[e_idx](flat_x) * w).to(out.dtype)
 
+            if use_shared_stream and shared_out is not None:
+                torch.cuda.current_stream().wait_event(shared_event)
+                out = out + (self.shared_scale * shared_out).to(out.dtype)
+            elif self.shared_expert:
+                out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+            return out.reshape(B, T, D)
+
+        if not self.training and N_tok == 1 and can_batch_swiglu and not self.use_fp8:
+            out = self._run_swiglu_single_token(
+                flat_x, flat_idx[0], flat_vals[0], swiglu_bg, swiglu_bu, swiglu_bd
+            ).to(flat_x.dtype)
             if use_shared_stream and shared_out is not None:
                 torch.cuda.current_stream().wait_event(shared_event)
                 out = out + (self.shared_scale * shared_out).to(out.dtype)
@@ -1596,6 +1796,176 @@ class MoE_FFN(nn.Module):
                     weights_e = (val_k[top_idx_e] * valid_e.to(val_k.dtype)).unsqueeze(-1)
                     weighted_y = (y * weights_e).to(out.dtype)
                     out = out.index_add(0, top_idx_e.reshape(-1), weighted_y.reshape(-1, D))
+
+            if need_stats and overflow_total is not None:
+                if self._overflow_counter.device != overflow_total.device:
+                    self._overflow_counter = self._overflow_counter.to(overflow_total.device)
+                self._overflow_counter.add_(overflow_total)
+        elif can_batch_swiglu:
+            flat_x_sw, Wg_stack, Wu_stack, Wd_stack, bg_stack, bu_stack, bd_stack = self._get_swiglu_weight_stacks(
+                flat_x, swiglu_bg, swiglu_bu, swiglu_bd
+            )
+            sw_h_dim = int(Wg_stack.size(1))
+            if is_capturing:
+                x_exp = flat_x_sw.unsqueeze(0).expand(self.num_experts, -1, -1)
+                g_pre = torch.bmm(x_exp, Wg_stack.transpose(1, 2))
+                u_pre = torch.bmm(x_exp, Wu_stack.transpose(1, 2))
+                if bg_stack is not None:
+                    g_pre = g_pre + bg_stack
+                if bu_stack is not None:
+                    u_pre = u_pre + bu_stack
+                h_sw = fast_swiglu(g_pre, u_pre)
+                y_all = torch.bmm(h_sw, Wd_stack.transpose(1, 2))
+                if bd_stack is not None:
+                    y_all = y_all + bd_stack
+                routing_weights = torch.zeros(N_tok, self.num_experts, device=x.device, dtype=y_all.dtype)
+                routing_weights.scatter_add_(1, flat_idx, flat_vals.to(y_all.dtype))
+                out = out + (y_all * routing_weights.t().unsqueeze(-1)).sum(dim=0).to(out.dtype)
+                return out.view(B, T, D)
+
+            cap = max(1, min(capacity, N_tok))
+            use_grouped_sw = bool(
+                hasattr(torch, "_grouped_mm")
+                and x.is_cuda
+                and flat_x_sw.dtype in (torch.bfloat16, torch.float16)
+                and Wg_stack.dtype == flat_x_sw.dtype
+                and Wu_stack.dtype == flat_x_sw.dtype
+                and Wd_stack.dtype == flat_x_sw.dtype
+                and (D % 16 == 0)
+                and (sw_h_dim % 16 == 0)
+            )
+            overflow_total = torch.zeros((), dtype=torch.long, device=x.device) if need_stats else None
+            if use_grouped_sw:
+                try:
+                    bg_2d = bg_stack.squeeze(1).to(flat_x_sw.dtype) if bg_stack is not None else None
+                    bu_2d = bu_stack.squeeze(1).to(flat_x_sw.dtype) if bu_stack is not None else None
+                    bd_2d = bd_stack.squeeze(1).to(flat_x_sw.dtype) if bd_stack is not None else None
+                    for k in range(self.top_k):
+                        idx_k = flat_idx[:, k]
+                        val_k = flat_vals[:, k]
+                        order_score = torch.argsort(val_k.float(), descending=True, stable=True)
+                        exp_sort = torch.argsort(idx_k[order_score], stable=True)
+                        perm = order_score[exp_sort]
+                        sorted_exp = idx_k[perm]
+                        counts = torch.bincount(sorted_exp, minlength=self.num_experts)
+                        starts = counts.cumsum(0) - counts
+                        pos_in_exp = torch.arange(N_tok, device=x.device) - starts[sorted_exp]
+                        keep = pos_in_exp < cap
+                        keep_sort = (~keep).to(torch.int8).argsort(stable=True)
+                        perm_k = perm[keep_sort]
+                        exp_k = idx_k[perm_k]
+                        kept_mask = keep[keep_sort]
+                        drop_mask_col = (~kept_mask).unsqueeze(1)
+                        kept_counts = counts.clamp(max=cap)
+                        offs = kept_counts.cumsum(0).to(torch.int32)
+
+                        if need_stats:
+                            accepted_counts = accepted_counts + kept_counts
+                            overflow_total = overflow_total + (counts - kept_counts).clamp_min(0).sum()
+                            accepted_mask[perm_k, k] = kept_mask
+
+                        x_g = flat_x_sw[perm_k]
+                        c_list = None
+                        if need_subspace and batch_in_oja is not None:
+                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                                c_list = kept_counts.tolist()
+                                x_f = x_g.detach().float()
+                                pos = 0
+                                for e_i, cnt in enumerate(c_list):
+                                    if cnt > 0:
+                                        x_e = x_f[pos : pos + cnt]
+                                        batch_in_oja[e_i].add_(torch.mm(x_e.t(), torch.mm(x_e, Q_in_cur[e_i])))
+                                        pos += cnt
+
+                        g_pre = _GroupedLinearFn.apply(x_g, Wg_stack, offs, drop_mask_col)
+                        u_pre = _GroupedLinearFn.apply(x_g, Wu_stack, offs, drop_mask_col)
+                        if bg_2d is not None:
+                            g_pre = g_pre + bg_2d[exp_k]
+                        if bu_2d is not None:
+                            u_pre = u_pre + bu_2d[exp_k]
+                        h_sw = fast_swiglu(g_pre, u_pre)
+                        if need_subspace and batch_hid_oja is not None and batch_hid_sum is not None:
+                            with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                                if c_list is None:
+                                    c_list = kept_counts.tolist()
+                                h_f = h_sw.detach().float()
+                                pos = 0
+                                for e_i, cnt in enumerate(c_list):
+                                    if cnt > 0:
+                                        h_e = h_f[pos : pos + cnt]
+                                        batch_hid_sum[e_i].add_(h_e.sum(dim=0))
+                                        batch_hid_oja[e_i].add_(torch.mm(h_e.t(), torch.mm(h_e, Q_hid_cur[e_i])))
+                                        pos += cnt
+
+                        y = _GroupedLinearFn.apply(h_sw, Wd_stack, offs, drop_mask_col)
+                        if bd_2d is not None:
+                            y = y + bd_2d[exp_k]
+                        w_k = torch.where(kept_mask, val_k[perm_k], val_k.new_zeros(()))
+                        out = out.index_add(0, perm_k, (y * w_k.unsqueeze(-1)).to(out.dtype))
+                except (RuntimeError, NotImplementedError):
+                    use_grouped_sw = False
+                    out = torch.zeros_like(flat_x)
+                    if not use_shared_stream and shared_out is not None:
+                        out = out + (self.shared_scale * shared_out).to(out.dtype)
+                    if need_stats:
+                        accepted_counts.zero_()
+                        accepted_mask.zero_()
+                        overflow_total.zero_()
+
+            if not use_grouped_sw:
+                pad_m = (-cap) % 16
+                tie_break = torch.arange(N_tok, device=x.device, dtype=torch.float32).unsqueeze(1) * 1e-7
+                for k in range(self.top_k):
+                    idx_k = flat_idx[:, k]
+                    val_k = flat_vals[:, k]
+                    one_hot_k = F.one_hot(idx_k, num_classes=self.num_experts).bool()
+                    scores_ne = torch.where(one_hot_k, val_k.unsqueeze(1).float() + 1.0 - tie_break, float("-inf"))
+                    _, top_cap_idx = torch.topk(scores_ne, k=cap, dim=0)
+                    top_idx_e = top_cap_idx.t().contiguous()
+                    valid_e = one_hot_k.t().gather(1, top_idx_e)
+
+                    if need_stats:
+                        with torch.no_grad():
+                            req_k = one_hot_k.sum(dim=0)
+                            acc_k = valid_e.sum(dim=1)
+                            accepted_counts = accepted_counts + acc_k
+                            overflow_total = overflow_total + (req_k - acc_k).clamp_min(0).sum()
+                            acc_ne = torch.zeros(self.num_experts, N_tok, dtype=torch.bool, device=x.device)
+                            acc_ne.scatter_(1, top_idx_e, valid_e)
+                            accepted_mask[:, k] = acc_ne.any(dim=0)
+
+                    gathered_x = flat_x_sw[top_idx_e]
+                    if need_subspace and batch_in_oja is not None:
+                        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                            m0 = valid_e.to(dtype=torch.float32)
+                            x_m = gathered_x.detach().float() * m0.unsqueeze(-1)
+                            z_in = torch.bmm(x_m, Q_in_cur)
+                            batch_in_oja.add_(torch.bmm(x_m.transpose(1, 2), z_in))
+
+                    if pad_m > 0:
+                        gathered_x = F.pad(gathered_x, (0, 0, 0, pad_m))
+                    g_pre = torch.bmm(gathered_x, Wg_stack.transpose(1, 2))
+                    u_pre = torch.bmm(gathered_x, Wu_stack.transpose(1, 2))
+                    if bg_stack is not None:
+                        g_pre = g_pre + bg_stack
+                    if bu_stack is not None:
+                        u_pre = u_pre + bu_stack
+                    h_sw = fast_swiglu(g_pre, u_pre)
+                    if need_subspace and batch_hid_oja is not None and batch_hid_sum is not None:
+                        with torch.no_grad(), torch.amp.autocast(device_type=x.device.type, enabled=False):
+                            h_cap = (h_sw[:, :cap, :] if pad_m > 0 else h_sw).detach().float()
+                            m0 = valid_e.to(dtype=torch.float32)
+                            h_m = h_cap * m0.unsqueeze(-1)
+                            batch_hid_sum.add_(h_m.sum(dim=1))
+                            z_hid = torch.bmm(h_m, Q_hid_cur)
+                            batch_hid_oja.add_(torch.bmm(h_m.transpose(1, 2), z_hid))
+                    y = torch.bmm(h_sw, Wd_stack.transpose(1, 2))
+                    if bd_stack is not None:
+                        y = y + bd_stack
+                    if pad_m > 0:
+                        y = y[:, :cap, :]
+                    weights_e = (val_k[top_idx_e] * valid_e.to(val_k.dtype)).unsqueeze(-1)
+                    out = out.index_add(0, top_idx_e.reshape(-1), (y * weights_e).to(out.dtype).reshape(-1, D))
 
             if need_stats and overflow_total is not None:
                 if self._overflow_counter.device != overflow_total.device:

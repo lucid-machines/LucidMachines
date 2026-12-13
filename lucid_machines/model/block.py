@@ -166,13 +166,16 @@ class TransformerBlock(nn.Module):
         ckpt_attn = ckpt_active and (ckpt_mode != "moe")
         ckpt_ffn = ckpt_active and (ckpt_mode != "moe" or isinstance(self.ffn, MoE_FFN))
         _ckpt = _te_checkpoint if (self._use_te_checkpoint and _te_checkpoint is not None) else torch.utils.checkpoint.checkpoint
+        is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
+        ckpt_kwargs: dict[str, object] = {"use_reentrant": False}
+        if not is_compiling and not (isinstance(self.ffn, MoE_FFN) and getattr(self.ffn, "dense_core_only", False)):
+            ckpt_kwargs["context_fn"] = lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx())
 
         if ckpt_attn:
             attn_out, new_cache = _ckpt(
                 lambda n: self.attn(n, cache=cache),
                 self.norm1(x),
-                use_reentrant=False,
-                context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
+                **ckpt_kwargs,
             )
             x = x + attn_out
         else:
@@ -185,15 +188,13 @@ class TransformerBlock(nn.Module):
                 ffn_out = _ckpt(
                     lambda n: self.ffn(n, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus),
                     norm2_x,
-                    use_reentrant=False,
-                    context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
+                    **ckpt_kwargs,
                 )
             else:
                 ffn_out = _ckpt(
                     self.ffn,
                     norm2_x,
-                    use_reentrant=False,
-                    context_fn=lambda: (checkpoint_fwd_ctx(), checkpoint_bwd_ctx()),
+                    **ckpt_kwargs,
                 )
             x = x + ffn_out
         elif use_token_compaction:
