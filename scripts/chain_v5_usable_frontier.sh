@@ -166,6 +166,12 @@ if [ ! -f "$SFT_FINAL" ]; then
     SFT_STEPS="${SFT_STEPS:-800}"
     log "Stage 18b: Running ${SFT_STEPS}-step Full-2.35B Resident NVFP4 MoE + FP32 PointerCopy SFT -> ${SFT_DIR}"
     write_status "$CURRENT_STAGE" "running" "Full-2.35B Resident NVFP4 MoE + FP32 PointerCopy SFT (${SFT_STEPS} steps)"
+    # Stage 18b is the tightest stage on this 8 GB card: full 640-expert NVFP4 MoE
+    # plus FP32 PointerCopy plus TIR. The global expandable_segments allocator can
+    # fail a backward-recompute spike with "Failed to create GPU mapping"
+    # (cuMemSetAccess) even when mem_get_info still reports >1 GB free, so this
+    # stage runs on the classic allocator with eager cache reclamation instead.
+    PYTORCH_CUDA_ALLOC_CONF="max_split_size_mb:128,garbage_collection_threshold:0.90" \
     python3 -u scripts/train_junkie_v4_chat_sft.py \
         "${SFT_ARGS[@]}" \
         --output_dir "$SFT_DIR" \
@@ -189,7 +195,7 @@ if [ ! -f "$SFT_FINAL" ]; then
         --steps "$SFT_STEPS" \
         --batch_size 2 \
         --grad_accum 4 \
-        --seq_len 384 \
+        --seq_len 320 \
         --lr 1.0e-4 \
         --warmup_steps 40 \
         --min_lr_ratio 0.10 \
@@ -200,7 +206,7 @@ if [ ! -f "$SFT_FINAL" ]; then
         --balanced_sampling \
         --calm_logit_fusion \
         --eval_every 200 \
-        --save_every 50 \
+        --save_every 25 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
