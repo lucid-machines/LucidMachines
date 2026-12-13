@@ -57,6 +57,29 @@ def _hash_ngram_64(seq: Sequence[int] | np.ndarray, n: int) -> int:
     return int(h & 0xFFFFFFFFFFFFFFFF)
 
 
+def _hash_ngrams_64_batch(key_arr: np.ndarray, n: int) -> np.ndarray:
+    """Vectorized NumPy uint64 twin of _hash_ngram_64 for all contiguous n-grams in key_arr."""
+    L = int(key_arr.shape[0])
+    if n <= 0 or L < n:
+        return np.empty((0,), dtype=np.uint64)
+    m = L - n + 1
+    with np.errstate(over="ignore"):
+        init = np.uint64(int(_FNV64_OFFSET) ^ ((int(n) * 0x517CC1B727220A95) & 0xFFFFFFFFFFFFFFFF))
+        h = np.full((m,), init, dtype=np.uint64)
+        k64 = key_arr.astype(np.uint64, copy=False) & np.uint64(0xFFFFFFFF)
+        c_tok = np.uint64(0x9E3779B9)
+        fnv_p = np.uint64(_FNV64_PRIME)
+        for off in range(n):
+            t32 = k64[off : off + m] + c_tok
+            h = (h ^ t32) * fnv_p
+        h ^= h >> np.uint64(30)
+        h *= np.uint64(0xBF58476D1CE4E5B9)
+        h ^= h >> np.uint64(27)
+        h *= np.uint64(0x94D049BB133111EB)
+        h ^= h >> np.uint64(31)
+    return h
+
+
 class NVMeDenseSemanticIndex:
     """Disk-backed IVF-Flat / CSR dense passage index using read-only NumPy memmaps.
 
@@ -586,18 +609,19 @@ class VariableSuffixMemory:
             key_seq = arr
 
         added = 0
-        key_list = key_seq.tolist()
-        raw_list = arr.tolist()
-        for t in range(self.min_n, L):
-            next_tok = int(raw_list[t])
-            if next_tok < 0:
-                continue
-            max_span = min(self.max_n, t)
-            for n in range(self.min_n, max_span + 1):
-                h = _hash_ngram_64(key_list[t - n : t], n)
-                bucket = self._stage_counters.get((h, n))
+        prefixes = key_seq[:-1]
+        max_n_eff = min(self.max_n, L - 1)
+        for n in range(self.min_n, max_n_eff + 1):
+            hashes = _hash_ngrams_64_batch(prefixes, n)
+            next_toks = arr[n:]
+            for h_raw, nt_raw in zip(hashes.tolist(), next_toks.tolist()):
+                next_tok = int(nt_raw)
+                if next_tok < 0:
+                    continue
+                pair = (int(h_raw), n)
+                bucket = self._stage_counters.get(pair)
                 if bucket is None:
-                    self._stage_counters[(h, n)] = Counter({next_tok: 1})
+                    self._stage_counters[pair] = Counter({next_tok: 1})
                 else:
                     bucket[next_tok] += 1
                 added += 1

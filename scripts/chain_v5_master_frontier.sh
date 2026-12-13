@@ -149,7 +149,7 @@ PY
 if [ "$MEGA_OK" != "1" ]; then
     log "Stage 15c: Building 4.0M mega_original_stack NVMe Semantic Index + 60K Suffix Memory -> ${V3_MEM}"
     write_status "$CURRENT_STAGE" "running" "Building 4.0M-passage NVMeDenseSemanticIndex (shards+Wiki+FineWeb-Edu+Math+Code+10 QA) + 60K suffix"
-    python3 -u scripts/build_semantic_memory_pack.py \
+    TOKENIZERS_PARALLELISM=true python3 -u scripts/build_semantic_memory_pack.py \
         --checkpoint "$V5_CPT_CKPT" \
         --memory_dir "$V3_MEM" \
         --tokenizer_path triune_tokenizer.json \
@@ -157,7 +157,7 @@ if [ "$MEGA_OK" != "1" ]; then
         --shards_dir data/junkie_v2_shards \
         --target_passages 4000000 \
         --window_tokens 128 \
-        --batch_size 1024 \
+        --batch_size 2048 \
         --num_clusters 4096 \
         --suffix_max_passages 60000 \
         --nvfp4 \

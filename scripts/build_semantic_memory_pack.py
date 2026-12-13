@@ -24,7 +24,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 from heal_and_grpo_junkie_v2_1 import _pack_frozen_experts_nvfp4  # noqa: E402
 
 from lucid_machines.data import load_tokenizer  # noqa: E402
-from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
+from lucid_machines.inference import build_junkie_v2_from_checkpoint, safe_torch_load  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.semantic_memory import (  # noqa: E402
@@ -53,18 +53,39 @@ def _load_dotenv_hf_token() -> None:
                 break
 
 
+def _flush_shard_decode_batch(
+    tok: Any,
+    wins: list[np.ndarray],
+) -> Iterator[tuple[str, np.ndarray, str]]:
+    if not wins:
+        return
+    if tok is not None and hasattr(tok, "decode_batch"):
+        try:
+            snips = tok.decode_batch([w.tolist() for w in wins])
+        except Exception:
+            snips = [str(tok.decode(w.tolist())) for w in wins]
+    elif tok is not None:
+        snips = [str(tok.decode(w.tolist())) for w in wins]
+    else:
+        snips = [""] * len(wins)
+    for win_arr, snip_raw in zip(wins, snips):
+        yield "local_shards", win_arr, str(snip_raw or "").strip()[:240]
+
+
 def _iter_shard_passages(
     shards_dir: Path,
     *,
     max_passages: int,
     window_tokens: int,
     tok: Any = None,
+    decode_chunk: int = 2048,
 ) -> Iterator[tuple[str, np.ndarray, str]]:
     shards = sorted(shards_dir.rglob("*.bin"))
     if not shards or max_passages <= 0:
         return
     per_shard = max(1, (int(max_passages) + len(shards) - 1) // len(shards))
     yielded = 0
+    win_buf: list[np.ndarray] = []
     for sp in shards:
         if yielded >= max_passages:
             break
@@ -79,16 +100,15 @@ def _iter_shard_passages(
                 break
             p0 = w_idx * int(window_tokens)
             p1 = p0 + int(window_tokens)
-            win_arr = np.asarray(mm[p0:p1], dtype=np.int64)
-            snip = ""
-            if tok is not None:
-                try:
-                    snip = str(tok.decode(win_arr.tolist())).strip()[:240]
-                except Exception:
-                    snip = ""
-            yield "local_shards", win_arr, snip
+            win_buf.append(np.asarray(mm[p0:p1], dtype=np.int64))
             taken += 1
             yielded += 1
+            if len(win_buf) >= int(decode_chunk):
+                yield from _flush_shard_decode_batch(tok, win_buf)
+                win_buf.clear()
+    if win_buf:
+        yield from _flush_shard_decode_batch(tok, win_buf)
+        win_buf.clear()
 
 
 def _encode_text_to_window(tok: Any, text: str, *, window_tokens: int, min_tokens: int) -> np.ndarray | None:
@@ -104,6 +124,32 @@ def _encode_text_to_window(tok: Any, text: str, *, window_tokens: int, min_token
     return np.asarray(ids, dtype=np.int64)
 
 
+def _flush_hf_encode_batch(
+    source_label: str,
+    tok: Any,
+    raw_buf: list[str],
+    *,
+    window_tokens: int,
+    min_tokens: int,
+) -> Iterator[tuple[str, np.ndarray, str]]:
+    if not raw_buf:
+        return
+    if hasattr(tok, "encode_batch"):
+        try:
+            encs = tok.encode_batch(raw_buf)
+        except Exception:
+            encs = [tok.encode(t) for t in raw_buf]
+    else:
+        encs = [tok.encode(t) for t in raw_buf]
+    for raw_txt, enc in zip(raw_buf, encs):
+        ids = list(enc.ids if hasattr(enc, "ids") else enc)
+        if len(ids) < min_tokens:
+            continue
+        if len(ids) > window_tokens:
+            ids = ids[:window_tokens]
+        yield source_label, np.asarray(ids, dtype=np.int64), raw_txt[:240]
+
+
 def _iter_hf_streaming(
     source_label: str,
     hf_name: str,
@@ -115,6 +161,7 @@ def _iter_hf_streaming(
     window_tokens: int,
     min_tokens: int,
     extractor: Any,
+    encode_chunk: int = 2048,
 ) -> Iterator[tuple[str, np.ndarray, str]]:
     if limit <= 0:
         return
@@ -126,15 +173,40 @@ def _iter_hf_streaming(
         else:
             ds = load_dataset(hf_name, split=hf_split, streaming=True)
         taken = 0
+        raw_buf: list[str] = []
         for row in ds:
             if taken >= limit:
                 break
             raw_txt = str(extractor(row) or "").strip()
-            win = _encode_text_to_window(tok, raw_txt, window_tokens=window_tokens, min_tokens=min_tokens)
-            if win is None:
+            if not raw_txt:
                 continue
-            yield source_label, win, raw_txt[:240]
-            taken += 1
+            raw_buf.append(raw_txt)
+            if len(raw_buf) >= int(encode_chunk):
+                for item in _flush_hf_encode_batch(
+                    source_label,
+                    tok,
+                    raw_buf,
+                    window_tokens=window_tokens,
+                    min_tokens=min_tokens,
+                ):
+                    yield item
+                    taken += 1
+                    if taken >= limit:
+                        break
+                raw_buf.clear()
+        if taken < limit and raw_buf:
+            for item in _flush_hf_encode_batch(
+                source_label,
+                tok,
+                raw_buf,
+                window_tokens=window_tokens,
+                min_tokens=min_tokens,
+            ):
+                yield item
+                taken += 1
+                if taken >= limit:
+                    break
+            raw_buf.clear()
     except Exception as exc:
         print(f"[SemanticPack] WARN source {source_label} skipped ({exc})", flush=True)
 
@@ -545,25 +617,34 @@ def main() -> dict[str, Any]:
     tok = load_tokenizer(args.tokenizer_path)
     engram_mem = HashEngramMemory.load(mem_dir)
     load_dtype = torch.bfloat16 if (device.type == "cuda" and caps.bf16_supported) else torch.float32
-    try:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    except Exception:
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    model = build_junkie_v2_from_checkpoint(
-        ckpt,
-        device=(torch.device("cpu") if (args.nvfp4 and device.type == "cuda") else device),
-        dtype=load_dtype,
-        low_cpu_mem=True,
-    )
-    del ckpt
-    gc.collect()
-    if args.nvfp4 and device.type == "cuda":
-        _pack_frozen_experts_nvfp4(model, device, max_trainable_plastic=0)
-    model = model.to(device).eval()
-
-    vocab_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
+    ckpt = safe_torch_load(Path(args.checkpoint), mmap=True)
+    sd = ckpt.get("model_state_dict") if isinstance(ckpt, dict) else None
+    emb_src = None
+    if isinstance(sd, dict):
+        emb_src = sd.get("token_embed.weight")
+        if emb_src is None:
+            emb_src = sd.get("final_head.weight")
+    if isinstance(emb_src, torch.Tensor):
+        emb_w = emb_src.detach().to(device=device, dtype=load_dtype).clone()
+        vocab_lim = int(emb_w.shape[0])
+        del ckpt, sd, emb_src
+        gc.collect()
+        print(f"[SemanticPack] Fast-loaded token_embed {tuple(emb_w.shape)} directly in {time.perf_counter() - t0:.1f}s", flush=True)
+    else:
+        model = build_junkie_v2_from_checkpoint(
+            ckpt,
+            device=(torch.device("cpu") if (args.nvfp4 and device.type == "cuda") else device),
+            dtype=load_dtype,
+            low_cpu_mem=True,
+        )
+        del ckpt
+        gc.collect()
+        if args.nvfp4 and device.type == "cuda":
+            _pack_frozen_experts_nvfp4(model, device, max_trainable_plastic=0)
+        model = model.to(device).eval()
+        vocab_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
+        emb_w = model.token_embed.weight.detach()
     basis_dev = engram_mem.basis.detach().to(device=device, dtype=torch.float32)
-    emb_w = model.token_embed.weight.detach()
     canonical_map = getattr(engram_mem, "_canonical_map", None)
 
     sem_index = NVMeDenseSemanticIndex(rank=int(engram_mem.rank), next_k=4)
@@ -675,6 +756,9 @@ def main() -> dict[str, Any]:
         batch_txts.clear()
         batch_srcs.clear()
 
+    t_stream0 = time.perf_counter()
+    prev_log_t = t_stream0
+    prev_log_tok = 0
     prev_log_bucket = 0
     for src_name, win, snip in _stream_sources():
         if total_passages + len(batch_wins) >= target_total:
@@ -687,10 +771,15 @@ def main() -> dict[str, Any]:
             cur_bucket = total_passages // 25000
             if cur_bucket > prev_log_bucket:
                 prev_log_bucket = cur_bucket
-                dt_now = max(1e-3, time.perf_counter() - t0)
+                now_t = time.perf_counter()
+                dt_cum = max(1e-3, now_t - t_stream0)
+                dt_win = max(1e-3, now_t - prev_log_t)
+                inst_tps = (total_tokens - prev_log_tok) / dt_win / 1e3
+                prev_log_t = now_t
+                prev_log_tok = total_tokens
                 print(
                     f"[SemanticPack] passages={total_passages:,}/{target_total:,} "
-                    f"source={src_name} tok/s={total_tokens / dt_now / 1e3:.1f}K/s "
+                    f"source={src_name} tok/s={inst_tps:.1f}K/s (avg={total_tokens / dt_cum / 1e3:.1f}K/s) "
                     f"suffix_passages={suffix_passages:,}",
                     flush=True,
                 )

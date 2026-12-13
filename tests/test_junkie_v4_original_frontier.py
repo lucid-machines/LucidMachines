@@ -146,6 +146,15 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
             gc.collect()
 
     def test_variable_suffix_memory_longest_match_and_domain_router(self) -> None:
+        from lucid_machines.model.semantic_memory import _hash_ngram_64, _hash_ngrams_64_batch
+
+        seq_hash_test = np.arange(100, 130, dtype=np.int64)
+        for n_len in range(3, 13):
+            batch_h = _hash_ngrams_64_batch(seq_hash_test[:-1], n_len)
+            self.assertEqual(len(batch_h), len(seq_hash_test) - n_len)
+            for pos in range(len(batch_h)):
+                self.assertEqual(int(batch_h[pos]), _hash_ngram_64(seq_hash_test[pos : pos + n_len], n_len))
+
         with tempfile.TemporaryDirectory() as tmp:
             mem = HashEngramMemory(hidden_dim=64, rank=16, ngram_sizes=(3,))
             suf = VariableSuffixMemory(min_n=3, max_n=8, topk=4)
