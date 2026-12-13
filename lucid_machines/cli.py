@@ -362,6 +362,13 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available CLI Commands")
+    engine = subparsers.add_parser("engine", help="Use the running Polysom engine without loading a second model")
+    engine.add_argument("operation", nargs="?", default="list", help="list, describe, chat, get, post, put, patch or delete")
+    engine.add_argument("target", nargs="?", help="Filter, route (e.g. training/status), or quoted chat prompt")
+    engine.add_argument("--port", type=int, default=8000, help="Local Polysom API port")
+    engine.add_argument("--body", help="JSON object, @file.json or - for stdin")
+    engine.add_argument("--max-tokens", type=int, default=128, help="Chat response budget")
+    engine.add_argument("--json", action="store_true", help="Machine-readable output")
     sessions = subparsers.add_parser("sessions", help="List saved Polysom and KCX chats without loading a model")
     sessions.add_argument("--workspace", default=".")
     sessions.add_argument("query", nargs="?", default="", help="Search titles, messages and session IDs")
@@ -1204,6 +1211,15 @@ def main() -> None:
     parser = build_cli_parser(prog=prog)
     args = parser.parse_args(argv)
 
+    if args.command == "engine":
+        from lucid_machines.engine_client import run
+
+        try:
+            run(args)
+        except (OSError, ValueError, RuntimeError) as exc:
+            _cli_fail(str(exc), code=1, use_json=args.json, command="engine")
+        return
+
     if args.command == "sessions":
         from lucid_machines.chat_store import read_sessions, recent_sessions, turns
 
@@ -1780,6 +1796,9 @@ def main() -> None:
                     "status": "ok",
                     "source": source,
                     "route": str(route_used),
+                    "device": str(device),
+                    "decode_tokens_per_sec": res.get("decode_tokens_per_sec"),
+                    "cache_used": res.get("cache") is not None,
                     "text": res.get("text", ""),
                     "tokens_count": int(res.get("tokens_count", 0)),
                     "tokens_per_sec": round(float(res.get("tokens_per_sec", 0.0)), 3),

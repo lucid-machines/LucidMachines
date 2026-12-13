@@ -974,6 +974,9 @@ class HybridAttention(nn.Module):
             return self._forward_sdpa(x, cache=cache)
         gla_c = cache.get("gla") if isinstance(cache, dict) and "gla" in cache else cache
         sdpa_c = cache.get("sdpa") if isinstance(cache, dict) else None
+        if cache is not None and sdpa_c is None:
+            # A fresh blended cache must request both branches' prefill state.
+            sdpa_c = {}
         gla_out, new_gla = self.gla(x, gla_c)
         sdpa_out, new_sdpa = self._forward_sdpa(x, cache=sdpa_c)
         blended = ((1.0 - alpha) * gla_out.float() + alpha * sdpa_out.float()).to(x.dtype)
@@ -1023,8 +1026,12 @@ class HybridAttention(nn.Module):
             k_all = k_sdpa
             v_all = v_sdpa
 
-        is_causal = (T > 1) and (k_cache is None or k_cache.size(2) == 0)
-        out = F.scaled_dot_product_attention(q_sdpa, k_all, v_all, is_causal=is_causal)
+        prefix = k_all.size(2) - T
+        mask = None
+        if T > 1 and prefix:
+            # Align chunk queries with their absolute positions after the prefix.
+            mask = torch.ones(T, prefix + T, dtype=torch.bool, device=x.device).tril(prefix)
+        out = F.scaled_dot_product_attention(q_sdpa, k_all, v_all, attn_mask=mask, is_causal=T > 1 and not prefix)
         out = out.transpose(1, 2).contiguous().reshape(B, T, -1)
         new_cache = ((k_all, v_all), offset + T) if cache is not None else None
         return self.gla.out_proj(out), new_cache

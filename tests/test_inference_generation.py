@@ -7,6 +7,8 @@ import unittest
 import torch
 
 from lucid_machines.inference import generate_response
+from lucid_machines.model.attention import HybridAttention
+from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer
 
 
 class _Tokenizer:
@@ -118,3 +120,92 @@ class TestSharedGeneration(unittest.TestCase):
             prompt_is_formatted=True,
         )
         self.assertEqual(tokenizer.prompts, ["System: concise\nUser: hello\nAssistant:"])
+
+
+class TestHybridAttentionAndJunkieKVCache(unittest.TestCase):
+    def test_hybrid_attention_blended_chunked_causal_parity(self) -> None:
+        torch.manual_seed(13)
+        attn = HybridAttention(dim=32, heads=4, use_sdpa=True, sdpa_blend_alpha=0.5).eval()
+        x = torch.randn(1, 10, 32)
+        with torch.no_grad():
+            full_out, _ = attn(x, cache=None)
+            _, cache = attn(x[:, :6], cache={})
+            self.assertIsInstance(cache, dict)
+            self.assertIsNotNone(cache.get("gla"))
+            self.assertIsNotNone(cache.get("sdpa"))
+
+            chunk_out, _ = attn(x[:, 6:], cache=cache)
+            self.assertTrue(torch.allclose(chunk_out, full_out[:, 6:], atol=1e-4))
+
+            # Causal mask over multi-token continuation after prefix: token 9 must not leak into token 7
+            x_pert = x.clone()
+            x_pert[:, 9, :] += 5.0
+            _, cache_b = attn(x_pert[:, :6], cache={})
+            chunk_pert, _ = attn(x_pert[:, 6:], cache=cache_b)
+            self.assertTrue(torch.allclose(chunk_out[:, :2], chunk_pert[:, :2], atol=1e-6))
+
+    def test_junkie_v2_cached_generate_response_matches_uncached_greedy(self) -> None:
+        torch.manual_seed(17)
+        cfg = JunkieV2Config(
+            vocab_size=64,
+            hidden_dim=32,
+            num_heads=4,
+            head_dim=8,
+            num_prelude_layers=1,
+            num_loop_layers=1,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            default_loops=2,
+            max_loops=2,
+            use_swiglu=True,
+            coda_use_sdpa=True,
+            coda_sdpa_alpha=0.5,
+        )
+        model = JunkieV2Transformer(cfg).eval()
+        model._is_junkie_v2 = True
+
+        class _VocabTok:
+            @staticmethod
+            def encode(text: str):
+                return type("Encoding", (), {"ids": [1, 2, 3]})()
+
+            @staticmethod
+            def get_vocab_size() -> int:
+                return 64
+
+            @staticmethod
+            def decode(ids, skip_special_tokens=True) -> str:
+                return " ".join(str(t) for t in ids)
+
+        tok = _VocabTok()
+        res = generate_response(
+            model,
+            tok,
+            "User: hi\nAssistant:",
+            device="cpu",
+            pad_token_id=0,
+            eos_token_id=63,
+            force_depth=0,
+            temperature=0.0,
+            repetition_penalty=1.0,
+            max_new_tokens=5,
+            prompt_is_formatted=True,
+            return_info=True,
+        )
+        self.assertIsNotNone(res["cache"])
+        self.assertGreaterEqual(res["tokens_count"], 2)
+        self.assertIsNotNone(res["decode_tokens_per_sec"])
+
+        cur_ids = torch.tensor([[1, 2, 3]], dtype=torch.long)
+        expected_ids: list[int] = []
+        with torch.no_grad():
+            for _ in range(5):
+                logits = model(cur_ids, num_loops=2, use_cache=False, return_dict=True).logits
+                nxt = int(torch.argmax(logits[0, -1].float()).item())
+                if nxt == 63:
+                    break
+                expected_ids.append(nxt)
+                cur_ids = torch.cat([cur_ids, torch.tensor([[nxt]], dtype=torch.long)], dim=1)
+        self.assertEqual(res["text"], tok.decode(expected_ids))

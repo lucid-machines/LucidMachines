@@ -583,7 +583,7 @@ def load_checkpoint_model(
     if pad_token_id is None or eos_token_id is None:
         raise ValueError("Tokenizer must define [PAD] and [SEP] special tokens")
 
-    checkpoint = safe_torch_load(checkpoint_path)
+    checkpoint = safe_torch_load(checkpoint_path, mmap=True)
     if isinstance(checkpoint, dict) and is_junkie_v2_checkpoint(checkpoint):
         model = build_junkie_v2_from_checkpoint(
             checkpoint,
@@ -970,15 +970,17 @@ def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: 
         hasattr(model, "loop_core") and hasattr(model, "halting_gate")
     ):
         depth_to_loops = {0: 2, 1: 4, 2: min(6, int(model.config.max_loops))}
-        n_loops = depth_to_loops.get(force_depth, int(model.config.default_loops))
+        n_loops = min(depth_to_loops.get(force_depth, int(model.config.default_loops)), int(model.config.max_loops))
         out = model(
             ids_step,
             num_loops=n_loops,
             adaptive_halt=(force_depth is None),
             return_dict=True,
             update_stats=False,
+            past_key_values=cache,
+            use_cache=True,
         )
-        return out.logits, None
+        return out.logits, out.past_key_values
 
     if hasattr(model, "init_cache") or getattr(model, "_is_lucid", False) or getattr(model, "_is_triune", False):
         return model(ids_step, cache=cache, force_depth=force_depth)
@@ -1241,8 +1243,12 @@ def generate_response(
                     if hit_stop:
                         break
                     _emit_text(cum_text)
-            seen[next_id] = True
-            token_counts[next_id] += 1.0
+            # Junkie caches are request-local: no next token needs these logits.
+            if step_idx + 1 == gen_limit and getattr(model, "_is_junkie_v2", False):
+                break
+            if repetition_penalty != 1.0:
+                seen[next_id] = True
+                token_counts[next_id] += 1.0
             if cg_runner is not None:
                 if step_idx + 1 < gen_limit:
                     logits = cg_runner.decode_step(next_input)
