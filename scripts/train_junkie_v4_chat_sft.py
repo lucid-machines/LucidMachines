@@ -734,11 +734,16 @@ def main() -> dict[str, Any]:
     param_roles: dict[str, str] = {}
     if bool(args.enable_pointer_copy) or getattr(model, "pointer_copy_head", None) is not None:
         ptr_head = model.enable_pointer_copy(copy_dim=int(args.pointer_copy_dim))
+        ptr_head.to(device=device, dtype=torch.float32)
         for p in ptr_head.parameters():
             p.requires_grad_(True)
         for n, _ in ptr_head.named_parameters():
             param_roles[f"pointer_copy_head.{n}"] = "base"
-        print(f"[ChatSFT] Enabled PointerCopyHead (copy_dim={model.config.pointer_copy_dim})", flush=True)
+        print(
+            f"[ChatSFT] Enabled PointerCopyHead (copy_dim={model.config.pointer_copy_dim}, "
+            f"dtype={ptr_head.gate_proj.bias.dtype})",
+            flush=True,
+        )
 
     if dense_core:
         if args.freeze_embeddings:

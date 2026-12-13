@@ -642,8 +642,9 @@ class _JunkieV2PointerCopyHead(nn.Module):
         past_copy_k: Optional[torch.Tensor] = None,
         past_copy_ids: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        q = self.q_proj(h_norm)
-        k = self.k_proj(h_norm)
+        h_proj = h_norm.to(dtype=self.q_proj.weight.dtype)
+        q = self.q_proj(h_proj)
+        k = self.k_proj(h_proj)
         if past_copy_k is not None and past_copy_ids is not None and past_copy_k.size(1) > 0:
             past_len = int(past_copy_k.size(1))
             k_all = torch.cat([past_copy_k.to(device=k.device, dtype=k.dtype), k], dim=1)
@@ -660,7 +661,7 @@ class _JunkieV2PointerCopyHead(nn.Module):
             col_idx = torch.arange(s_len, device=h_norm.device).unsqueeze(0)
             scores = scores.masked_fill((col_idx > (past_len + row_idx)).unsqueeze(0), float("-inf"))
         attn_w = F.softmax(scores, dim=-1)
-        p_copy = torch.sigmoid(self.gate_proj(h_norm).float())
+        p_copy = torch.sigmoid(self.gate_proj(h_proj).float())
         p_gen = F.softmax(logits.float(), dim=-1)
         vocab_size = int(logits.size(-1))
         valid_ctx = (ids_all >= 0) & (ids_all < vocab_size)

@@ -112,7 +112,7 @@ if [ ! -f "$COG_FINAL" ]; then
     if [ -f "${COG_DIR}/junkie_v4_chat_latest.pt" ]; then
         SFT_ARGS=(--resume_from "${COG_DIR}/junkie_v4_chat_latest.pt")
     fi
-    SRC_WEIGHTS='{"lucid_copy_distractor":0.16,"lucid_copy_multihop":0.10,"lucid_copy_abstain":0.10,"lucid_calc_copy_tir":0.12,"lucid_python_copy_tir":0.10,"lucid_multiturn_memory":0.10,"rajpurkar/squad_v2":0.14,"rajpurkar/squad_v2_unanswerable":0.04,"OpenAssistant/oasst1":0.04,"OpenAssistant/oasst2":0.04,"databricks/databricks-dolly-15k":0.04,"allenai/sciq":0.02}'
+    SRC_WEIGHTS='{"lucid_copy_distractor":0.12,"lucid_copy_multihop":0.08,"lucid_copy_abstain":0.08,"lucid_calc_copy_tir":0.10,"lucid_python_copy_tir":0.10,"lucid_multiturn_memory":0.08,"rajpurkar/squad_v2":0.10,"rajpurkar/squad_v2_unanswerable":0.02,"OpenAssistant/oasst1":0.10,"OpenAssistant/oasst2":0.08,"databricks/databricks-dolly-15k":0.10,"lucid_advanced_chat":0.02,"lucid_programmatic_chat":0.02}'
     COG_STEPS="${COG_STEPS:-800}"
     log "Stage 17b: Training ${COG_STEPS}-step PointerCopyHead + Cognitive Copy/Reading/TIR SFT -> ${COG_DIR}"
     write_status "$CURRENT_STAGE" "running" "PointerCopyHead + Cognitive Copy/Reading/TIR SFT (${COG_STEPS} steps)"

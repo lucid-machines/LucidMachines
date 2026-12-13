@@ -158,6 +158,58 @@ class PointerCopyAndCurriculumTests(unittest.TestCase):
         py_rows = [r for r in rows if r["source"] == "lucid_python_copy_tir"]
         self.assertTrue(any("```python" in r["messages"][-1]["content"] and "<python>" in r["messages"][-1]["content"] for r in py_rows))
 
+    def test_pointer_copy_fp32_updates_under_bf16_model_and_centroid_steer(self) -> None:
+        torch.manual_seed(23)
+        cfg = JunkieV2Config(
+            vocab_size=128,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=1,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            default_loops=2,
+            max_loops=4,
+            use_swiglu=True,
+            use_pointer_copy=False,
+            coda_use_sdpa=True,
+            coda_sdpa_alpha=1.0,
+        )
+        model = JunkieV2Transformer(cfg).to(dtype=torch.bfloat16)
+        ptr_head = model.enable_pointer_copy(copy_dim=16)
+        self.assertEqual(ptr_head.gate_proj.bias.dtype, torch.float32)
+        self.assertEqual(ptr_head.q_proj.weight.dtype, torch.float32)
+        self.assertAlmostEqual(float(ptr_head.gate_proj.bias.item()), -1.5, places=6)
+
+        x = torch.randint(0, 128, (2, 12))
+        y = x.clone()
+        # Force targets to copy prefix tokens verbatim
+        y[:, 6:] = x[:, :6]
+        opt = CentroidSteerOptimizer(
+            model,
+            lr=1.2e-4,
+            rank=8,
+            use_muon=True,
+            use_triangular_core=True,
+            use_8bit_base=False,
+            param_roles={f"pointer_copy_head.{n}": "base" for n, _ in ptr_head.named_parameters()},
+        )
+        bias_before = float(ptr_head.gate_proj.bias.item())
+        out = model(x, targets=y, num_loops=2, return_dict=True, use_chunked_ce=True, ce_chunk_size=4)
+        self.assertIsNotNone(out.lm_loss)
+        out.lm_loss.backward()
+        grad = ptr_head.gate_proj.bias.grad
+        self.assertIsNotNone(grad)
+        self.assertTrue(torch.isfinite(grad).all())
+        self.assertGreater(abs(float(grad.item())), 0.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        bias_after = float(ptr_head.gate_proj.bias.item())
+        self.assertGreater(abs(bias_after - bias_before), 1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

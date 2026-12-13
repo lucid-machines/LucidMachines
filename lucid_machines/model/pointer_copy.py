@@ -55,7 +55,7 @@ class PointerCopyHead(nn.Module):
         nn.init.normal_(self.q_proj.weight, mean=0.0, std=0.02)
         nn.init.normal_(self.k_proj.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.gate_proj.weight)
-        nn.init.constant_(self.gate_proj.bias, -4.0)
+        nn.init.constant_(self.gate_proj.bias, -1.5)
 
     def compute_copy_weights(
         self,
@@ -66,8 +66,9 @@ class PointerCopyHead(nn.Module):
         past_copy_ids: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute causal pointer attention weights and per-token copy gate logits."""
-        q = self.q_proj(h_norm)
-        k = self.k_proj(h_norm)
+        h_proj = h_norm.to(dtype=self.q_proj.weight.dtype)
+        q = self.q_proj(h_proj)
+        k = self.k_proj(h_proj)
         if past_copy_k is not None and past_copy_ids is not None and past_copy_k.size(1) > 0:
             past_len = int(past_copy_k.size(1))
             k_all = torch.cat([past_copy_k.to(device=k.device, dtype=k.dtype), k], dim=1)
@@ -87,7 +88,7 @@ class PointerCopyHead(nn.Module):
             scores = scores.masked_fill(causal_mask.unsqueeze(0), float("-inf"))
 
         attn_w = F.softmax(scores, dim=-1)
-        gate_logit = self.gate_proj(h_norm).float().squeeze(-1)
+        gate_logit = self.gate_proj(h_proj).float().squeeze(-1)
         return attn_w, gate_logit, ids_all, k_all
 
     def fuse_logits(

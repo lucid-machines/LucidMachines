@@ -328,15 +328,21 @@ class JunkieV2Transformer(nn.Module):
         return self.calm_logit_fuser
 
     def enable_pointer_copy(self, copy_dim: int = 128) -> PointerCopyHead:
-        """Enable and return the causal PointerCopyHead on matching device/dtype."""
+        """Enable and return the causal PointerCopyHead kept in FP32 on matching device."""
         self.config.use_pointer_copy = True
         self.config.pointer_copy_dim = max(16, int(copy_dim))
+        ref = getattr(self.final_norm, "weight", None)
         if self.pointer_copy_head is None:
             head = PointerCopyHead(self.hidden_dim, copy_dim=self.config.pointer_copy_dim)
-            ref = getattr(self.final_norm, "weight", None)
             if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
-                head = head.to(device=ref.device, dtype=ref.dtype)
+                head = head.to(device=ref.device, dtype=torch.float32)
             self.pointer_copy_head = head
+        else:
+            # Keep pointer head weights in FP32 so BF16 ULP rounding cannot stall gate updates.
+            if isinstance(ref, torch.Tensor) and ref.device.type != "meta":
+                self.pointer_copy_head = self.pointer_copy_head.to(device=ref.device, dtype=torch.float32)
+            else:
+                self.pointer_copy_head = self.pointer_copy_head.to(dtype=torch.float32)
         return self.pointer_copy_head
 
     @torch.no_grad()
