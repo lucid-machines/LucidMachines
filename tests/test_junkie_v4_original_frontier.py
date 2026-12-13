@@ -370,6 +370,22 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
             del out, step_out, past, model, loaded_mem, idx, mem
             gc.collect()
 
+    def test_backward_compat_checkpoint_load_without_surprise_fuser_keys(self) -> None:
+        from lucid_machines.inference import build_junkie_v2_from_checkpoint
+
+        ref_model = JunkieV2Transformer(_tiny_v4_cfg()).eval()
+        sd = {k: v.clone() for k, v in ref_model.state_dict().items()}
+        sd.pop("calm_logit_fuser.surprise_threshold", None)
+        sd.pop("calm_logit_fuser.surprise_slope", None)
+        reloaded = build_junkie_v2_from_checkpoint(
+            {"model_state_dict": sd, "model_config": dict(ref_model.config.__dict__)},
+            device=torch.device("cpu"),
+            low_cpu_mem=True,
+        )
+        self.assertIsNotNone(reloaded.calm_logit_fuser)
+        self.assertAlmostEqual(float(reloaded.calm_logit_fuser.surprise_threshold.item()), 0.25, places=5)
+        self.assertAlmostEqual(float(reloaded.calm_logit_fuser.surprise_slope.item()), 2.5, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

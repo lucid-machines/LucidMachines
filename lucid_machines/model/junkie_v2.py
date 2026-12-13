@@ -1302,4 +1302,14 @@ def adapt_state_dict_for_model(
         if target_k not in adapted and target_k.endswith("._extra_state"):
             adapted[target_k] = target_v
 
+    # Materialize backward-compatible defaults for scalar parameters added in later revisions.
+    compat_scalar_defaults = {
+        "calm_logit_fuser.surprise_threshold": 0.25,
+        "calm_logit_fuser.surprise_slope": 2.5,
+    }
+    for target_k, default_val in compat_scalar_defaults.items():
+        if target_k in target_sd and target_k not in adapted:
+            target_v = target_sd[target_k]
+            adapted[target_k] = torch.tensor(float(default_val), dtype=target_v.dtype, device="cpu")
+
     return adapted

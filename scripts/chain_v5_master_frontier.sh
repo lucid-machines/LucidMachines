@@ -128,7 +128,6 @@ if [ ! -f "$V5_CPT_CKPT" ]; then
         --end_coda_alpha 1.0 \
         --nvfp4_frozen_logic_experts \
         --max_trainable_plastic_experts 8 \
-        --use_8bit_base \
         --grad_ckpt_mode full \
         --eval_every 150 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
@@ -198,7 +197,6 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
         --disable_nvme_sync_in_train \
         --nvfp4_frozen_logic_experts \
         --max_trainable_plastic_experts 8 \
-        --use_8bit_base \
         --grad_ckpt_mode full \
         --balanced_sampling \
         --calm_logit_fusion \
@@ -232,7 +230,6 @@ if [ ! -f "$V5_BEST" ]; then
         --disable_nvme_sync_in_train \
         --nvfp4_frozen_logic_experts \
         --max_trainable_plastic_experts 8 \
-        --use_8bit_base \
         --grad_ckpt_mode full \
         --calm_logit_fusion \
         --save_every 25 \
