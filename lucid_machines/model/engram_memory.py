@@ -335,6 +335,7 @@ class HashEngramMemory:
         self._gpu_flat_topk_ids: Optional[torch.Tensor] = None
         self._gpu_flat_topk_counts: Optional[torch.Tensor] = None
         self._gpu_basis: Optional[torch.Tensor] = None
+        self._gpu_vecs_filtered: bool = False
         self._gpu_ep_keys: Optional[torch.Tensor] = None
         self._gpu_ep_vals: Optional[torch.Tensor] = None
         self._canonical_map: Optional[np.ndarray] = None
@@ -1156,6 +1157,103 @@ class HashEngramMemory:
             res_out["compaction"] = comp_stats
         return res_out
 
+    def _ensure_gpu_flat_tables(
+        self,
+        dev: torch.device,
+        *,
+        require_vecs: bool = False,
+        require_next_tok: bool = False,
+        chunk_rows: int = 524_288,
+    ) -> None:
+        """Lazily copy flat engram memmap arrays onto `dev` in bounded chunks without CPU spikes."""
+        if self._gpu_device != dev:
+            self._gpu_flat_keys = None
+            self._gpu_flat_vecs = None
+            self._gpu_flat_counts = None
+            self._gpu_flat_next_tok = None
+            self._gpu_flat_topk_ids = None
+            self._gpu_flat_topk_counts = None
+            self._gpu_basis = None
+            self._gpu_vecs_filtered = False
+            self._gpu_device = dev
+
+        if self._gpu_flat_keys is None and self._flat_keys is not None:
+            self._gpu_flat_keys = torch.from_numpy(np.array(self._flat_keys, copy=True)).to(dev)
+        if self._gpu_basis is None:
+            self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
+
+        need_counts = require_next_tok or (
+            require_vecs and self.flat_normalized and self.min_flat_purity > 0.0
+        )
+        if need_counts and self._gpu_flat_counts is None and self._flat_counts is not None:
+            self._gpu_flat_counts = torch.from_numpy(np.array(self._flat_counts, copy=True)).to(dev)
+
+        if require_vecs and self._flat_vecs is not None and (
+            self._gpu_flat_vecs is None or not self._gpu_vecs_filtered
+        ):
+            n_rows = int(self._flat_vecs.shape[0])
+            dtype_v = torch.from_numpy(self._flat_vecs[:0]).dtype
+            dst = (
+                self._gpu_flat_vecs
+                if self._gpu_flat_vecs is not None
+                else torch.empty(self._flat_vecs.shape, dtype=dtype_v, device=dev)
+            )
+            do_filter = bool(
+                self.flat_normalized
+                and self.min_flat_purity > 0.0
+                and self._gpu_flat_keys is not None
+                and self._gpu_flat_counts is not None
+            )
+            min_cnt = int(self.min_flat_count)
+            min_pur = float(self.min_flat_purity)
+            with torch.no_grad():
+                for s0 in range(0, n_rows, chunk_rows):
+                    s1 = min(n_rows, s0 + chunk_rows)
+                    v_chunk = (
+                        dst[s0:s1]
+                        if self._gpu_flat_vecs is not None
+                        else torch.from_numpy(np.array(self._flat_vecs[s0:s1], copy=True)).to(dev)
+                    )
+                    if do_filter:
+                        assert self._gpu_flat_keys is not None and self._gpu_flat_counts is not None
+                        v_c = v_chunk.float()
+                        norms = torch.linalg.vector_norm(v_c, dim=-1)
+                        valid = (
+                            (self._gpu_flat_keys[s0:s1] != 0)
+                            & (self._gpu_flat_counts[s0:s1] >= min_cnt)
+                            & (norms >= min_pur)
+                        )
+                        self._gpu_flat_keys[s0:s1] = torch.where(valid, self._gpu_flat_keys[s0:s1], 0)
+                        w = torch.where(valid, norms.clamp(0.0, 1.0), 0.0)
+                        v_chunk = (v_c * w.unsqueeze(-1)).to(dtype_v)
+                    dst[s0:s1] = v_chunk
+            self._gpu_flat_vecs = dst
+            self._gpu_vecs_filtered = True
+        elif require_next_tok and self._flat_vecs is not None and self._gpu_flat_vecs is None:
+            n_rows = int(self._flat_vecs.shape[0])
+            dtype_v = torch.from_numpy(self._flat_vecs[:0]).dtype
+            dst = torch.empty(self._flat_vecs.shape, dtype=dtype_v, device=dev)
+            for s0 in range(0, n_rows, chunk_rows):
+                s1 = min(n_rows, s0 + chunk_rows)
+                dst[s0:s1] = torch.from_numpy(np.array(self._flat_vecs[s0:s1], copy=True)).to(dev)
+            self._gpu_flat_vecs = dst
+
+        if require_next_tok:
+            if self._gpu_flat_next_tok is None and self._flat_next_tok is not None:
+                self._gpu_flat_next_tok = torch.from_numpy(np.array(self._flat_next_tok, copy=True)).to(dev)
+            if self._flat_topk_ids is not None and self._flat_topk_counts is not None:
+                if self._gpu_flat_topk_ids is None:
+                    self._gpu_flat_topk_ids = torch.from_numpy(np.array(self._flat_topk_ids, copy=True)).to(dev)
+                if self._gpu_flat_topk_counts is None:
+                    n_tk = int(self._flat_topk_counts.shape[0])
+                    tk_dst = torch.empty(self._flat_topk_counts.shape, dtype=torch.int32, device=dev)
+                    for s0 in range(0, n_tk, chunk_rows):
+                        s1 = min(n_tk, s0 + chunk_rows)
+                        tk_dst[s0:s1] = torch.from_numpy(
+                            np.asarray(self._flat_topk_counts[s0:s1], dtype=np.int32)
+                        ).to(dev)
+                    self._gpu_flat_topk_counts = tk_dst
+
     def retrieve_engram_residual(
         self,
         input_ids: torch.Tensor,
@@ -1185,30 +1283,7 @@ class HashEngramMemory:
         if has_flat:
             assert self._flat_keys is not None and self._flat_vecs is not None
             dev = current_hidden.device
-            if (
-                self._gpu_device != dev
-                or self._gpu_flat_keys is None
-                or self._gpu_flat_vecs is None
-                or self._gpu_basis is None
-            ):
-                if self.flat_normalized and self.min_flat_purity > 0.0 and self._flat_counts is not None:
-                    vecs_f32 = self._flat_vecs.astype(np.float32)
-                    norms = np.linalg.norm(vecs_f32, axis=-1)
-                    valid_mask = (
-                        (self._flat_keys != 0)
-                        & (self._flat_counts >= int(self.min_flat_count))
-                        & (norms >= float(self.min_flat_purity))
-                    )
-                    eff_keys = np.where(valid_mask, self._flat_keys, 0).astype(np.int64)
-                    weights = np.where(valid_mask, np.clip(norms, 0.0, 1.0), 0.0).astype(np.float32)
-                    eff_vecs = (vecs_f32 * weights[:, None]).astype(np.float16)
-                    self._gpu_flat_keys = torch.from_numpy(eff_keys).to(dev)
-                    self._gpu_flat_vecs = torch.from_numpy(eff_vecs).to(dev)
-                else:
-                    self._gpu_flat_keys = torch.from_numpy(self._flat_keys).to(dev)
-                    self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
-                self._gpu_basis = self.basis.to(device=dev, dtype=torch.float32)
-                self._gpu_device = dev
+            self._ensure_gpu_flat_tables(dev, require_vecs=True, require_next_tok=False)
             lookup_key_ids = self._canonicalize_tensor(input_ids)
             avg_vecs, hit_mask = fast_engram_lookup_batch(
                 lookup_key_ids,
@@ -1322,19 +1397,7 @@ class HashEngramMemory:
                 torch.zeros((B, T_out), dtype=torch.float32, device=dev),
             )
 
-        if self._gpu_device != dev or self._gpu_flat_keys is None or self._gpu_flat_counts is None or self._gpu_flat_next_tok is None:
-            self._gpu_flat_keys = torch.from_numpy(self._flat_keys).to(dev)
-            self._gpu_flat_counts = torch.from_numpy(self._flat_counts).to(dev)
-            self._gpu_flat_next_tok = torch.from_numpy(self._flat_next_tok).to(dev)
-            if self._flat_vecs is not None and self._gpu_flat_vecs is None:
-                self._gpu_flat_vecs = torch.from_numpy(self._flat_vecs).to(dev)
-            if self._flat_topk_ids is not None and self._flat_topk_counts is not None:
-                self._gpu_flat_topk_ids = torch.from_numpy(self._flat_topk_ids).to(dev)
-                self._gpu_flat_topk_counts = torch.from_numpy(self._flat_topk_counts.astype(np.int32)).to(dev)
-            else:
-                self._gpu_flat_topk_ids = None
-                self._gpu_flat_topk_counts = None
-            self._gpu_device = dev
+        self._ensure_gpu_flat_tables(dev, require_vecs=False, require_next_tok=True)
 
         fk = self._gpu_flat_keys
         fc = self._gpu_flat_counts
