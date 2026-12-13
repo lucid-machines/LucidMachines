@@ -1941,7 +1941,11 @@ class MoE_FFN(nn.Module):
             capacity = N_tok
         out = torch.zeros_like(flat_x)
         need_stats = bool(self.training and update_stats and not is_checkpoint_recomputing() and not is_capturing)
-        need_subspace = bool(need_stats and not getattr(self, "_skip_subspace_stats", False))
+        need_subspace = bool(
+            need_stats
+            and not getattr(self, "_skip_subspace_stats", False)
+            and any(p.requires_grad for p in self.experts.parameters())
+        )
         accepted_counts = torch.zeros(self.num_experts, dtype=torch.long, device=x.device) if need_stats else None
         accepted_mask = torch.zeros((N_tok, self.top_k), dtype=torch.bool, device=x.device) if need_stats else None
         k_dirs = int(getattr(self, "subspace_dirs", CENTROID_SUBSPACE_DIRS))
