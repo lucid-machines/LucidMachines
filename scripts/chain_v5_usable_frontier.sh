@@ -187,8 +187,8 @@ if [ ! -f "$SFT_FINAL" ]; then
         --disable_nvme_sync_in_train \
         --grad_ckpt_mode full \
         --steps "$SFT_STEPS" \
-        --batch_size 4 \
-        --grad_accum 2 \
+        --batch_size 2 \
+        --grad_accum 4 \
         --seq_len 384 \
         --lr 1.0e-4 \
         --warmup_steps 40 \
@@ -200,7 +200,7 @@ if [ ! -f "$SFT_FINAL" ]; then
         --balanced_sampling \
         --calm_logit_fusion \
         --eval_every 200 \
-        --save_every 200 \
+        --save_every 50 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
