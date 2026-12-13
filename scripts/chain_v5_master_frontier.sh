@@ -170,6 +170,8 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
     SFT_ARGS=(--checkpoint "$V5_CPT_CKPT")
     if [ -f "${V5_CHAT_DIR}/junkie_v4_chat_latest.pt" ]; then
         SFT_ARGS=(--resume_from "${V5_CHAT_DIR}/junkie_v4_chat_latest.pt")
+    elif [ -f "$V5_CHAT_BEST" ]; then
+        SFT_ARGS=(--warm_start_from "$V5_CHAT_BEST" --reset_best_val_on_warm_start)
     fi
     log "Stage 15d: Training 500-step focused Memory-Active JEV+TIR+Chat SFT -> ${V5_CHAT_DIR}"
     write_status "$CURRENT_STAGE" "running" "500-step JEV-supervised + episodic cross-attn + 18.6K verified TIR + Human Chat SFT"
@@ -182,13 +184,13 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
         --chat_jsonl "$CHAT_JSONL" \
         --reasoning_jsonl "$SFT_JSONL" \
         --tir_jsonl "$TIR_JSONL" \
-        --tir_ratio 0.35 \
-        --reasoning_ratio 0.15 \
+        --tir_ratio 0.20 \
+        --reasoning_ratio 0.10 \
         --steps 500 \
         --batch_size 2 \
         --grad_accum 4 \
         --seq_len 384 \
-        --lr 1.0e-4 \
+        --lr 5.0e-5 \
         --warmup_steps 40 \
         --min_lr_ratio 0.10 \
         --jev_loss_weight 0.05 \
