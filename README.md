@@ -117,6 +117,14 @@ reflex_logits, limbic_logits, cortex_logits, route_logits = model.forward_all_ex
 
 ### CLI (`kcx` — Polysom KCX)
 ```bash
+# Open the interactive launcher in your project folder. Redirected output stays plain help.
+kcx
+# Type / to browse, /scan to find models, /model ollama:tag to select one,
+# /sessions to find conversations or /resume ID to continue with the selected model.
+# Plain text starts chat. /exit returns to the launcher, then /exit leaves KCX.
+# Explicit subcommands keep their own model flags.
+kcx --help
+
 # Launch Polysom Studio Desktop App (`polysom` / `lucid-machines studio` aliases also supported)
 kcx studio --port 8000
 

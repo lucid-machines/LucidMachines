@@ -13,7 +13,8 @@ if __package__ in (None, ""):
 
 from lucid_machines.cli_ui import (
     ensure_utf8_stdio,
-    is_tty,
+    input_prompt,
+    render_telemetry_bar,
     render_banner,
     render_kv_panel,
     render_markdown,
@@ -78,36 +79,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_CHAT_COMMANDS = [
+    ["/help", "Show interactive slash commands"],
+    ["/route <tier>", "Switch depth tier: auto | reflex | limbic | cortex"],
+    ["/temp <float>", "Set sampling temperature (e.g. /temp 0.3)"],
+    ["/tokens <int>", "Set max generated tokens per turn (e.g. /tokens 512)"],
+    ["/speculative", "Toggle Reflex-to-Cortex speculative decoding (native Triune)"],
+    ["/tools", "Toggle workspace & agent tools mode in chat"],
+    ["/skills", "Toggle procedural skill injection & list skills"],
+    ["/attach <path>", "Attach or detach a relative workspace file"],
+    ["/files [dir]", "List files in active workspace"],
+    ["/workspace <path>", "Rebind chat workspace directory"],
+    ["/index [--sync]", "Inspect or sync the Merkle-AST workspace index"],
+    ["/map [query]", "Display Merkle-stamped structural RepoMap"],
+    ["/sessions [query]", "Find saved chats by title, message or ID"],
+    ["/resume <id>", "Continue a saved conversation with the current model"],
+    ["/scan", "List live Ollama, Hugging Face & local models on this PC"],
+    ["/clear", "Reset conversation history"],
+    ["/exit", "Exit chat session (or type 'quit')"],
+]
+
+
 def _render_chat_help() -> None:
     render_table(
         "Interactive Chat Commands",
-        columns=[
-            ("Command", "left", "bold cyan"),
-            ("Action", "left", "white"),
-        ],
-        rows=[
-            ["/help", "Show interactive slash commands"],
-            ["/route <tier>", "Switch depth tier: auto | reflex | limbic | cortex"],
-            ["/temp <float>", "Set sampling temperature (e.g. /temp 0.3)"],
-            ["/tokens <int>", "Set max generated tokens per turn (e.g. /tokens 512)"],
-            ["/speculative", "Toggle Reflex-to-Cortex speculative decoding (native Triune)"],
-            ["/tools", "Toggle workspace & agent tools mode in chat"],
-            ["/skills", "Toggle procedural skill injection & list skills"],
-            ["/attach <path>", "Attach or detach a relative workspace file"],
-            ["/files [dir]", "List files in active workspace"],
-            ["/workspace <path>", "Rebind chat workspace directory"],
-            ["/index [--sync]", "Inspect or sync the Merkle-AST workspace index"],
-            ["/map [query]", "Display Merkle-stamped structural RepoMap"],
-            ["/sessions [query]", "Find saved chats by title, message or ID"],
-            ["/resume <id>", "Continue a saved conversation with the current model"],
-            ["/scan", "List live Ollama, Hugging Face & local models on this PC"],
-            ["/clear", "Reset conversation history"],
-            ["/exit", "Exit chat session (or type 'quit')"],
-        ],
+        columns=[("Command", "left", "bold cyan"), ("Action", "left", "white")],
+        rows=_CHAT_COMMANDS,
     )
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None, *, initial_prompt: str | None = None) -> None:
     """Run an interactive terminal chat loop with live streaming, workspace tools, and telemetry."""
     ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
@@ -266,13 +267,20 @@ def main(argv: list[str] | None = None) -> None:
         footer="Type `/help` for slash commands, `/clear` to reset context, or `exit` to quit.",
     )
 
-    tty = is_tty()
-    user_prefix = "\n\033[1;33myou > \033[0m" if tty else "\nYou: "
+    from lucid_machines.launcher import command_reader
+
+    read_turn = command_reader(
+        {cmd.split()[0][1:]: desc for cmd, desc in _CHAT_COMMANDS},
+        input_prompt("you", "You: "), "Message model  /  commands",
+    )
 
     try:
         while True:
             try:
-                raw_prompt = input(user_prefix)
+                if initial_prompt is not None:
+                    raw_prompt, initial_prompt = initial_prompt, None
+                else:
+                    raw_prompt = read_turn()
             except (EOFError, KeyboardInterrupt):
                 print()
                 render_notice("Session ended.", level="info")
@@ -562,11 +570,8 @@ def main(argv: list[str] | None = None) -> None:
                     history.append({"role": "assistant", "content": ol_res["text"]})
                     if session_id:
                         _save_chat_session_messages(ws_dir, session_id, str(args.model), history)
-                    ttft_s = f"{ol_res['ttft_ms']:.0f}ms" if ol_res.get("ttft_ms") else "N/A"
-                    dim_open, dim_close = ("\033[2m", "\033[0m") if tty else ("", "")
-                    print(
-                        f"{dim_open}  -> {ol_res['tokens_per_sec']:.1f} tok/s · {ol_res['tokens_count']} tok · TTFT {ttft_s}{dim_close}"
-                    )
+                    render_telemetry_bar("OLLAMA", tok_sec=ol_res.get("tokens_per_sec"),
+                                         tokens=ol_res.get("tokens_count"), ttft_ms=ol_res.get("ttft_ms"))
                 except Exception as exc:
                     print()
                     history.pop()
@@ -591,10 +596,8 @@ def main(argv: list[str] | None = None) -> None:
                 if session_id:
                     _save_chat_session_messages(ws_dir, session_id, str(source), history)
                 print(f"{route_badge_ansi('SPEC')} {spec_res['text']}")
-                dim_open, dim_close = ("\033[2m", "\033[0m") if tty else ("", "")
-                print(
-                    f"{dim_open}  -> K={args.k_draft} · acc={spec_res['acceptance_rate']:.1%} · {spec_res['tokens_per_second']} tok/s{dim_close}"
-                )
+                render_telemetry_bar("SPEC", tok_sec=spec_res.get("tokens_per_second"),
+                                     extra=f"K={args.k_draft}  acceptance {spec_res['acceptance_rate']:.1%}")
                 continue
 
             effective_prompt = prompt
@@ -644,11 +647,8 @@ def main(argv: list[str] | None = None) -> None:
                 history.append({"role": "assistant", "content": str(res["text"])})
             if session_id:
                 _save_chat_session_messages(ws_dir, session_id, str(source), history)
-            dim_open, dim_close = ("\033[2m", "\033[0m") if tty else ("", "")
-            ttft_str = f"{res['ttft_ms']:.0f}ms" if res.get("ttft_ms") else "N/A"
-            print(
-                f"{dim_open}  -> {res.get('route', initial_label)} · {res.get('tokens_per_sec', 0):.1f} tok/s · {res.get('tokens_count', 0)} tok · TTFT {ttft_str}{dim_close}"
-            )
+            render_telemetry_bar(res.get("route", initial_label), tok_sec=res.get("tokens_per_sec"),
+                                 tokens=res.get("tokens_count"), ttft_ms=res.get("ttft_ms"))
     finally:
         if getattr(model, "_streaming_engine", None) is not None:
             model._streaming_engine.detach()

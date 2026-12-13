@@ -18,6 +18,7 @@ from typing import Any, NoReturn
 
 from lucid_machines.cli_ui import (
     ensure_utf8_stdio,
+    input_prompt,
     is_tty,
     render_approval_prompt_panel,
     render_banner,
@@ -1178,6 +1179,11 @@ def main() -> None:
         not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "-V", "--version"))
     ):
         argv = ["studio", *argv]
+    elif not argv and prog.lower() == "kcx" and is_tty() and sys.stdin and sys.stdin.isatty():
+        from lucid_machines.launcher import launch
+
+        launch()
+        return
     elif not argv or argv[0] in ("-h", "--help", "help"):
         render_help_overview(prog=prog, query=" ".join(argv[1:]))
         return
@@ -1656,7 +1662,6 @@ def main() -> None:
                 ttft_ms=ol_res.get("ttft_ms"),
                 tokens=int(ol_res.get("tokens_count", 0)),
                 latency_ms=float(ol_res.get("latency_ms", 0.0)),
-                vram_gb=0.0,
             )
             return
 
@@ -1942,7 +1947,6 @@ def main() -> None:
                 ttft_ms=res.get("ttft_ms"),
                 tokens=int(res.get("tokens_count", 0)),
                 latency_ms=float(res.get("latency_ms", 0.0)),
-                vram_gb=0.0,
             )
 
         if getattr(model, "_streaming_engine", None) is not None:
@@ -3387,8 +3391,7 @@ def main() -> None:
         _print_agent_status()
         render_notice("Interactive Agent REPL ready. Type `/help` for workspace, index, model & session commands.", level="info")
         history: list[dict[str, str]] = list(resumed_history)
-        tty = is_tty()
-        prompt_str = "\n\033[1;33magent > \033[0m" if tty else "\nGoal: "
+        prompt_str = input_prompt("agent", "Goal: ")
 
         while True:
             try:

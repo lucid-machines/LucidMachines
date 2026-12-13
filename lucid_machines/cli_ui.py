@@ -7,11 +7,14 @@ import io
 import os
 import shutil
 import sys
+import textwrap
+import time
 from typing import Any, Iterable
 
 try:
     from rich import box
     from rich.console import Console
+    from rich.live import Live
     from rich.markdown import Markdown
     from rich.panel import Panel
     from rich.rule import Rule
@@ -23,10 +26,19 @@ try:
 except ImportError:  # pragma: no cover - fallback for bare environments without rich
     HAS_RICH = False
 
-_POLYSOM_TERRACOTTA = "#c65a3a"
-_POLYSOM_AMBER = "#f59e0b"
-_POLYSOM_CYAN = "cyan"
-_POLYSOM_EMERALD = "green"
+_POLYSOM_TERRACOTTA = "#d98660"
+
+
+def _color() -> bool:
+    return is_tty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+
+def _ink(text: str, code: str = "1;38;2;217;134;96") -> str:
+    return f"\033[{code}m{text}\033[0m" if _color() else text
+
+
+def input_prompt(label: str, fallback: str) -> str:
+    return "\n" + (_ink(f"{label}  > ") if is_tty() else fallback)
 
 
 def ensure_utf8_stdio() -> None:
@@ -59,7 +71,7 @@ def _terminal_width() -> int:
 
 def _make_render_console(width: int | None = None, capture: bool = True) -> tuple[Any, io.StringIO]:
     buf = io.StringIO()
-    tty = is_tty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+    tty = _color()
     # Allow explicit override cleanly while respecting non-TTY redirected output
     color_sys = "truecolor" if tty else None
     console = Console(
@@ -106,8 +118,7 @@ def route_badge_markup(route: str) -> str:
 def route_badge_ansi(route: str) -> str:
     """Return a colored ANSI route badge for interactive prompt headers."""
     r = str(route or "AUTO").upper()
-    tty = is_tty()
-    if not tty:
+    if not _color():
         return f"[{r}]"
     if "REFLEX" in r:
         return "\033[1;36m[REFLEX]\033[0m"
@@ -122,18 +133,12 @@ def route_badge_ansi(route: str) -> str:
 
 def render_banner(title: str = "LUCID MACHINES", subtitle: str | None = None, badge: str | None = None) -> None:
     """A compact header that also works on light and narrow terminals."""
-    import textwrap
     width = _terminal_width()
     header = title + (f"  /  {badge}" if badge else "")
-    if not HAS_RICH:
-        print(textwrap.fill(header, width))
-        if subtitle:
-            print(textwrap.fill(subtitle, width))
-        return
-    line = Text(textwrap.fill(header, width), style="bold cyan")
+    mark = "<o>  " if is_tty() else ""
+    print(_ink(mark) + _ink(textwrap.fill(header, width - len(mark)), "1"))
     if subtitle:
-        line.append("\n" + textwrap.fill(subtitle, width))
-    emit_renderable(line)
+        print(textwrap.fill(subtitle, width, initial_indent=" " * len(mark), subsequent_indent=" " * len(mark)))
 
 
 def render_workspace_header(
@@ -414,7 +419,7 @@ def render_table(
         title_justify="left",
         box=box.SIMPLE_HEAD,
         border_style=border_style,
-        header_style="bold cyan",
+        header_style=f"bold {_POLYSOM_TERRACOTTA}",
         caption=f"[dim]{caption}[/]" if caption else None,
         caption_justify="left",
         show_lines=False,
@@ -444,42 +449,41 @@ def render_notice(message: str, level: str = "info") -> None:
 def render_telemetry_bar(
     route: str,
     *,
-    tok_sec: float = 0.0,
+    tok_sec: float | None = None,
     ttft_ms: float | None = None,
-    tokens: int = 0,
-    latency_ms: float = 0.0,
-    vram_gb: float = 0.0,
+    tokens: int | None = None,
+    latency_ms: float | None = None,
+    vram_gb: float | None = None,
     load_s: float | None = None,
     extra: str | None = None,
 ) -> None:
-    """Render a crisp single-row telemetry pill footer."""
-    ttft_str = f"{ttft_ms:.1f}ms" if ttft_ms else "N/A"
-    parts = [
-        route_badge_markup(route),
-        f"[bold cyan]{tok_sec:.1f} tok/s[/]",
-        f"[dim]TTFT[/] [yellow]{ttft_str}[/]",
-        f"[dim]Tokens[/] [white]{tokens}[/] [dim]({latency_ms:.0f}ms)[/]",
-        f"[dim]VRAM[/] [white]{vram_gb:.2f} GB[/]",
+    """Keep measurements together and omit channels the runtime didn't report."""
+    fields = [
+        (tok_sec, ".1f", "{} tok/s"),
+        (ttft_ms, ".1f", "TTFT {}ms"),
+        (tokens, "", "{} tok"),
+        (latency_ms, ".0f", "Total {}ms"),
+        (vram_gb, ".2f", "VRAM {} GB"),
+        (load_s, ".2f", "Load {}s"),
     ]
-    if load_s is not None:
-        parts.append(f"[dim]Load[/] [white]{load_s:.2f}s[/]")
+    parts = [label.format(format(value, fmt)) for value, fmt, label in fields if value is not None]
     if extra:
-        parts.append(f"[dim]{extra}[/]")
+        parts.append(extra)
+    width = _terminal_width()
+    line = route_badge_ansi(route)
+    used = len(str(route or "AUTO")) + 2
+    for part in parts:
+        for chunk in textwrap.wrap(part, width):
+            if used + 3 + len(chunk) > width:
+                print(line)
+                line, used = chunk, len(chunk)
+            else:
+                line += _ink(" / ", "2") + chunk
+                used += 3 + len(chunk)
+    print(line)
 
-    if not HAS_RICH:
-        print(
-            f"Telemetry: [{route}] | {tok_sec:.1f} tok/s | TTFT: {ttft_str} | {tokens} tok in {latency_ms:.0f}ms | VRAM: {vram_gb:.2f} GB"
-        )
-        return
 
-    emit_renderable(
-        Panel(
-            Text.from_markup("  [dim]│[/]  ".join(parts)),
-            box=box.ROUNDED,
-            border_style="bright_black",
-            padding=(0, 2),
-        )
-    )
+
 
 
 def render_rule(title: str = "") -> None:
@@ -492,12 +496,19 @@ def render_rule(title: str = "") -> None:
 @contextlib.contextmanager
 def status_spinner(message: str):
     """Display an animated terminal spinner on TTYs, or a clean status note otherwise."""
-    if HAS_RICH and is_tty():
-        console = Console(force_terminal=True, color_system="truecolor", legacy_windows=False)
-        with console.status(f"[bold cyan]{message}[/]", spinner="dots"):
+    if HAS_RICH and _color() and "NO_ANIMATION" not in os.environ:
+        console, _ = _make_render_console(capture=False)
+        start = time.monotonic()
+
+        def frame():
+            phase = int((time.monotonic() - start) * 4) % 16
+            eye = "<o  >" if phase in (2, 3, 6, 7) else "<  o>" if phase in (4, 5, 8, 9) else "< o >"
+            return Text.assemble((eye + "  ", _POLYSOM_TERRACOTTA), message)
+
+        with Live(console=console, get_renderable=frame, refresh_per_second=4, transient=True):
             yield
     else:
-        print(f"• {message}", flush=True)
+        print(message, flush=True)
         yield
 
 
@@ -576,42 +587,50 @@ def render_help_overview(prog: str | None = None, query: str = "") -> None:
 
     prog = prog or resolve_cli_prog()
     width = _terminal_width()
-    color = is_tty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
-
-    def accent(text: str, code: str = "1") -> str:
-        return f"\033[{code}m{text}\033[0m" if color else text
+    terms = query.casefold().split()
+    groups = []
+    for group, commands in COMMAND_GROUPS.items():
+        matches = [(name, desc) for name, desc in commands.items()
+                   if all(term in f"{group} {name} {desc}".casefold() for term in terms)]
+        if matches:
+            groups.append((group, matches))
 
     def paragraph(text: str) -> None:
         print(textwrap.fill(text, width=width, break_on_hyphens=False))
 
-    print(accent("KCX", "1;36") + f"  /  Lucid Machines  {__version__}")
-    terms = query.lower().split()
-    if not terms:
-        paragraph(f"Open Studio: {prog} studio    Find a chat: {prog} sessions")
-    found = False
-    for group, commands in COMMAND_GROUPS.items():
-        matches = [(name, desc) for name, desc in commands.items()
-                   if all(term in f"{group} {name} {desc}".lower() for term in terms)]
-        if not matches:
-            continue
-        found = True
-        print("\n" + accent(group))
-        columns = 2 if width >= 102 + 2 * len(prog) and not terms else 1
-        cell = width // columns
-        for i in range(0, len(matches), columns):
-            parts = []
-            for name, desc in matches[i:i + columns]:
-                prefix = f"  {prog} {name:<14}"
-                if len(prefix) + 14 > cell:
-                    paragraph(f"{prog} {name}")
-                    print(textwrap.fill(desc, width=width, initial_indent="  ", subsequent_indent="  "))
-                    continue
-                wrapped = textwrap.wrap(desc, width=cell - len(prefix), break_on_hyphens=False)
-                body = ("\n" + " " * len(prefix)).join(wrapped)
-                parts.append(accent(prefix, "36") + body + " " * max(0, cell - len(prefix) - len(body)))
-            if parts:
-                print("".join(parts).rstrip())
-    if not found:
+    print(_ink("KCX") + f"  /  Lucid Machines  {__version__}")
+
+
+    def section(group, matches, size):
+        rows = [_ink(group) + "  " + _ink("-" * max(0, size - len(group) - 2), "2")]
+        for name, desc in matches:
+            label = f"{prog} {name}"
+            indent = len(prog) + 15
+            if size - indent < longest:
+                rows.extend(_ink(line) for line in textwrap.wrap(label, size))
+                rows.extend(textwrap.wrap(desc, size, initial_indent="  ", subsequent_indent="  "))
+            else:
+                rows.append(_ink(label.ljust(indent), "1") + desc)
+        return rows
+
+    longest = max((len(desc) for _, matches in groups for _, desc in matches), default=0)
+    cell = (width - 4) // 2
+    paired = not terms and cell >= len(prog) + 15 + longest
+    if paired:
+        from itertools import zip_longest
+        from re import sub
+        for i in range(0, len(groups), 2):
+            print()
+            columns = [section(*entry, cell) for entry in groups[i:i + 2]]
+            for left, right in zip_longest(columns[0], columns[1] if len(columns) > 1 else [], fillvalue=""):
+                visible = len(sub(r"\033\[[0-9;]*m", "", left))
+                print(left + (" " * (cell - visible + 4) + right if right else ""))
+    else:
+        for group, matches in groups:
+            print()
+            for row in section(group, matches, width):
+                print(row)
+    if not groups:
         paragraph(f"No matching commands. Run {prog} --help to see all commands.")
     print()
     paragraph(f"Usage: {prog} <command> --help    Search: {prog} help <words>")

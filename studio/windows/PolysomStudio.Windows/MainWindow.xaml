@@ -9,24 +9,29 @@
   <Grid>
     <wv2:WebView2 x:Name="StudioView" Visibility="Collapsed" />
     <Border x:Name="StartupPanel" Background="{StaticResource StudioBackground}" Padding="36" Opacity="1">
-      <Border.Triggers>
-        <EventTrigger RoutedEvent="FrameworkElement.Loaded">
-          <BeginStoryboard>
-            <Storyboard>
-              <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0" To="1" Duration="0:0:0.2" />
-            </Storyboard>
-          </BeginStoryboard>
-        </EventTrigger>
-      </Border.Triggers>
       <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="560">
-        <Image Source="/lucid-machines.png" Width="126" Height="126"
-               RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="Lucid Machines" />
-        <TextBlock Text="Polysom Studio" Foreground="{StaticResource StudioForeground}"
-                   FontSize="26" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,16,0,0" />
+        <Viewbox Width="300" Height="84" AutomationProperties.Name="Lucid Machines">
+          <Canvas Width="300" Height="84">
+            <Path x:Name="StartupProgress" Stroke="{StaticResource StudioAccent}" StrokeThickness="1.5"
+                  Data="M0,44 H34 C42,44 42,40 46,44 S51,48 54,30 Q57,3 61,43 C65,70 77,47 84,45 L94,44 M206,44 H300" />
+            <Path Fill="{StaticResource StudioForeground}"
+                  Data="M94,44 Q150,-17 206,44 Q150,102 94,44 Z M100,44 Q150,91 200,44 Q150,-3 100,44 Z" />
+            <Path Stroke="{StaticResource StudioForeground}" StrokeThickness="2"
+                  Data="M150,2 V11 M124,7 L127,15 M176,7 L173,15 M103,20 L108,26 M197,20 L192,26" />
+            <Ellipse Canvas.Left="126" Canvas.Top="17" Width="48" Height="54" Fill="{StaticResource StudioForeground}" />
+            <Path Fill="{StaticResource StudioBackground}" Data="M146,51 H154 L157,54 H148 Z M148,57 H159 V60 H147 Z M145,63 H159 L156,66 H140 Z M133,69 H154 L149,73 H124 Z" />
+            <Canvas x:Name="Gaze">
+              <Ellipse Canvas.Left="143" Canvas.Top="29" Width="14" Height="19" Fill="{StaticResource StudioBackground}" />
+              <Ellipse Canvas.Left="159" Canvas.Top="27" Width="5" Height="5" Fill="{StaticResource StudioBackground}" />
+            </Canvas>
+          </Canvas>
+        </Viewbox>
+        <TextBlock Text="Polysom Studio" FontFamily="Georgia" FontSize="32"
+                   HorizontalAlignment="Center" Margin="0,12,0,0" />
+        <TextBlock Text="LUCID MACHINES" FontFamily="Consolas" FontSize="13" Foreground="{StaticResource StudioAccent}"
+                   HorizontalAlignment="Center" Margin="0,6,0,0" />
         <TextBlock x:Name="StatusText" Text="Starting the local model engine..." Margin="0,26,0,0"
-                   Foreground="#B8AFA4" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" />
-        <ProgressBar x:Name="StartupProgress" IsIndeterminate="True" Height="3" Width="240" Margin="0,20,0,0"
-                     Background="#221E1A" Foreground="{StaticResource StudioAccent}" BorderThickness="0" />
+                   AutomationProperties.LiveSetting="Polite" Foreground="#B8AFA4" FontSize="14" TextAlignment="Center" TextWrapping="Wrap" />
         <Button x:Name="RetryButton" Content="Try again" Visibility="Collapsed" Margin="0,22,0,0"
                 Padding="16,8" HorizontalAlignment="Center" Click="RetryButton_Click" />
         <Button x:Name="SetupButton" Content="Install / repair Studio environment" Visibility="Collapsed" Margin="0,8,0,0"

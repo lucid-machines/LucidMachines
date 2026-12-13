@@ -90,7 +90,40 @@
   <script src="vendor/react-dom.production.min.js"></script>
 </head>
 <body>
-  <div id="root"></div>
+  <style>
+    .ps-launch { position:fixed; inset:0; display:grid; justify-items:center; align-content:center;
+      background:#0c0b0a; color:#f4eee6; --ink:#0c0b0a; --copper:#d99b76; font:14px "Segoe UI",sans-serif; }
+    :is([data-theme="mirage"],[data-theme="euphoria"]) .ps-launch {
+      background:#faf5ec; color:#30251f; --ink:#faf5ec; --copper:#903728; }
+    .ps-launch svg { width:min(300px,85vw); margin-bottom:12px; }
+    .ps-launch strong { font:32px Georgia,serif; }
+    .ps-launch small { color:var(--copper); font:13px Consolas,monospace; margin:6px 0 26px; }
+    @media (prefers-reduced-motion:no-preference) {
+      .ps-launch .gaze { animation:ps-gaze 4s cubic-bezier(.4,0,.2,1) infinite; }
+      @keyframes ps-gaze {
+        0%,10%,70%,100% { transform:translateX(0); }
+        15%,23%,43%,51% { transform:translateX(-7px); }
+        29%,37%,57%,65% { transform:translateX(7px); }
+      }
+    }
+  </style>
+  <div id="root">
+    <div class="ps-launch" role="status">
+      <svg viewBox="0 0 300 84" aria-hidden="true" fill="currentColor">
+        <path stroke="var(--copper)" stroke-width="1.5" fill="none"
+          d="M0,44 H34 C42,44 42,40 46,44 S51,48 54,30 Q57,3 61,43 C65,70 77,47 84,45 L94,44 M206,44 H300"/>
+        <path fill-rule="evenodd" d="M94,44 Q150,-17 206,44 Q150,102 94,44 Z M100,44 Q150,91 200,44 Q150,-3 100,44 Z"/>
+        <path stroke="currentColor" stroke-width="2" d="M150,2 V11 M124,7 L127,15 M176,7 L173,15 M103,20 L108,26 M197,20 L192,26"/>
+        <ellipse cx="150" cy="44" rx="24" ry="27"/>
+        <path fill="var(--ink)" d="M146,51 H154 L157,54 H148 Z M148,57 H159 V60 H147 Z M145,63 H159 L156,66 H140 Z M133,69 H154 L149,73 H124 Z"/>
+        <g class="gaze" fill="var(--ink)">
+          <ellipse cx="150" cy="38.5" rx="7" ry="9.5"/><circle cx="161.5" cy="29.5" r="2.5"/>
+        </g>
+      </svg>
+      <strong>Polysom Studio</strong><small>LUCID MACHINES</small>
+      Opening Studio…
+    </div>
+  </div>
   <script src="app.js?v=1.0.0"></script>
 </body>
 </html>

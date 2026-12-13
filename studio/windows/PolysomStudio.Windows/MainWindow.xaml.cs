@@ -9,6 +9,8 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
 
 namespace PolysomStudio.Windows;
 
@@ -59,11 +61,31 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        var gaze = new TranslateTransform();
+        Gaze.RenderTransform = gaze;
+        StartupProgress.IsVisibleChanged += (_, _) =>
+        {
+            gaze.BeginAnimation(TranslateTransform.XProperty,
+                StartupProgress.IsVisible && SystemParameters.ClientAreaAnimation ? GazeSignal() : null);
+        };
         Loaded += async (_, _) =>
         {
             ApplyTitleBarTheme(false);
             await StartStudioAsync();
         };
+    }
+
+    // Two left-right signals, then a longer centred rest. No progress estimate.
+    private static DoubleAnimationUsingKeyFrames GazeSignal()
+    {
+        var signal = new DoubleAnimationUsingKeyFrames {
+            Duration = TimeSpan.FromSeconds(4), RepeatBehavior = RepeatBehavior.Forever
+        };
+        foreach (var (ms, x) in new[] { (0, 0), (400, 0), (600, -7), (920, -7), (1160, 7),
+                     (1480, 7), (1720, -7), (2040, -7), (2280, 7), (2600, 7), (2800, 0) })
+            signal.KeyFrames.Add(new SplineDoubleKeyFrame(x, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(ms)),
+                new KeySpline(0.4, 0, 0.2, 1)));
+        return signal;
     }
 
     private async Task StartStudioAsync()
@@ -320,6 +342,8 @@ public partial class MainWindow : Window
             StudioView.CoreWebView2.NavigationCompleted -= Reveal;
             if (!args.IsSuccess)
             {
+                StartupProgress.Visibility = Visibility.Collapsed;
+                RetryButton.Visibility = OpenLogsButton.Visibility = Visibility.Visible;
                 StatusText.Text = $"Studio UI failed to load ({args.WebErrorStatus}). Use Try again to retry.";
                 return;
             }
