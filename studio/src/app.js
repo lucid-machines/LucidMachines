@@ -5428,16 +5428,22 @@
           type: 'button',
           className: `ps-context-chip ${contextBridge.enableSkills ? 'attached' : ''}`,
           title: 'Inject matching SKILL.md procedures into Inference prompts',
-          onClick: () => setComposerPopover(p => p === 'skills' ? null : 'skills')
+          onClick: () => {
+            if (composerPopover !== 'skills') contextBridge.loadContextList('skills');
+            setComposerPopover(p => p === 'skills' ? null : 'skills');
+          }
         }, [
           renderIcon('library', 11),
-          `Skills (${Array.isArray(contextBridge.availableSkills) ? contextBridge.availableSkills.length : 0})${contextBridge.enableSkills ? ' On' : ''}`
+          `Skills${Array.isArray(contextBridge.availableSkills) ? ' (' + contextBridge.availableSkills.length + ')' : ''}${contextBridge.enableSkills ? ' On' : ''}`
         ]),
         e('button', {
           type: 'button',
           className: `ps-context-chip ${Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.length > 0 ? 'attached' : ''}`,
           title: 'Attach specific workspace files into Inference context',
-          onClick: () => setComposerPopover(p => p === 'files' ? null : 'files')
+          onClick: () => {
+            if (composerPopover !== 'files') contextBridge.loadContextList('files');
+            setComposerPopover(p => p === 'files' ? null : 'files');
+          }
         }, [
           renderIcon('file', 11),
           `Files (${Array.isArray(contextBridge.attachedFiles) ? contextBridge.attachedFiles.length : 0})`
@@ -5495,7 +5501,7 @@
           e('button', { type: 'button', className: 'btn-sec', style: { padding: '1px 6px', fontSize: '10.5px' }, onClick: () => setComposerPopover(null) }, 'Close')
         ),
         flatWorkspaceFiles.length === 0
-          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No files loaded yet. Click Workspace tab or Sync Index.')
+          ? e('div', { role: 'status' }, contextBridge.loading === 'files' ? 'Loading files...' : 'No files found. Check the folder in Workspace.')
           : e('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '5px' } },
               flatWorkspaceFiles.map(fpath => {
                 const selected = Array.isArray(contextBridge.attachedFiles) && contextBridge.attachedFiles.includes(fpath);
@@ -5528,7 +5534,7 @@
           )
         ),
         (!Array.isArray(contextBridge.availableSkills) || contextBridge.availableSkills.length === 0)
-          ? e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } }, 'No skills discovered in workspace (.agent/skills or checkpoints/agent_harness/skills).')
+          ? e('div', { role: 'status' }, contextBridge.loading === 'skills' ? 'Loading skills...' : 'No skills found. Check .agent/skills or checkpoints/agent_harness/skills.')
           : e('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
               contextBridge.availableSkills.map(sk => e('div', {
                 key: sk.slug || sk.name,
@@ -5624,7 +5630,12 @@
             setChatInput(val);
             if (chatInputRef) chatInputRef.current = val;
           },
-          onKeyDown: ev => { if (ev.key === 'Enter' && !ev.shiftKey && !isGenerating) { ev.preventDefault(); handleSendMessage(); } }
+          onKeyDown: ev => {
+            if (ev.key === 'Enter' && !ev.shiftKey && !ev.nativeEvent.isComposing && !isGenerating) {
+              ev.preventDefault();
+              handleSendMessage();
+            }
+          }
         })
       ),
       e('div', { className: 'chat-input-actions-bar' },
@@ -6229,12 +6240,33 @@
       return chatSessions[0].id;
     });
     const [chatHistorySearch, setChatHistorySearch] = useState('');
-    const [chatSidebarOpen, setChatSidebarOpen] = useState(true);
+    const [compactChat, setCompactChat] = useState(() => window.matchMedia('(max-width: 1100px)').matches);
+    const [chatSidebarOpen, setChatSidebarOpen] = useState(!compactChat);
+    useEffect(() => {
+      const query = window.matchMedia('(max-width: 1100px)');
+      const onChange = () => {
+        setCompactChat(query.matches);
+        setChatSidebarOpen(!query.matches);
+      };
+      query.addEventListener('change', onChange);
+      return () => query.removeEventListener('change', onChange);
+    }, []);
     const [renamingSessionId, setRenamingSessionId] = useState(null);
     const [renameTitleInput, setRenameTitleInput] = useState('');
 
     const [messages, setMessages] = useState(() => chatSessions.find(s => s.id === activeSessionId)?.messages || []);
-    const chatInputRef = useRef('');
+    // Keep unsent text in memory, scoped to its conversation, never in history.
+    const chatDrafts = useRef(new Map());
+    const chatInputRef = useMemo(() => {
+      const drafts = chatDrafts.current;
+      return {
+        get current() { return drafts.get(activeSessionId) || ''; },
+        set current(text) {
+          if (text) drafts.set(activeSessionId, text);
+          else drafts.delete(activeSessionId);
+        }
+      };
+    }, [activeSessionId]);
     const [isGenerating, setIsGenerating] = useState(false);
     const [inferenceWarmupStatus, setInferenceWarmupStatus] = useState('unknown');
     const [inferenceWarmupError, setInferenceWarmupError] = useState('');
@@ -6249,7 +6281,6 @@
     const [gpuTelemetry, setGpuTelemetry] = useState(null);
     const [mindTelemetry, setMindTelemetry] = useState(null);
     const [isLoadingMind, setIsLoadingMind] = useState(false);
-    const chatBottomRef = useRef(null);
     const chatScrollAreaRef = useRef(null);
     const chatAbortControllerRef = useRef(null);
     const [neuronScopeData, setNeuronScopeData] = useState(null);
@@ -6315,7 +6346,8 @@
       } catch (_) { return true; }
     });
     const [chatAttachedFiles, setChatAttachedFiles] = useState([]);
-    const [chatAvailableSkills, setChatAvailableSkills] = useState([]);
+    const [chatAvailableSkills, setChatAvailableSkills] = useState(null);
+    const [loadingContext, setLoadingContext] = useState('');
     const [wsIndexStatus, setWsIndexStatus] = useState(null);
     useEffect(() => {
       try { window.localStorage.setItem('lucid_machines.chat.enableTools', String(Boolean(chatEnableTools))); } catch (_) {}
@@ -6371,7 +6403,7 @@
     });
     const [streamVelocity, setStreamVelocity] = useState({ current: 0, peak: 0, totalTokens: 0, isStreaming: false });
     const [expandedThoughts, setExpandedThoughts] = useState({});
-    const streamTokenTimestampsRef = useRef([]);
+    const streamMeter = useRef({ start: 0, count: 0 });
 
     const [arenaPrompt, setArenaPrompt] = useState('');
     const [arenaConfigA, setArenaConfigA] = useState({ model: 'triune-small', route: 'reflex', temp: 0.2 });
@@ -6503,13 +6535,15 @@
     const [cmdActiveIdx, setCmdActiveIdx] = useState(0);
     const [toastStack, setToastStack] = useState([]);
 
-    const recordStreamToken = (tokenCount = 1) => {
+    const recordStreamToken = () => {
       const now = performance.now();
-      const timestamps = streamTokenTimestampsRef.current;
-      for (let i = 0; i < tokenCount; i++) timestamps.push(now);
-      const windowStart = now - 1000;
-      while (timestamps.length && timestamps[0] < windowStart) timestamps.shift();
-      const currentSpeed = timestamps.length;
+      const meter = streamMeter.current;
+      meter.count++;
+      if (!meter.start) meter.start = now;
+      if (now - meter.start < 500) return;
+      const tokenCount = meter.count;
+      const currentSpeed = Math.round(1000 * tokenCount / (now - meter.start));
+      streamMeter.current = { start: now, count: 0 };
       setStreamVelocity(prev => ({
         current: currentSpeed,
         peak: Math.max(prev.peak, currentSpeed),
@@ -6707,26 +6741,46 @@
       }
     };
 
-    const refreshWorkspaceState = async () => {
+    const contextEpoch = useRef(0);
+    const loadContextList = async kind => {
+      const epoch = contextEpoch.current;
+      setLoadingContext(kind);
+      try {
+        const res = await apiFetch(kind === 'files' ? '/v1/workspace/tree?depth=2' : '/v1/agents/skills');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (epoch !== contextEpoch.current) return;
+        if (kind === 'files') setWsTreeEntries(data.entries || []);
+        else setChatAvailableSkills(data.skills || []);
+      } catch (err) {
+        showToast(`Cannot load ${kind}: ${err.message}`);
+      } finally {
+        setLoadingContext(current => current === kind ? '' : current);
+      }
+    };
+
+    const refreshWorkspaceState = async (summaryOnly = false) => {
+      const epoch = ++contextEpoch.current;
       // Load workspace tree + state first without blocking behind slow git status calls
       try {
         const [stRes, treeRes, skRes, idxRes] = await Promise.all([
           apiFetch('/v1/workspace/state'),
-          apiFetch('/v1/workspace/tree?depth=2'),
-          apiFetch('/v1/agents/skills'),
+          summaryOnly ? null : apiFetch('/v1/workspace/tree?depth=2'),
+          summaryOnly ? null : apiFetch('/v1/agents/skills'),
           apiFetch('/v1/workspace/index/status')
         ]);
+        if (epoch !== contextEpoch.current) return;
         if (stRes.ok) {
           const st = await stRes.json();
           setWsRoot(st.root || '');
           setWsFolderInput(st.root || '');
           if (Array.isArray(st.recent)) setWsRecentWorkspaces(st.recent);
         }
-        if (treeRes.ok) {
+        if (treeRes?.ok) {
           const tr = await treeRes.json();
           setWsTreeEntries(Array.isArray(tr.entries) ? tr.entries : []);
         }
-        if (skRes.ok) {
+        if (skRes?.ok) {
           const skData = await skRes.json();
           setChatAvailableSkills(Array.isArray(skData.skills) ? skData.skills : []);
         }
@@ -6736,10 +6790,12 @@
         }
       } catch (_) {}
       try {
+        if (summaryOnly || epoch !== contextEpoch.current) return;
         const [gitRes, supRes] = await Promise.all([
           apiFetch('/v1/workspace/git'),
           apiFetch('/v1/agents/supervisor/status')
         ]);
+        if (epoch !== contextEpoch.current) return;
         if (gitRes.ok) {
           const g = await gitRes.json();
           setWsGitInfo(g);
@@ -6752,7 +6808,7 @@
     };
 
     useEffect(() => {
-      refreshWorkspaceState();
+      refreshWorkspaceState(true);
     }, []);
 
     const beginWorkspaceSwitch = () => {
@@ -6781,6 +6837,7 @@
       setWsGitInfo({ is_git: false, entries: [], diff: '' });
       setWsIndexStatus(null);
       setChatAttachedFiles([]);
+      setChatAvailableSkills(null);
       setWsAgentContextFile('');
       setWsTerminalLogs([]);
       setWsTerminalExitCode(null);
@@ -7235,6 +7292,7 @@
         fetchDagAndAgentHistory();
         setTimeout(() => handleFitCanvasView(), 60);
       } else if (activeTab === 'training' || activeTab === 'datasets') {
+        if (activeTab === 'datasets') fetchDatasets();
         if (activeTab === 'training') {
           refreshMindTelemetry();
           fetchModelConfigs();
@@ -7249,6 +7307,8 @@
             if (sData.active_batch_preview) setActiveBatchPreview(sData.active_batch_preview);
           }
         }).catch(() => {});
+      } else if (activeTab === 'finetune') {
+        fetchAvailableAdapters();
       } else if (activeTab === 'workspace') {
         refreshWorkspaceState();
       } else if (activeTab === 'modules') {
@@ -8534,6 +8594,8 @@
         fetchInFlight = true;
         let healthCheckSucceeded = false;
         try {
+          // Reuse the startup probe, which already validated the service identity.
+          if (apiDiscoveryPromise) await apiDiscoveryPromise;
           const healthFresh = Boolean(activeApiBase && (Date.now() - lastHealthzOkAt) < 1500);
           const healthRes = healthFresh ? { ok: true } : await apiFetch('/healthz');
           if (!healthRes.ok) {
@@ -8725,31 +8787,45 @@
       };
     }, [backendRetry]);
 
-    // Auto-scroll chat smoothly only once the user starts chatting or during live streaming
+    // Only follow incoming tokens while the reader is at the bottom.
+    const followChat = useRef(true);
+    const [showLatest, setShowLatest] = useState(false);
+    const jumpToLatest = () => {
+      followChat.current = true;
+      setShowLatest(false);
+      const area = chatScrollAreaRef.current;
+      if (area) area.scrollTop = area.scrollHeight;
+    };
     useEffect(() => {
-      if (activeTab !== 'chat') return undefined;
-      const hasUserTurn = messages.some(m => !m.isAssistant && m.sender !== 'System');
-      const raf = window.requestAnimationFrame(() => {
-        try {
-          const area = chatScrollAreaRef.current;
-          if (!hasUserTurn && !isGenerating) {
-            if (area) area.scrollTop = 0;
-            return;
-          }
-          if (area) {
-            area.scrollTop = area.scrollHeight;
-          }
-          if (chatBottomRef.current) {
-            if (isGenerating) {
-              chatBottomRef.current.scrollIntoView({ behavior: 'auto', block: 'end' });
-            } else {
-              chatBottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
-            }
-          }
-        } catch (e) {}
+      if (activeTab === 'chat' && playgroundMode === 'chat') jumpToLatest();
+    }, [activeTab, playgroundMode, activeSessionId]);
+    useEffect(() => {
+      if (!followChat.current || activeTab !== 'chat' || playgroundMode !== 'chat') return;
+      const raf = requestAnimationFrame(() => {
+        if (followChat.current) jumpToLatest();
       });
-      return () => window.cancelAnimationFrame(raf);
-    }, [messages, isGenerating, activeTab]);
+      return () => cancelAnimationFrame(raf);
+    }, [messages, activeTab, playgroundMode]);
+
+    const historyIndex = useMemo(() => chatSessions.map(session => {
+      const entries = session.messages || [];
+      const count = entries.filter(m => !m.isAssistant && m.sender !== 'System').length;
+      const date = new Date(typeof session.updated_at === 'number' ? session.updated_at * 1000 : session.updated_at);
+      const stamp = Number.isNaN(date.getTime()) ? '' : date.toLocaleString(undefined, {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+      });
+      return { session, count, stamp, time: date.getTime() || 0 };
+    }).sort((a, b) => b.time - a.time), [chatSessions]);
+    const filteredSessions = useMemo(() => {
+      const q = chatHistorySearch.trim().toLowerCase();
+      if (!q) return historyIndex;
+      return historyIndex.filter(({session}) =>
+        session.id.toLowerCase().includes(q) || session.title?.toLowerCase().includes(q) ||
+        session.messages?.some(m => String(m.text || m.content || '').toLowerCase().includes(q)));
+    }, [historyIndex, chatHistorySearch]);
+    useEffect(() => {
+      if (showCommandPalette) document.querySelector('.ps-cmd-item.active')?.scrollIntoView({ block: 'nearest' });
+    }, [showCommandPalette, cmdActiveIdx, cmdQuery]);
 
     // Fetch and synchronize conversation history from disk and localStorage
     const latestChat = useRef(messages);
@@ -8806,6 +8882,9 @@
 
     const handleNewChat = () => {
       if (isGenerating) return showToast('Stop generation before starting a new chat.');
+      if (compactChat) setChatSidebarOpen(false);
+      setPlaygroundMode('chat');
+      setChatHistorySearch('');
       const newId = `session_${Date.now()}`;
       const defaultGreeting = [
         {
@@ -8830,6 +8909,8 @@
 
     const handleSelectSession = (session) => {
       if (isGenerating) return showToast('Stop generation before switching chats.');
+      if (compactChat) setChatSidebarOpen(false);
+      setPlaygroundMode('chat');
       if (session.id === activeSessionId) return;
       setActiveSessionId(session.id);
       setMessages(session.messages || []);
@@ -8859,6 +8940,7 @@
         await persistConversation({ id: sessionId }, true);
       } catch (err) { return showToast(`Delete failed: ${err.message}`); }
       const remaining = chatSessions.filter(s => s.id !== sessionId);
+      chatDrafts.current.delete(sessionId);
       setChatSessions(remaining);
 
       if (sessionId === activeSessionId) {
@@ -8900,7 +8982,7 @@
       try {
         const res = await apiFetch('/v1/datasets');
         const data = await res.json();
-        if (data.datasets && data.datasets.length > 0) {
+        if (Array.isArray(data.datasets)) {
           setDatasetList(data.datasets);
         }
       } catch (err) {}
@@ -9790,10 +9872,8 @@
     // On-Mount Initialization (slim critical boot; heavy tabs load lazily on activation)
     useEffect(() => {
       fetchSystemConfig();
-      fetchDatasets();
       fetchCheckpoints();
       fetchSavedModels();
-      fetchAvailableAdapters();
     }, []);
 
     // Non-Blocking Active Hardware Telemetry Polling Loop (WS pushes steps; slow fallback only)
@@ -12763,6 +12843,9 @@
     const handleSendMessage = async (overridePrompt = null) => {
       const userText = (overridePrompt !== null ? overridePrompt : chatInputRef.current).trim();
       if (!userText || isGenerating) return;
+      jumpToLatest();
+      streamMeter.current = { start: performance.now(), count: 0 };
+      setStreamVelocity({ current: 0, peak: 0, totalTokens: 0, isStreaming: true });
 
       if (overridePrompt === null) {
         setMessages(prev => [
@@ -12907,7 +12990,7 @@
                 lastAudioKeyTime = nowAudio;
                 playTactileKeyClick();
               }
-              recordStreamToken(Math.max(1, Math.round(chunkStr.length / 4)));
+              if (Number.isInteger(chunk.telemetry?.token_id)) recordStreamToken();
               const emitCanvasPulse = window.__lucid_machinesCanvasEmitPulse || window.__triuneCanvasEmitPulse;
               if (emitCanvasPulse) {
                 emitCanvasPulse(chunk.telemetry || { tier: route === 'reflex' ? 0 : (route === 'limbic' ? 1 : 2), route });
@@ -12957,7 +13040,7 @@
           : (data.error ? `[API Key Notice]: ${data.error}` : 'Engine processing completed.');
         const reply = cleanText(rawReply);
         const senderName = isExternal ? activeModel.toUpperCase() : 'Lucid MoE Engine';
-        const tele = data.telemetry || { route: route.toUpperCase(), vram: `${vramUsage.allocated} GB`, latency: '18ms' };
+        const tele = data.telemetry || {};
         if (tele.weights_loaded !== undefined && !isExternal) setWeightsLoaded(Boolean(tele.weights_loaded));
         if (tele.checkpoint !== undefined && !isExternal) setActiveCheckpointName(tele.checkpoint || null);
         if (tele.active_model && !isExternal) setActiveModel(tele.active_model);
@@ -12974,7 +13057,7 @@
             telemetry: {
               route: isExternal ? 'CLOUD API' : (tele.route || route.toUpperCase()),
               vram: isExternal ? '0.0 GB (Cloud)' : (tele.vram_gb !== undefined ? `${tele.vram_gb} GB` : `${vramUsage.allocated} GB`),
-              latency: tele.latency_ms !== undefined ? `${tele.latency_ms}ms` : '18ms',
+              latency: `${tele.latency_ms ?? Math.round(performance.now() - requestStartedAt)}ms`,
               speed: tele.tokens_per_sec ? `${tele.tokens_per_sec} t/s` : undefined,
               tokens_count: tele.tokens_count,
               ttft: tele.client_ttft_ms !== undefined && tele.client_ttft_ms !== null
@@ -13023,7 +13106,7 @@
         ]);
       } finally {
         setIsGenerating(false);
-        setStreamVelocity(prev => ({ ...prev, isStreaming: false }));
+        setStreamVelocity(prev => ({ ...prev, current: 0, isStreaming: false }));
         chatAbortControllerRef.current = null;
       }
     };
@@ -13566,6 +13649,12 @@
       showCommandPalette && (() => {
         const q = (cmdQuery || '').toLowerCase().trim();
         const commands = [
+          ...historyIndex.filter(({count, session}) => count && (!q ||
+            `chat ${session.title} ${session.id}`.toLowerCase().includes(q))).slice(0, q ? 12 : 3)
+            .map(({ session, stamp }) => ({
+              id: 'chat:' + session.id, group: 'Chat', label: session.title || session.id,
+              hint: stamp, action: () => { setActiveTab('chat'); handleSelectSession(session); }
+            })),
           ...Object.entries(TAB_TITLES).map(([tabId, tabTitle]) => ({
             id: `nav:${tabId}`,
             group: 'Navigate',
@@ -13675,7 +13764,7 @@
             hint: 'GPU',
             action: () => { handlePurgeVRAM(); }
           }
-        ].filter(c => !q || c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
+        ].filter(c => !q || c.group === 'Chat' || c.label.toLowerCase().includes(q) || c.group.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q));
 
         const runItem = (item) => {
           if (!item) return;
@@ -13697,7 +13786,10 @@
               autoFocus: true,
               type: 'text',
               className: 'ps-cmd-input',
-              placeholder: 'Type a command, tab, theme, or action... (Esc to close)',
+              placeholder: 'Find a chat, command, tab or theme',
+              'aria-label': 'Find a chat, command, tab or theme',
+              role: 'combobox', 'aria-expanded': true, 'aria-controls': 'studio-commands',
+              'aria-activedescendant': commands.length ? `command-${cmdActiveIdx}` : undefined,
               value: cmdQuery,
               onChange: ev => { setCmdQuery(ev.target.value); setCmdActiveIdx(0); },
               onKeyDown: ev => {
@@ -13706,17 +13798,19 @@
                 else if (ev.key === 'Enter' && commands.length > 0) { ev.preventDefault(); runItem(commands[Math.min(cmdActiveIdx, commands.length - 1)]); }
               }
             }),
-            e('div', { className: 'ps-cmd-list', role: 'listbox' },
+            e('div', { className: 'ps-cmd-list', role: 'listbox', id: 'studio-commands' },
               commands.length > 0 ? commands.map((c, idx) => e('button', {
                 key: c.id,
                 type: 'button',
                 role: 'option',
+                id: `command-${idx}`,
                 'aria-selected': idx === cmdActiveIdx ? 'true' : 'false',
                 className: `ps-cmd-item ${idx === cmdActiveIdx ? 'active' : ''}`,
                 onClick: () => runItem(c)
               },
-                e('span', null, `[${c.group}] ${c.label}`),
-                e('span', { style: { fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--text-dim)' } }, c.hint)
+                e('span', { className: 'ps-command-kind' }, c.group),
+                e('span', { className: 'ps-command-label' }, c.label),
+                e('span', { className: 'ps-command-hint' }, c.hint)
               )) : e('div', { className: 'ps-empty-state', style: { margin: '12px' } }, 'No matching commands found.')
             )
           )
@@ -13955,7 +14049,7 @@
             !sidebarCollapsed && e('span', { className: 'nav-label' }, 'Checkpoints & Weights'),
             !sidebarCollapsed && e('span', { className: 'nav-badge' }, checkpoints.length > 0 ? String(checkpoints.length) : '0')
           ),
-          e('button', { className: `nav-item ${activeTab === 'finetune' ? 'active' : ''}`, title: 'LoRA / QLoRA Tuner', onClick: () => { setActiveTab('finetune'); fetchAvailableAdapters(); } },
+          e('button', { className: `nav-item ${activeTab === 'finetune' ? 'active' : ''}`, title: 'LoRA / QLoRA Tuner', onClick: () => setActiveTab('finetune') },
             e('span', { className: 'nav-icon' }, renderIcon('finetune', 17)),
             !sidebarCollapsed && e('span', { className: 'nav-label' }, 'LoRA / QLoRA Tuner'),
             !sidebarCollapsed && e('span', { className: 'nav-badge' }, 'PEFT')
@@ -14396,18 +14490,23 @@
         e('div', { className: 'react-view-container' },
           // Tab 1: Chat & Playground (with Conversation History Sidebar)
           activeTab === 'chat' && (() => {
-            const filteredSessions = chatSessions.filter(s => {
-              if (!chatHistorySearch) return true;
-              const q = chatHistorySearch.toLowerCase();
-              return s.id.toLowerCase().includes(q) || (s.title && s.title.toLowerCase().includes(q)) ||
-                (s.messages && s.messages.some(m => m.text && m.text.toLowerCase().includes(q)));
-            });
 
             return e('div', { className: 'chat-workspace-layout', style: { '--chat-sidebar-width': `${chatSidebarWidth}px` } },
               // Left: Conversation History Sidebar
-              e('aside', { className: `chat-history-sidebar ${chatSidebarOpen ? '' : 'collapsed'}` },
+              compactChat && chatSidebarOpen && e('button', {
+                type: 'button', className: 'ps-history-scrim', 'aria-label': 'Dismiss history',
+                onClick: () => setChatSidebarOpen(false)
+              }),
+              e('aside', { className: `chat-history-sidebar ${chatSidebarOpen ? '' : 'collapsed'}`,
+                inert: chatSidebarOpen ? undefined : '',
+                onKeyDown: ev => { if (compactChat && ev.key === 'Escape') setChatSidebarOpen(false); }
+              },
                 e('div', { className: 'chat-history-header' },
                   e('span', { className: 'chat-history-title' }, 'Conversations'),
+                  compactChat && e('button', {
+                    type: 'button', className: 'btn-history-action', 'aria-label': 'Close history',
+                    onClick: () => setChatSidebarOpen(false)
+                  }, renderIcon('close', 14)),
                   e('button', {
                     className: 'btn-new-chat',
                     title: 'Start fresh conversation',
@@ -14418,18 +14517,20 @@
                   e('input', {
                     className: 'chat-history-search-input',
                     placeholder: 'Search chats or KCX ID',
+                    type: 'search', 'aria-label': 'Search chat titles, messages or KCX IDs',
+                    onKeyDown: ev => {
+                      if (ev.key === 'Enter' && filteredSessions.length) handleSelectSession(filteredSessions[0].session);
+                      if (ev.key === 'Escape') setChatHistorySearch('');
+                    },
                     value: chatHistorySearch,
                     onChange: ev => setChatHistorySearch(ev.target.value)
                   })
                 ),
                 e('div', { className: 'chat-history-list' },
                   filteredSessions.length > 0 ? (
-                    filteredSessions.map(session => {
+                    filteredSessions.map(({ session, count, stamp }) => {
                       const isAct = session.id === activeSessionId;
                       const isRenaming = renamingSessionId === session.id;
-                      const count = (session.messages || []).filter(m => !m.isAssistant && m.sender !== 'System').length;
-                      const date = new Date(typeof session.updated_at === 'number' ? session.updated_at * 1000 : session.updated_at);
-                      const stamp = Number.isNaN(date.getTime()) ? '' : date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
                       return e('div', {
                         key: session.id,
                         className: `chat-history-item ${isAct ? 'active' : ''}`,
@@ -14501,7 +14602,7 @@
                 )
               ),
 
-              chatSidebarOpen && e(SplitHandle, {
+              chatSidebarOpen && !compactChat && e(SplitHandle, {
                 orientation: 'vertical',
                 value: chatSidebarWidth,
                 onChange: setChatSidebarWidth,
@@ -14517,6 +14618,7 @@
                   e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
                     e('button', {
                       className: 'chat-history-toggle-pill',
+                      'aria-expanded': chatSidebarOpen,
                       title: chatSidebarOpen ? 'Collapse history sidebar' : 'Open history sidebar',
                       onClick: () => setChatSidebarOpen(!chatSidebarOpen)
                     }, [renderIcon('chat', 13), chatSidebarOpen ? 'Hide History' : 'History']),
@@ -14551,13 +14653,13 @@
                       renderIcon('bolt', 12, { marginRight: '5px' }),
                       showNeuralConsole ? 'Collapse Console' : 'Neural Console'
                     ]),
-                    e('div', { className: 'velocity-gauge-badge', title: 'Live Token Stream Velocity' },
+                    isGenerating && streamVelocity.current > 0 && e('div', { className: 'velocity-gauge-badge', title: 'Token events received per second' },
                       e('span', { className: `velocity-gauge-dot ${isGenerating || isArenaBattling ? 'streaming' : ''}` }),
                       renderIcon('gauge', 12),
-                      e('span', null, `${streamVelocity.current > 0 ? streamVelocity.current : (telemetryLogs[0]?.throughput || 0)} tok/s`),
+                      e('span', null, `${streamVelocity.current} tok/s`),
                       streamVelocity.peak > 0 && e('span', { style: { color: 'var(--text-dim)', fontSize: '10px' } }, `(peak: ${streamVelocity.peak})`)
                     ),
-                    e('button', { className: 'btn-clear-chat', onClick: handleNewChat, title: 'Start fresh conversation' }, [renderIcon('plus', 12, { marginRight: '4px' }), 'New']),
+                    !chatSidebarOpen && e('button', { className: 'btn-clear-chat', onClick: handleNewChat, title: 'Start fresh conversation' }, [renderIcon('plus', 12, { marginRight: '4px' }), 'New']),
                     e('button', { className: 'btn-clear-chat', onClick: handleClearChat, title: 'Clear current conversation messages' }, [renderIcon('trash', 12, { marginRight: '4px' }), 'Clear'])
                   )
                 ),
@@ -15052,14 +15154,12 @@
                     );
                   };
 
-                  const lastAssistantTelemetry = [...messages].reverse().find(m => m.isAssistant && m.telemetry)?.telemetry;
-                  const lastInf = (gpuTelemetry && gpuTelemetry.last_inference) || null;
-                  const liveTokPerSec = streamVelocity.current > 0
-                    ? streamVelocity.current
-                    : (lastInf && lastInf.tokens_per_sec) || (lastAssistantTelemetry && lastAssistantTelemetry.speed ? String(lastAssistantTelemetry.speed).replace(' t/s', '') : null);
-                  const liveTtftMs = (lastInf && lastInf.ttft_ms !== null && lastInf.ttft_ms !== undefined)
-                    ? lastInf.ttft_ms
-                    : (lastAssistantTelemetry && lastAssistantTelemetry.ttft ? lastAssistantTelemetry.ttft : null);
+                  const lastReply = messages[messages.length - 1];
+                  const lastAssistantTelemetry = !isGenerating && lastReply?.isAssistant ? lastReply.telemetry : null;
+                  const liveTokPerSec = isGenerating ? streamVelocity.current : String(lastAssistantTelemetry?.speed ?? '').replace(' t/s', '');
+                  const liveTtftMs = typeof lastAssistantTelemetry?.ttft === 'string'
+                    ? lastAssistantTelemetry.ttft.replace(' first token', '') : lastAssistantTelemetry?.ttft;
+                  const cloudChat = isCloudByokModel(activeModel, weightsLoaded);
 
                   const chatColumnContent = e('div', {
                     className: 'chat-column-pane',
@@ -15067,10 +15167,10 @@
                   },
                     e('div', { className: 'ps-telemetry-bar', style: { margin: '6px 12px 0' } },
                       e('span', { className: `ps-telemetry-chip ${isGenerating ? 'live' : ''}` },
-                        `Model: ${activeModel}${weightsLoaded ? ' (Weights)' : ' (Untrained)'}`
+                        `Model: ${activeModel}${cloudChat ? ' (Cloud)' : weightsLoaded ? ' (Weights)' : ' (Untrained)'}`
                       ),
                       e('span', { className: `ps-telemetry-chip ${isGenerating ? 'live' : ''}` },
-                        `Speed: ${liveTokPerSec ? `${liveTokPerSec} tok/s` : 'Idle'}`
+                        `${isGenerating ? 'Live' : 'Last reply'}: ${liveTokPerSec ? `${liveTokPerSec} tok/s` : isGenerating ? 'Waiting' : '--'}`
                       ),
                       e('span', { className: 'ps-telemetry-chip' },
                         `TTFT: ${liveTtftMs !== null && liveTtftMs !== undefined ? (typeof liveTtftMs === 'number' ? `${liveTtftMs} ms` : liveTtftMs) : '--'}`
@@ -15079,11 +15179,19 @@
                         `VRAM: ${vramUsage.allocated} / ${vramUsage.total || '?'} GB`
                       ),
                       e('span', { className: 'ps-telemetry-chip' },
-                        `Device: ${systemDiagnostics.device_name || 'CPU'}`
+                        `Device: ${cloudChat ? 'Remote' : systemDiagnostics.device_name || 'Unknown'}`
                       )
                     ),
                     lineageBanner,
-                    e('div', { className: 'chat-scroll-area', ref: chatScrollAreaRef },
+                    e('div', { className: 'chat-scroll-area', ref: chatScrollAreaRef,
+                      onScroll: ev => {
+                        const area = ev.currentTarget;
+                        const nearEnd = area.scrollHeight - area.scrollTop - area.clientHeight <= 48;
+                        if (followChat.current === nearEnd) return;
+                        followChat.current = nearEnd;
+                        setShowLatest(!nearEnd);
+                      }
+                    },
                       messages.some(m => !m.isAssistant && m.sender !== 'System') && messages.map((m, idx) => {
                         const isLastAssistant = m.isAssistant && idx === messages.length - 1;
                         const isThoughtExpanded = expandedThoughts[m.id || idx] !== undefined
@@ -15187,9 +15295,10 @@
                             : 'Waiting for the selected provider. The response appears when this request finishes.'
                         )
                       ),
-                      e('div', { ref: chatBottomRef })
                     ),
+                    showLatest && e('button', { type: 'button', className: 'btn-sec ps-jump-latest', onClick: jumpToLatest }, 'Jump to latest'),
                     e(ChatComposer, {
+                      key: activeSessionId,
                       chatInputRef,
                       onSubmitPrompt: (text) => {
                         chatInputRef.current = text;
@@ -15231,6 +15340,8 @@
                         enableSkills: chatEnableSkills,
                         onToggleSkills: () => setChatEnableSkills(v => !v),
                         availableSkills: chatAvailableSkills,
+                        loadContextList,
+                        loading: loadingContext,
                         attachedFiles: chatAttachedFiles,
                         onToggleAttachFile: (fp) => setChatAttachedFiles(prev => prev.includes(fp) ? prev.filter(x => x !== fp) : [...prev, fp]),
                         treeEntries: wsTreeEntries,

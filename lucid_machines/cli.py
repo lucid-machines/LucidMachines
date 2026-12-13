@@ -27,7 +27,6 @@ from lucid_machines.cli_ui import (
     render_markdown,
     render_notice,
     render_plan_panel,
-    render_rule,
     render_table,
     render_telemetry_bar,
     render_tool_call_card,
@@ -364,6 +363,8 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", help="Available CLI Commands")
     sessions = subparsers.add_parser("sessions", help="List saved Polysom and KCX chats without loading a model")
     sessions.add_argument("--workspace", default=".")
+    sessions.add_argument("query", nargs="?", default="", help="Search titles, messages and session IDs")
+    sessions.add_argument("--limit", type=int, help="Show only the newest N matches")
     sessions.add_argument("--json", action="store_true")
 
     # 1. Studio command
@@ -1077,6 +1078,7 @@ def _save_chat_session_messages(
     history: list[dict[str, str]],
 ) -> None:
     from datetime import datetime, timezone
+
     from lucid_machines.chat_store import read_sessions, turns, write_sessions
 
     if not session_id:
@@ -1176,8 +1178,8 @@ def main() -> None:
         not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help", "-V", "--version"))
     ):
         argv = ["studio", *argv]
-    elif not argv or argv[0] in ("-h", "--help"):
-        render_help_overview(prog=prog)
+    elif not argv or argv[0] in ("-h", "--help", "help"):
+        render_help_overview(prog=prog, query=" ".join(argv[1:]))
         return
     elif argv[0] in ("-V", "--version"):
         from lucid_machines import __version__
@@ -1197,10 +1199,12 @@ def main() -> None:
     args = parser.parse_args(argv)
 
     if args.command == "sessions":
-        from lucid_machines.chat_store import read_sessions, turns
+        from lucid_machines.chat_store import read_sessions, recent_sessions, turns
 
+        if args.limit is not None and args.limit < 1:
+            _cli_fail("--limit must be positive", code=2, use_json=args.json, command="sessions")
         try:
-            rows = read_sessions(_chat_sessions_file(args.workspace))
+            rows = recent_sessions(read_sessions(_chat_sessions_file(args.workspace)), args.query)[:args.limit]
         except (OSError, ValueError) as exc:
             _cli_fail(str(exc), code=1, use_json=args.json, command="sessions")
         items = [{"id": s["id"], "title": s.get("title") or s["id"],
@@ -1208,9 +1212,10 @@ def main() -> None:
         if args.json:
             _emit_json({"sessions": items})
         elif items:
-            render_table("Saved conversations", [("ID", "left", "cyan"), ("Title", "left", "white"), ("Turns", "right", "green")],
-                         [[s["id"], s["title"], str(s["turns"])] for s in items])
-            render_notice("Continue with kcx chat --resume <ID> in the same workspace.", level="info")
+            from lucid_machines.cli_ui import render_sessions
+            render_sessions(items, prog)
+        elif args.query:
+            render_notice("No matching chats. Run kcx sessions to see all conversations.", level="info")
         else:
             render_notice("No conversations yet. Start one with kcx chat --session-id demo.", level="info")
         return

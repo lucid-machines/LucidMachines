@@ -98,7 +98,8 @@ def _render_chat_help() -> None:
             ["/workspace <path>", "Rebind chat workspace directory"],
             ["/index [--sync]", "Inspect or sync the Merkle-AST workspace index"],
             ["/map [query]", "Display Merkle-stamped structural RepoMap"],
-            ["/sessions", "List saved Studio-compatible chat sessions"],
+            ["/sessions [query]", "Find saved chats by title, message or ID"],
+            ["/resume <id>", "Continue a saved conversation with the current model"],
             ["/scan", "List live Ollama, Hugging Face & local models on this PC"],
             ["/clear", "Reset conversation history"],
             ["/exit", "Exit chat session (or type 'quit')"],
@@ -357,13 +358,35 @@ def main(argv: list[str] | None = None) -> None:
                 print(WorkspaceContextIndex(ws_dir).build_repo_map(focus_query=focus_q))
                 continue
 
-            if low == "/sessions":
-                from lucid_machines.chat_store import read_sessions
+            if low == "/resume" or low.startswith("/resume "):
+                target = prompt.partition(" ")[2].strip()
+                if not target:
+                    render_notice("Use /sessions to find an ID, then /resume <id>.", level="info")
+                    continue
+                if history and not session_id:
+                    render_notice("This chat is unsaved. Use /clear first if you want to discard it.", level="warn")
+                    continue
+                try:
+                    restored = _load_chat_session_messages(ws_dir, target)
+                except (ValueError, OSError) as exc:
+                    render_notice(str(exc), level="error")
+                    continue
+                history = restored
+                session_id = target
+                attached_files.clear()
+                render_notice(f"Resumed {target} with {len(history)} messages. Model unchanged.", level="success")
+                continue
+
+            if low == "/sessions" or low.startswith("/sessions "):
+                from lucid_machines.chat_store import read_sessions, recent_sessions
 
                 sf = _chat_sessions_file(ws_dir)
                 if sf.is_file():
                     try:
-                        sdata = read_sessions(sf)
+                        sdata = recent_sessions(read_sessions(sf), prompt.partition(" ")[2])
+                        if not sdata:
+                            render_notice("No matching conversations.", level="info")
+                            continue
                         render_table(
                             f"Saved Chat Sessions ({len(sdata)})",
                             [("Session ID", "left", "cyan"), ("Title", "left", "white")],

@@ -487,6 +487,39 @@ def test_t2_f8_rapid_tab_switch_burst_no_errors_or_runaway_scans(
 
 
 @pytest.mark.tier2
+def test_chat_drafts_and_deferred_context(
+    studio_server: StudioServerHandle, cdp_browser: ChromeBrowserController
+) -> None:
+    """Unsent text belongs to one conversation; expensive context loads on demand."""
+    async def _run(client: StudioCDPClient) -> None:
+        await _cold_open_studio(client, studio_server.url)
+        await client.wait_for_js("Boolean(document.querySelector('.chat-input-textarea'))")
+        await client.eval_js("document.querySelector('.btn-new-chat').click()")
+        await client.wait_for_js("document.querySelectorAll('.chat-history-item').length >= 2")
+        await client.eval_js("""(() => {
+            const el = document.querySelector('.chat-input-textarea');
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, 'draft A');
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+        })()""")
+        await client.eval_js("document.querySelector('.btn-new-chat').click()")
+        await client.wait_for_js("document.querySelector('.chat-input-textarea').value === ''")
+        await client.eval_js("document.querySelectorAll('.chat-history-item')[1].click()")
+        await client.wait_for_js("document.querySelector('.chat-input-textarea').value === 'draft A'")
+        assert not any('/v1/workspace/tree' in r.url for r in client.network_events.values())
+        await client.eval_js("""document.querySelector('button[title^="Attach specific workspace files"]').click()""")
+        await client.wait_for_js("document.body.innerText.includes('Attach Workspace Files to Prompt')")
+        assert any('/v1/workspace/tree' in r.url for r in client.network_events.values())
+        await client.set_viewport(850, 700, mobile=False)
+        await client.wait_for_js("Boolean(document.querySelector('.chat-history-sidebar.collapsed'))")
+        await client.eval_js("document.querySelector('.chat-history-toggle-pill').click()")
+        await client.wait_for_js("Boolean(document.querySelector('.ps-history-scrim'))")
+        await client.eval_js("document.querySelector('.ps-history-scrim').click()")
+        await client.wait_for_js("Boolean(document.querySelector('.chat-history-sidebar.collapsed'))")
+
+    cdp_browser.run(_run)
+
+
+@pytest.mark.tier2
 def test_t2_f8_command_palette_ctrl_k_navigation(
     studio_server: StudioServerHandle, cdp_browser: ChromeBrowserController
 ) -> None:

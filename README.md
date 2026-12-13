@@ -122,12 +122,16 @@ kcx studio --port 8000
 
 # List saved conversations without loading a model
 kcx sessions
+kcx sessions "training" --limit 5
 kcx sessions --workspace . --json
+kcx help gpu
 
 # Use the same project folder as Studio. Copy an ID from the history sidebar
 # or kcx sessions, then replace SESSION_ID below.
 kcx chat --resume SESSION_ID
 kcx chat --session-id experiment-01
+# Inside chat: /sessions [query] then /resume ID keeps the current model loaded.
+# In Polysom: Ctrl+K searches recent chat titles and IDs alongside commands.
 
 # Start embedded OpenAI-compatible API & UI server
 kcx serve --port 8000

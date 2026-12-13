@@ -50,22 +50,16 @@ def is_tty() -> bool:
 
 
 def _terminal_width() -> int:
-    if not is_tty():
-        try:
-            cols = shutil.get_terminal_size(fallback=(140, 30)).columns
-            return max(140, int(cols))
-        except Exception:
-            return 140
     try:
         cols = shutil.get_terminal_size(fallback=(104, 30)).columns
-        return max(72, min(140, int(cols)))
+        return max(32, min(140, int(cols)))
     except Exception:
         return 104
 
 
 def _make_render_console(width: int | None = None, capture: bool = True) -> tuple[Any, io.StringIO]:
     buf = io.StringIO()
-    tty = is_tty()
+    tty = is_tty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
     # Allow explicit override cleanly while respecting non-TTY redirected output
     color_sys = "truecolor" if tty else None
     console = Console(
@@ -127,34 +121,19 @@ def route_badge_ansi(route: str) -> str:
 
 
 def render_banner(title: str = "LUCID MACHINES", subtitle: str | None = None, badge: str | None = None) -> None:
-    """Display a sleek compact Lucid Machines header panel."""
+    """A compact header that also works on light and narrow terminals."""
+    import textwrap
+    width = _terminal_width()
+    header = title + (f"  /  {badge}" if badge else "")
     if not HAS_RICH:
-        badge_part = f"  [{badge}]" if badge else ""
-        sub_part = f" — {subtitle}" if subtitle else ""
-        print(f"\n// {title}{badge_part}{sub_part}")
+        print(textwrap.fill(header, width))
+        if subtitle:
+            print(textwrap.fill(subtitle, width))
         return
-
-    grid = Table.grid(expand=True)
-    grid.add_column(justify="left", ratio=3)
-    grid.add_column(justify="right", ratio=1)
-
-    left = Text()
-    left.append("/// ", style=f"bold {_POLYSOM_TERRACOTTA}")
-    left.append(title, style="bold white")
+    line = Text(textwrap.fill(header, width), style="bold cyan")
     if subtitle:
-        left.append(f"  |  {subtitle}", style="dim")
-
-    right = Text(f"[{badge}]" if badge else "", style=f"bold {_POLYSOM_AMBER}")
-    grid.add_row(left, right)
-
-    emit_renderable(
-        Panel(
-            grid,
-            box=box.ROUNDED,
-            border_style=_POLYSOM_TERRACOTTA,
-            padding=(0, 2),
-        )
-    )
+        line.append("\n" + textwrap.fill(subtitle, width))
+    emit_renderable(line)
 
 
 def render_workspace_header(
@@ -186,7 +165,7 @@ def render_workspace_header(
 
     top = Text()
     top.append("WORKSPACE ", style="bold dim")
-    top.append(ws_name, style="bold white")
+    top.append(ws_name, style="bold")
     if git_tag:
         top.append(git_tag, style="cyan")
     if idx_tag:
@@ -197,10 +176,10 @@ def render_workspace_header(
 
     bottom = Text()
     bottom.append("LOOP ", style="bold dim")
-    bottom.append(f"{mode.upper()} ({autonomy})", style="white")
+    bottom.append(f"{mode.upper()} ({autonomy})")
     bottom.append("   |   ", style="dim")
-    bottom.append("COGNITION ", style="bold dim")
-    bottom.append(f"{persona} / {str(depth).upper()}", style="magenta")
+    bottom.append("PERSONA ", style="bold dim")
+    bottom.append(f"{persona} / {str(depth).upper()}", style="cyan")
     bottom.append("   |   ", style="dim")
     bottom.append(f"tools={tool_count}  skills={skill_count}", style="dim")
 
@@ -389,8 +368,8 @@ def render_kv_panel(
         return
 
     grid = Table.grid(padding=(0, 2), expand=False)
-    grid.add_column(style="bold dim", no_wrap=True)
-    grid.add_column(style="white", overflow="fold")
+    grid.add_column(style="bold", max_width=max(10, _terminal_width() // 3))
+    grid.add_column(overflow="fold")
     for key, val in rows_list:
         grid.add_row(str(key), str(val))
 
@@ -401,11 +380,12 @@ def render_kv_panel(
     emit_renderable(
         Panel(
             grid,
-            title=f"[bold white]{title}[/]",
+            title=Text(title, style="bold"),
             title_align="left",
             box=box.ROUNDED,
             border_style=border_style,
-            padding=(0, 2),
+            padding=(0, 1),
+            expand=False,
         )
     )
 
@@ -430,18 +410,18 @@ def render_table(
         return
 
     table = Table(
-        title=f"[bold white]{title}[/]",
+        title=Text(title, style="bold"),
         title_justify="left",
-        box=box.ROUNDED,
+        box=box.SIMPLE_HEAD,
         border_style=border_style,
-        header_style="bold #f59e0b",
+        header_style="bold cyan",
         caption=f"[dim]{caption}[/]" if caption else None,
         caption_justify="left",
         show_lines=False,
         pad_edge=True,
     )
     for col_name, col_justify, col_style in columns:
-        table.add_column(col_name, justify=col_justify, style=col_style)
+        table.add_column(col_name, justify=col_justify, style="default" if col_style == "white" else col_style)
 
     for r in rows:
         table.add_row(*(str(c) for c in r))
@@ -451,14 +431,14 @@ def render_table(
 
 def render_notice(message: str, level: str = "info") -> None:
     """Print a styled status line (info / success / warn / error)."""
-    icons = {"info": "•", "success": "✓", "warn": "!", "error": "✗"}
+    labels = {"info": "Info", "success": "OK", "warn": "Warning", "error": "Error"}
     styles = {"info": "cyan", "success": "bold green", "warn": "bold yellow", "error": "bold red"}
-    icon = icons.get(level, "•")
+    label = labels.get(level, "Info")
     if not HAS_RICH:
-        print(f"{icon} {message}")
+        print(f"{label}: {message}")
         return
     style = styles.get(level, "white")
-    emit_renderable(Text.from_markup(f"[{style}]{icon}[/] {message}"))
+    emit_renderable(Text.assemble((f"{label}: ", style), message))
 
 
 def render_telemetry_bar(
@@ -533,102 +513,105 @@ def resolve_cli_prog() -> str:
     return stem
 
 
-def render_help_overview(prog: str | None = None) -> None:
-    """Render the grouped flagship CLI command dashboard."""
-    cmd_prog = prog or resolve_cli_prog()
-    render_banner(
-        "POLYSOM KCX · LUCID MACHINES CLI",
-        subtitle="Triune 3-Tier Adaptive MoE + Weight Transmutation & Local Runtime Engine",
-        badge="v1.0.0",
-    )
+def render_sessions(items: list[dict], prog: str) -> None:
+    import textwrap
+    width = _terminal_width()
+    render_banner("Conversations", badge=str(len(items)))
+    for item in items:
+        count = item["turns"]
+        suffix = f"  /  {count} turn" + ("" if count == 1 else "s")
+        title = textwrap.shorten(str(item["title"]), width=width - len(suffix), placeholder="...")
+        print(title + suffix)
+        print(textwrap.fill(str(item["id"]), width=width, initial_indent="  ", subsequent_indent="  "))
+    print()
+    print(textwrap.fill(f"Continue: {prog} chat --resume <ID>", width))
 
-    groups: list[tuple[str, list[tuple[str, str]]]] = [
-        (
-            "Inference & Local Models",
-            [
-                (
-                    "agent",
-                    "Self-learning cognitive agent harness (adaptive personas, skills, memory, --workspace, --mode)",
-                ),
-                ("chat", "Interactive terminal chat (supports checkpoints, HF, NVFP4, --transmute, or ollama:tag)"),
-                ("sessions", "Find a Polysom conversation to resume with chat --resume <ID>"),
-                ("infer", "Single-turn streaming generation with Reflex / Limbic / Cortex telemetry"),
-                ("scan", "Scan PC for Ollama (live status), Hugging Face, vLLM, Hermes, LM Studio & checkpoints"),
-                ("transmute", "Convert HF/SafeTensors into 3-Tier Triune (early-exit heads or native surgical KL)"),
-            ],
-        ),
-        (
-            "Polysom Studio, API & Workspace",
-            [
-                ("studio", "Launch Polysom Studio native desktop / browser workspace"),
-                ("serve", "Start the embedded FastAPI + OpenAI-compatible server"),
-                ("workspace", "Status, tree, read, search, diff, git, run, and Merkle-AST context index"),
-                ("skills", "List, inspect, create, or delete workspace SKILL.md procedural skills"),
-                ("auth", "Inspect, configure, and test BYOK API keys via OS secure keyring"),
-            ],
-        ),
-        (
-            "Training, Evaluation & Weights",
-            [
-                ("finetune", "LoRA / 4-bit NVFP4 QLoRA & layer-streamed fine-tuning"),
-                ("train", "Run full pre-training or distributed training scripts"),
-                ("eval", "Evaluate a checkpoint on a validation dataset and optional sample prompt"),
-                ("adapter", "List, merge, or export LoRA/QLoRA adapters"),
-                ("checkpoint", "Inspect and export local .pt training checkpoints"),
-                ("export", "Export checkpoints directly to SafeTensors, ONNX, or HF"),
-                ("tokenizer", "Build or train a domain BPE tokenizer"),
-            ],
-        ),
-        (
-            "Zoo, Configs & Diagnostics",
-            [
-                ("models", "List canonical Triune & Junkie Model Zoo presets with active params"),
-                ("config", "List, inspect, and validate model configs and session state"),
-                ("doctor", "Full diagnostic dashboard (CUDA, C/AVX2 engine, Ollama, session state)"),
-                ("gpucheck", "CUDA device, compute capability, VRAM, and PyTorch check"),
-                ("plan-memory", "Estimate VRAM/RAM & NVFP4 disk-stream budget for Triune/Junkie or HF models"),
-                ("cache-nvfp4", "Pack HF SafeTensors shards into an NVMe NVFP4 stream cache (~0.625 B/param)"),
-                ("benchmark", "Benchmark kernel, optimizer, streaming, context, or inference latency"),
-                ("profile", "Profile step compute & memory breakdowns"),
-                ("install", "Run environment setup or native installer wizard"),
-                ("build-native", "Package desktop installers for Windows, Linux, or macOS"),
-            ],
-        ),
-    ]
 
-    if not HAS_RICH:
-        for grp_title, cmds in groups:
-            print(f"\n[{grp_title}]")
-            for cmd, desc in cmds:
-                print(f"  {cmd:<14} {desc}")
-        print("\nExamples:")
-        print(f"  {cmd_prog} scan")
-        print(f"  {cmd_prog} chat --model ollama:gemma3:4b")
-        print(f'  {cmd_prog} transmute --model Qwen/Qwen2.5-1.5B-Instruct --prompt "Hello!"')
-        print(f"  {cmd_prog} studio\n")
-        return
+# Mirrors the top-level parser; the contract test catches missing commands.
+COMMAND_GROUPS = {
+    "Chat and inference": {
+        "chat": "Start or resume a conversation",
+        "sessions": "Search Polysom chat history",
+        "infer": "Generate a single reply",
+        "scan": "Find local models and runtimes",
+        "models": "Browse architecture presets",
+        "transmute": "Adapt model weights for Triune",
+    },
+    "Studio and workspace": {
+        "studio": "Open Polysom Studio",
+        "serve": "Start the API and web interface",
+        "agent": "Run a workspace agent",
+        "workspace": "Search files, Git and the index",
+        "skills": "Manage agent skills",
+        "auth": "Manage provider credentials",
+    },
+    "Training and evaluation": {
+        "train": "Pretrain a model",
+        "finetune": "Fine-tune with LoRA or QLoRA",
+        "eval": "Evaluate a checkpoint",
+        "checkpoint": "Inspect or export saved weights",
+        "adapter": "Merge or export adapters",
+        "tokenizer": "Train a BPE tokenizer",
+        "export": "Convert model formats",
+    },
+    "Hardware and setup": {
+        "doctor": "Diagnose the environment",
+        "gpucheck": "Check CUDA and GPU memory",
+        "plan-memory": "Estimate VRAM and RAM needs",
+        "benchmark": "Measure runtime performance",
+        "profile": "Inspect step time and memory",
+        "config": "Validate model configuration",
+        "cache-nvfp4": "Prepare an NVFP4 disk cache",
+        "install": "Set up the environment",
+        "build-native": "Build desktop installers",
+    },
+}
 
-    for grp_title, cmds in groups:
-        render_table(
-            grp_title,
-            columns=[
-                ("Command", "left", "bold cyan"),
-                ("Description", "left", "white"),
-            ],
-            rows=[[f"{cmd_prog} {cmd}", desc] for cmd, desc in cmds],
-            border_style="bright_black",
-        )
 
-    examples = [
-        ("Scan local runtimes", f"{cmd_prog} scan"),
-        ("Chat with live Ollama", f"{cmd_prog} chat --model ollama:gemma3:4b"),
-        ("Zero-loss 3-tier transmute", f"{cmd_prog} transmute --model <hf_dir_or_repo> --mode early-exit"),
-        ("Run diagnostics", f"{cmd_prog} doctor"),
-        ("Launch desktop IDE", f"{cmd_prog} studio"),
-    ]
-    render_kv_panel(
-        "Quickstart Examples",
-        examples,
-        border_style="cyan",
-        footer=f"Run `{cmd_prog} <command> --help` for detailed flags on any subcommand.",
-    )
+def render_help_overview(prog: str | None = None, query: str = "") -> None:
+    """A searchable, width-aware command index, including for plain terminals."""
+    import textwrap
+
+    from lucid_machines import __version__
+
+    prog = prog or resolve_cli_prog()
+    width = _terminal_width()
+    color = is_tty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+    def accent(text: str, code: str = "1") -> str:
+        return f"\033[{code}m{text}\033[0m" if color else text
+
+    def paragraph(text: str) -> None:
+        print(textwrap.fill(text, width=width, break_on_hyphens=False))
+
+    print(accent("KCX", "1;36") + f"  /  Lucid Machines  {__version__}")
+    terms = query.lower().split()
+    if not terms:
+        paragraph(f"Open Studio: {prog} studio    Find a chat: {prog} sessions")
+    found = False
+    for group, commands in COMMAND_GROUPS.items():
+        matches = [(name, desc) for name, desc in commands.items()
+                   if all(term in f"{group} {name} {desc}".lower() for term in terms)]
+        if not matches:
+            continue
+        found = True
+        print("\n" + accent(group))
+        columns = 2 if width >= 102 + 2 * len(prog) and not terms else 1
+        cell = width // columns
+        for i in range(0, len(matches), columns):
+            parts = []
+            for name, desc in matches[i:i + columns]:
+                prefix = f"  {prog} {name:<14}"
+                if len(prefix) + 14 > cell:
+                    paragraph(f"{prog} {name}")
+                    print(textwrap.fill(desc, width=width, initial_indent="  ", subsequent_indent="  "))
+                    continue
+                wrapped = textwrap.wrap(desc, width=cell - len(prefix), break_on_hyphens=False)
+                body = ("\n" + " " * len(prefix)).join(wrapped)
+                parts.append(accent(prefix, "36") + body + " " * max(0, cell - len(prefix) - len(body)))
+            if parts:
+                print("".join(parts).rstrip())
+    if not found:
+        paragraph(f"No matching commands. Run {prog} --help to see all commands.")
+    print()
+    paragraph(f"Usage: {prog} <command> --help    Search: {prog} help <words>")
