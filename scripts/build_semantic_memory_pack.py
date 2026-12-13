@@ -244,13 +244,14 @@ def _iter_mega_original_stack(
     window_tokens: int,
     min_tokens: int,
 ) -> Iterator[tuple[str, np.ndarray, str]]:
-    """Stream 2.5M+ multi-domain passages across 39 GB local shards, Wikipedia, FineWeb-Edu, Code, and STEM QA."""
+    """Stream 4M+ 100% original passages across local shards, Wiki, FineWeb-Edu, Math, Code, and Human QA."""
     tot = max(1, int(target_passages))
-    q_local = int(round(0.40 * tot)) if shards_dir is not None else 0
-    q_wiki = int(round(0.30 * tot))
-    q_edu = int(round(0.18 * tot))
+    q_local = int(round(0.36 * tot)) if shards_dir is not None else 0
+    q_wiki = int(round(0.24 * tot))
+    q_edu = int(round(0.16 * tot))
+    q_math = int(round(0.08 * tot))
     q_code = int(round(0.08 * tot))
-    q_stem = max(0, tot - q_local - q_wiki - q_edu - q_code)
+    q_qa = max(0, tot - q_local - q_wiki - q_edu - q_math - q_code)
 
     if shards_dir is not None and shards_dir.exists():
         yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens, tok=tok)
@@ -278,6 +279,35 @@ def _iter_mega_original_stack(
         min_tokens=min_tokens,
         extractor=lambda r: r.get("text", ""),
     )
+
+    math_yielded = 0
+    for src_item in _iter_hf_streaming(
+        "open-web-math/open-web-math",
+        "open-web-math/open-web-math",
+        None,
+        "train",
+        limit=q_math,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: r.get("text", ""),
+    ):
+        yield src_item
+        math_yielded += 1
+
+    if math_yielded < q_math // 2:
+        rem_math = q_math - math_yielded
+        yield from _iter_hf_streaming(
+            "HuggingFaceFW/fineweb-edu:extra",
+            "HuggingFaceFW/fineweb-edu",
+            "sample-10BT",
+            "train",
+            limit=rem_math,
+            tok=tok,
+            window_tokens=window_tokens,
+            min_tokens=min_tokens,
+            extractor=lambda r: r.get("text", ""),
+        )
 
     code_yielded = 0
     for src_item in _iter_hf_streaming(
@@ -308,7 +338,7 @@ def _iter_mega_original_stack(
             extractor=lambda r: r.get("content", ""),
         )
 
-    q_part = max(1, q_stem // 5)
+    q_part = max(1, q_qa // 10)
     yield from _iter_hf_streaming(
         "allenai/sciq",
         "allenai/sciq",
@@ -370,7 +400,7 @@ def _iter_mega_original_stack(
         "allenai/openbookqa",
         "main",
         "train",
-        limit=max(0, q_stem - 4 * q_part),
+        limit=q_part,
         tok=tok,
         window_tokens=window_tokens,
         min_tokens=min_tokens,
@@ -382,6 +412,86 @@ def _iter_mega_original_stack(
             )
         ),
     )
+    yield from _iter_hf_streaming(
+        "tau/commonsense_qa",
+        "tau/commonsense_qa",
+        None,
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: (
+            f"Question: {r.get('question', '')}\nAnswer: "
+            + next(
+                (t for t, l in zip((r.get("choices") or {}).get("text", []), (r.get("choices") or {}).get("label", [])) if l == r.get("answerKey")),
+                "",
+            )
+        ),
+    )
+    yield from _iter_hf_streaming(
+        "google/boolq",
+        "google/boolq",
+        None,
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"{r.get('passage', '')}\nQuestion: {r.get('question', '')}\nAnswer: {'Yes' if r.get('answer') else 'No'}",
+    )
+    yield from _iter_hf_streaming(
+        "mandarjoshi/trivia_qa",
+        "mandarjoshi/trivia_qa",
+        "rc.nocontext",
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"Question: {r.get('question', '')}\nAnswer: {(r.get('answer') or {}).get('value', '')}",
+    )
+    yield from _iter_hf_streaming(
+        "rajpurkar/squad_v2",
+        "rajpurkar/squad_v2",
+        None,
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: (
+            f"{r.get('context', '')}\nQuestion: {r.get('question', '')}\nAnswer: {((r.get('answers') or {}).get('text') or [''])[0]}"
+            if ((r.get("answers") or {}).get("text"))
+            else ""
+        ),
+    )
+
+    tir_local = REPO_ROOT / "data" / "junkie_v5_tir" / "original_tir_sft_train.jsonl"
+    if tir_local.is_file():
+        tir_lim = max(1, q_qa - 9 * q_part)
+        taken_tir = 0
+        with tir_local.open(encoding="utf-8") as fp:
+            for line in fp:
+                if taken_tir >= tir_lim:
+                    break
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except Exception:
+                    continue
+                msgs = obj.get("messages") or []
+                txt = "\n".join(
+                    f"{str(m.get('role', '')).capitalize()}: {str(m.get('content', '')).strip()}"
+                    for m in msgs
+                    if str(m.get("content", "")).strip()
+                )
+                win = _encode_text_to_window(tok, txt, window_tokens=window_tokens, min_tokens=min_tokens)
+                if win is not None:
+                    yield "lucid_verified_tir", win, txt[:240]
+                    taken_tir += 1
 
 
 def main() -> dict[str, Any]:

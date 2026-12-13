@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 from collections import Counter
@@ -149,29 +150,21 @@ class NVMeDenseSemanticIndex:
 
         if self._stage_vecs:
             all_vecs_f16 = np.concatenate(self._stage_vecs, axis=0).astype(np.float16, copy=False)
-            all_texts = list(self._stage_texts)
+            self._stage_vecs.clear()
+            all_texts = self._stage_texts
+            self._stage_texts = []
             has_next = bool(self._stage_next_ids)
-            if has_next and len(self._stage_next_ids) < len(self._stage_vecs):
-                # Pad earlier batches that omitted next-token distributions
-                padded_ids: list[np.ndarray] = []
-                padded_probs: list[np.ndarray] = []
-                idx_n = 0
-                for v_chunk in self._stage_vecs:
-                    if idx_n < len(self._stage_next_ids) and self._stage_next_ids[idx_n].shape[0] == v_chunk.shape[0]:
-                        padded_ids.append(self._stage_next_ids[idx_n])
-                        padded_probs.append(self._stage_next_probs[idx_n])
-                        idx_n += 1
-                    else:
-                        padded_ids.append(np.full((v_chunk.shape[0], self.next_k), -1, dtype=np.int32))
-                        padded_probs.append(np.zeros((v_chunk.shape[0], self.next_k), dtype=np.float16))
-                all_next_ids = np.concatenate(padded_ids, axis=0)
-                all_next_probs = np.concatenate(padded_probs, axis=0)
-            elif has_next:
+            if has_next and len(self._stage_next_ids) < 1:
+                has_next = False
+            if has_next:
                 all_next_ids = np.concatenate(self._stage_next_ids, axis=0)
                 all_next_probs = np.concatenate(self._stage_next_probs, axis=0)
             else:
                 all_next_ids = None
                 all_next_probs = None
+            self._stage_next_ids.clear()
+            self._stage_next_probs.clear()
+            gc.collect()
         elif self._vectors is not None and self.num_entries > 0:
             all_vecs_f16 = np.asarray(self._vectors, dtype=np.float16)
             all_texts = [self._read_text_at(i) for i in range(self.num_entries)]
@@ -210,28 +203,39 @@ class NVMeDenseSemanticIndex:
         rng = np.random.default_rng(int(seed))
         C = max(1, min(int(num_clusters), N))
         vecs_f32 = _unit_normalize_rows(all_vecs_f16.astype(np.float32))
+        del all_vecs_f16
+        gc.collect()
         init_idx = rng.choice(N, size=C, replace=False)
         centroids = vecs_f32[init_idx].copy()
 
-        # Spherical mini-batch / chunked k-means in pure NumPy
+        # Spherical mini-batch / chunked k-means in pure NumPy (subsample centroids when N > 500K for speed)
         chunk = max(4096, min(65536, N))
-        assign = np.zeros((N,), dtype=np.int32)
+        if N > 500_000:
+            km_idx = rng.choice(N, size=500_000, replace=False)
+            km_vecs = vecs_f32[km_idx]
+        else:
+            km_vecs = vecs_f32
+        N_km = int(km_vecs.shape[0])
+        km_assign = np.zeros((N_km,), dtype=np.int32)
         for _ in range(max(1, int(kmeans_iters))):
-            for i0 in range(0, N, chunk):
-                i1 = min(N, i0 + chunk)
-                sims = vecs_f32[i0:i1] @ centroids.T
-                assign[i0:i1] = np.argmax(sims, axis=1).astype(np.int32, copy=False)
+            for i0 in range(0, N_km, chunk):
+                i1 = min(N_km, i0 + chunk)
+                sims = km_vecs[i0:i1] @ centroids.T
+                km_assign[i0:i1] = np.argmax(sims, axis=1).astype(np.int32, copy=False)
             new_cent = np.zeros_like(centroids)
-            np.add.at(new_cent, assign, vecs_f32)
+            np.add.at(new_cent, km_assign, km_vecs)
             norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
             empty = (norms[:, 0] <= 1e-8)
             if np.any(empty):
-                refill = rng.choice(N, size=int(empty.sum()), replace=True)
-                new_cent[empty] = vecs_f32[refill]
+                refill = rng.choice(N_km, size=int(empty.sum()), replace=True)
+                new_cent[empty] = km_vecs[refill]
                 norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
             centroids = (new_cent / np.maximum(norms, 1e-8)).astype(np.float32, copy=False)
+        del km_assign, km_vecs
+        gc.collect()
 
-        # Final assignment + reorder everything contiguously by cluster ID
+        # Final assignment across all N vectors + reorder contiguously by cluster ID
+        assign = np.zeros((N,), dtype=np.int32)
         for i0 in range(0, N, chunk):
             i1 = min(N, i0 + chunk)
             assign[i0:i1] = np.argmax(vecs_f32[i0:i1] @ centroids.T, axis=1).astype(np.int32, copy=False)
@@ -263,6 +267,8 @@ class NVMeDenseSemanticIndex:
                 fp.write(rec_bytes)
                 pos += len(rec_bytes)
         os.replace(texts_tmp, root / "texts.jsonl")
+        del all_texts
+        gc.collect()
 
         next_k_eff = 0
         if all_next_ids is not None and all_next_probs is not None:

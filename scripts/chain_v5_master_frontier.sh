@@ -102,11 +102,11 @@ if [ ! -f "$INIT_CKPT" ]; then
     exit 1
 fi
 
-# Stage 15b: Continued Pretraining on 39 GB Local Shards (1500 steps) + MemoryResidualGate + JEV Loss
+# Stage 15b: Minimal Continued Pretraining on 39 GB Local Shards (150 steps) + MemoryResidualGate + JEV Loss
 CURRENT_STAGE="stage_15b_continued_pretrain"
 if [ ! -f "$V5_CPT_CKPT" ]; then
-    log "Stage 15b: Running 1500-step Continued Pretraining on 39 GB shards -> ${V5_CPT_DIR}"
-    write_status "$CURRENT_STAGE" "running" "Continued pretraining on 39 GB local shards (1500 steps, JEV + MemoryResidualGate)"
+    log "Stage 15b: Running 150-step minimal Continued Pretraining on 39 GB shards -> ${V5_CPT_DIR}"
+    write_status "$CURRENT_STAGE" "running" "Minimal continued pretraining on 39 GB local shards (150 steps, JEV + MemoryResidualGate)"
     python3 -u scripts/heal_and_grpo_junkie_v2_1.py \
         --checkpoint "$INIT_CKPT" \
         --output_dir "$V5_CPT_DIR" \
@@ -117,10 +117,10 @@ if [ ! -f "$V5_CPT_CKPT" ]; then
         --sft_ratio 0.20 \
         --disable_nvme_sync_in_train \
         --train_memory_gate \
-        --heal_steps 1500 \
+        --heal_steps 150 \
         --grpo_steps 0 \
         --batch_size 1 \
-        --grad_accum 8 \
+        --grad_accum 4 \
         --seq_len 512 \
         --lr 8.0e-5 \
         --elastic_loops "2,3" \
@@ -129,11 +129,11 @@ if [ ! -f "$V5_CPT_CKPT" ]; then
         --nvfp4_frozen_logic_experts \
         --max_trainable_plastic_experts 8 \
         --grad_ckpt_mode full \
-        --eval_every 150 \
+        --eval_every 75 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 15c: Build 2.5M-passage NVMe Dense Semantic Index + 60K Suffix Memory Pack (mega_original_stack)
+# Stage 15c: Build 4.0M-passage NVMe Dense Semantic Index + 60K Suffix Memory Pack (mega_original_stack)
 CURRENT_STAGE="stage_15c_mega_memory_pack"
 MEGA_OK="$(python3 - "${V3_MEM}/semantic_index/index_meta.json" <<'PY'
 import json, pathlib, sys
@@ -142,37 +142,37 @@ if not p.is_file():
     print("0")
     raise SystemExit(0)
 obj = json.loads(p.read_text(encoding="utf-8"))
-ok = (obj.get("preset") == "mega_original_stack") and int(obj.get("num_entries", 0)) >= 2000000
+ok = (obj.get("preset") == "mega_original_stack") and int(obj.get("num_entries", 0)) >= 3500000
 print("1" if ok else "0")
 PY
 )"
 if [ "$MEGA_OK" != "1" ]; then
-    log "Stage 15c: Building 2.5M mega_original_stack NVMe Semantic Index + 60K Suffix Memory -> ${V3_MEM}"
-    write_status "$CURRENT_STAGE" "running" "Building 2.5M-passage NVMeDenseSemanticIndex (decoded shards+Wiki+FineWeb-Edu+Code+STEM) + 60K suffix"
+    log "Stage 15c: Building 4.0M mega_original_stack NVMe Semantic Index + 60K Suffix Memory -> ${V3_MEM}"
+    write_status "$CURRENT_STAGE" "running" "Building 4.0M-passage NVMeDenseSemanticIndex (shards+Wiki+FineWeb-Edu+Math+Code+10 QA) + 60K suffix"
     python3 -u scripts/build_semantic_memory_pack.py \
         --checkpoint "$V5_CPT_CKPT" \
         --memory_dir "$V3_MEM" \
         --tokenizer_path triune_tokenizer.json \
         --preset mega_original_stack \
         --shards_dir data/junkie_v2_shards \
-        --target_passages 2500000 \
+        --target_passages 4000000 \
         --window_tokens 128 \
         --batch_size 1024 \
-        --num_clusters 2048 \
+        --num_clusters 4096 \
         --suffix_max_passages 60000 \
         --nvfp4 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 15d: Memory-Active + JEV-Supervised + 20K Verified TIR + Human Chat SFT (2000 steps)
+# Stage 15d: Focused Memory-Active + JEV-Supervised + Verified TIR + Human Chat SFT (500 steps)
 CURRENT_STAGE="stage_15d_chat_tir_sft"
 if [ ! -f "$V5_CHAT_FINAL" ]; then
     SFT_ARGS=(--checkpoint "$V5_CPT_CKPT")
     if [ -f "${V5_CHAT_DIR}/junkie_v4_chat_latest.pt" ]; then
         SFT_ARGS=(--resume_from "${V5_CHAT_DIR}/junkie_v4_chat_latest.pt")
     fi
-    log "Stage 15d: Training 2000-step Memory-Active JEV+TIR+Chat SFT -> ${V5_CHAT_DIR}"
-    write_status "$CURRENT_STAGE" "running" "2000-step JEV-supervised + episodic cross-attn + 20K verified TIR + Human Chat SFT"
+    log "Stage 15d: Training 500-step focused Memory-Active JEV+TIR+Chat SFT -> ${V5_CHAT_DIR}"
+    write_status "$CURRENT_STAGE" "running" "500-step JEV-supervised + episodic cross-attn + 18.6K verified TIR + Human Chat SFT"
     python3 -u scripts/train_junkie_v4_chat_sft.py \
         "${SFT_ARGS[@]}" \
         --output_dir "$V5_CHAT_DIR" \
@@ -184,12 +184,12 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
         --tir_jsonl "$TIR_JSONL" \
         --tir_ratio 0.35 \
         --reasoning_ratio 0.15 \
-        --steps 2000 \
+        --steps 500 \
         --batch_size 2 \
         --grad_accum 4 \
         --seq_len 384 \
         --lr 1.0e-4 \
-        --warmup_steps 80 \
+        --warmup_steps 40 \
         --min_lr_ratio 0.10 \
         --jev_loss_weight 0.05 \
         --elastic_loops "2,3" \
@@ -200,20 +200,20 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
         --grad_ckpt_mode full \
         --balanced_sampling \
         --calm_logit_fusion \
-        --eval_every 200 \
-        --save_every 200 \
+        --eval_every 100 \
+        --save_every 100 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 15e: Curriculum Shaped-Reward RLVR + Batched TIR (200 steps)
+# Stage 15e: Curriculum Shaped-Reward RLVR + Batched TIR (100 steps)
 CURRENT_STAGE="stage_15e_curriculum_rlvr"
 if [ ! -f "$V5_BEST" ]; then
     RLVR_ARGS=()
     if [ -f "${V5_DIR}/junkie_v4_rlvr_latest.pt" ]; then
         RLVR_ARGS=(--resume_from "${V5_DIR}/junkie_v4_rlvr_latest.pt")
     fi
-    log "Stage 15e: Running 200-step Curriculum Shaped-Reward RLVR + Batched TIR -> ${V5_DIR}"
-    write_status "$CURRENT_STAGE" "running" "200-step curriculum shaped-reward RLVR + batched KV-cached TIR"
+    log "Stage 15e: Running 100-step Curriculum Shaped-Reward RLVR + Batched TIR -> ${V5_DIR}"
+    write_status "$CURRENT_STAGE" "running" "100-step curriculum shaped-reward RLVR + batched KV-cached TIR"
     python3 -u scripts/train_junkie_v4_rlvr.py \
         --checkpoint "$V5_CHAT_BEST" \
         "${RLVR_ARGS[@]}" \
@@ -222,7 +222,7 @@ if [ ! -f "$V5_BEST" ]; then
         --memory_dir "$V3_MEM" \
         --cartridge_bank "$V3_BANK" \
         --gsm8k_train_jsonl "$SFT_JSONL" \
-        --steps 200 \
+        --steps 100 \
         --group_size 4 \
         --max_new_tokens 96 \
         --lr 4.0e-5 \
