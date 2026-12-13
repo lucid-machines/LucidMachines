@@ -1,0 +1,196 @@
+{
+  "hardware": {
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python_version": "3.12.3",
+    "pytorch_version": "2.14.0+cu130",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "gpu_count": 1,
+    "total_vram_gb": 7.93,
+    "compute_capability": "12.0",
+    "cuda_version": "13.0",
+    "driver_version": "621.47",
+    "gpu_temp_c": 80.3,
+    "gpu_power_watts": 39.79,
+    "gpu_sm_clock_mhz": 2617.0
+  },
+  "checkpoint": "checkpoints/junkie_v4_original/junkie_v4_best.pt",
+  "model_meta": {
+    "architecture": "JunkieV2Transformer",
+    "preset": null,
+    "step": null,
+    "nvfp4": true
+  },
+  "lm_eval": null,
+  "tasks": [
+    "arc_easy",
+    "arc_challenge",
+    "piqa",
+    "hellaswag",
+    "boolq",
+    "winogrande",
+    "mmlu"
+  ],
+  "modes": {
+    "loops_2": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.32,
+          "acc_norm": 0.2
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.22,
+          "acc_norm": 0.2933
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5667,
+          "acc_norm": 0.5333
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.28,
+          "acc_norm": 0.32
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.62,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.5267,
+          "acc_norm": 0.5
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.2333,
+          "acc_norm": 0.2733
+        }
+      },
+      "macro_acc": 0.3952,
+      "macro_acc_norm": 0.3952,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 1.0,
+        "cortex": 0.0
+      },
+      "avg_layers": 9.0,
+      "avg_loops": 2.0,
+      "theoretical_flop_savings_pct": 35.71,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 1438.271
+    },
+    "loops_4": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3133,
+          "acc_norm": 0.1667
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.26,
+          "acc_norm": 0.3133
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.54,
+          "acc_norm": 0.5267
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.2933,
+          "acc_norm": 0.3133
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.58,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.56,
+          "acc_norm": 0.4867
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.2133,
+          "acc_norm": 0.2867
+        }
+      },
+      "macro_acc": 0.3943,
+      "macro_acc_norm": 0.3914,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 0.0,
+        "cortex": 1.0
+      },
+      "avg_layers": 14.0,
+      "avg_loops": 4.0,
+      "theoretical_flop_savings_pct": 0.0,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 1999.162
+    },
+    "adaptive_calm": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3133,
+          "acc_norm": 0.1667
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.2533,
+          "acc_norm": 0.3133
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5533,
+          "acc_norm": 0.5333
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.2933,
+          "acc_norm": 0.3133
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.5867,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.5533,
+          "acc_norm": 0.4867
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.2067,
+          "acc_norm": 0.2733
+        }
+      },
+      "macro_acc": 0.3943,
+      "macro_acc_norm": 0.3905,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 0.0,
+        "cortex": 1.0
+      },
+      "avg_layers": 14.0,
+      "avg_loops": 4.0,
+      "theoretical_flop_savings_pct": 0.0,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 2405.162
+    }
+  },
+  "calm_tau": 0.2,
+  "calm_entropy_beta": 0.25,
+  "calm_calib_entropy": 3.5,
+  "memory_enabled": true
+}

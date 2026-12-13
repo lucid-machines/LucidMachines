@@ -1,0 +1,218 @@
+{
+  "hardware": {
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+    "python_version": "3.12.3",
+    "pytorch_version": "2.14.0+cu130",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+    "gpu_count": 1,
+    "total_vram_gb": 7.93,
+    "compute_capability": "12.0",
+    "cuda_version": "13.0",
+    "driver_version": "621.47",
+    "gpu_temp_c": 75.2,
+    "gpu_power_watts": 43.18,
+    "gpu_sm_clock_mhz": 2265.0
+  },
+  "checkpoint": "checkpoints/junkie_v5_turbo_final/junkie_v4_chat_best.pt",
+  "model_meta": {
+    "architecture": "JunkieV2Transformer",
+    "preset": null,
+    "step": 300,
+    "nvfp4": false
+  },
+  "calm_jev_calibration": {
+    "target_agreement": 0.95,
+    "certified_agreement": 0.9538,
+    "calibrated_calm_threshold": 0.056,
+    "calibrated_delta_threshold": 0.7075,
+    "calibrated_surprise_threshold": 0.0549,
+    "calibrated_hybrid_threshold": 0.49,
+    "baseline_entropy": 0.4582,
+    "avg_loops_used": 1.938,
+    "ref_loops": 4,
+    "avg_loops_saved": 2.062,
+    "auroc_calm": 0.8374,
+    "auroc_jev": 0.6078,
+    "auroc_hybrid": 0.8088,
+    "num_tokens": 1314,
+    "weights": [
+      0.5,
+      0.25,
+      0.25
+    ]
+  },
+  "lm_eval": null,
+  "tasks": [
+    "arc_easy",
+    "arc_challenge",
+    "piqa",
+    "hellaswag",
+    "boolq",
+    "winogrande",
+    "mmlu"
+  ],
+  "modes": {
+    "loops_2": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3333,
+          "acc_norm": 0.2467
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.2067,
+          "acc_norm": 0.28
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5533,
+          "acc_norm": 0.5067
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.3067,
+          "acc_norm": 0.3133
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.3867,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.5267,
+          "acc_norm": 0.4933
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.1733,
+          "acc_norm": 0.2
+        }
+      },
+      "macro_acc": 0.3552,
+      "macro_acc_norm": 0.3838,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 1.0,
+        "cortex": 0.0
+      },
+      "avg_layers": 9.0,
+      "avg_loops": 2.0,
+      "theoretical_flop_savings_pct": 35.71,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 292.636
+    },
+    "loops_4": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3467,
+          "acc_norm": 0.2
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.2333,
+          "acc_norm": 0.2733
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5533,
+          "acc_norm": 0.5267
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.3133,
+          "acc_norm": 0.3267
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.3533,
+          "acc_norm": 0.6533
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.4933,
+          "acc_norm": 0.4867
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.1867,
+          "acc_norm": 0.2267
+        }
+      },
+      "macro_acc": 0.3543,
+      "macro_acc_norm": 0.3848,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 0.0,
+        "cortex": 1.0
+      },
+      "avg_layers": 14.0,
+      "avg_loops": 4.0,
+      "theoretical_flop_savings_pct": 0.0,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 431.398
+    },
+    "adaptive_calm": {
+      "by_task": {
+        "arc_easy": {
+          "samples": 150,
+          "acc": 0.3267,
+          "acc_norm": 0.22
+        },
+        "arc_challenge": {
+          "samples": 150,
+          "acc": 0.22,
+          "acc_norm": 0.28
+        },
+        "piqa": {
+          "samples": 150,
+          "acc": 0.5467,
+          "acc_norm": 0.52
+        },
+        "hellaswag": {
+          "samples": 150,
+          "acc": 0.3133,
+          "acc_norm": 0.3067
+        },
+        "boolq": {
+          "samples": 150,
+          "acc": 0.4,
+          "acc_norm": 0.6467
+        },
+        "winogrande": {
+          "samples": 150,
+          "acc": 0.54,
+          "acc_norm": 0.4867
+        },
+        "mmlu": {
+          "samples": 150,
+          "acc": 0.1733,
+          "acc_norm": 0.22
+        }
+      },
+      "macro_acc": 0.36,
+      "macro_acc_norm": 0.3829,
+      "exit_fraction": {
+        "reflex": 0.0,
+        "limbic": 1.0,
+        "cortex": 0.0
+      },
+      "avg_layers": 9.0,
+      "avg_loops": 1.771,
+      "theoretical_flop_savings_pct": 35.71,
+      "mean_effective_tau": 0.2,
+      "mean_reflex_entropy": null,
+      "elapsed_s": 307.3
+    }
+  },
+  "calm_tau": 0.2,
+  "calm_entropy_beta": 0.25,
+  "calm_calib_entropy": 3.5,
+  "memory_enabled": true,
+  "nvme_rag_enabled": true
+}
