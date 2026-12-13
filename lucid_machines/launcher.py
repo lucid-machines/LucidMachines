@@ -11,6 +11,8 @@ from lucid_machines.cli_ui import COMMAND_GROUPS, _color, render_help_overview
 
 _COMMANDS = {
     "open": "Switch project folder and resolve its checkpoint",
+    "send": "Send the held draft to the selected model",
+    "discard": "Forget the held draft",
     "model": "Select an Ollama, hosted or local model",
     "resume": "Continue a conversation by ID",
     "sessions": "Find saved conversations",
@@ -25,10 +27,14 @@ for group in COMMAND_GROUPS.values():
 
 
 def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", context=None):
+    show_cover = bool(context)
+
     def plain():
-        if context:
+        nonlocal show_cover
+        if show_cover:
             folder, target = context()
             print(f"KCX  /  {folder}  /  {target or 'No checkpoint. Use /open or /scan.'}")
+            show_cover = False
         return input(fallback)
 
     if not _color():
@@ -62,7 +68,7 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", conte
     )
     def message():
         prefix = []
-        if context and not session.app.is_done:
+        if show_cover and not session.app.is_done:
             from lucid_machines.terminal_cover import cover
 
             size = session.app.output.get_size()
@@ -70,13 +76,30 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", conte
             prefix = cover(size.columns, size.rows, *context(), pos)
         return prefix + [("class:prompt", "  >  ")]
 
-    return lambda: session.prompt(message, placeholder=[("#8993a1", placeholder)])
+    def read():
+        nonlocal show_cover
+        line = session.prompt(message, placeholder=[("#8993a1", placeholder)])
+        if line.strip():
+            show_cover = False
+        return line
+
+    return read
 
 
 def launch() -> None:
+    original = Path.cwd()
+    try:
+        _run_launcher()
+    finally:
+        os.chdir(original)
+
+
+def _run_launcher() -> None:
     from lucid_machines.cli import resolve_default_checkpoint
 
     model = None
+    draft = None
+
     def project():
         try:
             return resolve_default_checkpoint().name
@@ -84,6 +107,15 @@ def launch() -> None:
             return None
 
     default = project()
+    # Windows Terminal normally starts in HOME. Only consider KCX's own
+    # source checkout there, never override a deliberately chosen project.
+    if not default and Path.cwd() == Path.home():
+        root = Path(__file__).resolve().parents[1]
+        if (root / "pyproject.toml").is_file() and (root / "triune_tokenizer.json").is_file():
+            os.chdir(root)
+            default = project()
+            if not default:
+                os.chdir(Path.home())
     read = command_reader(_COMMANDS, context=lambda: (str(Path.cwd()), model or default))
     while True:
         try:
@@ -95,36 +127,54 @@ def launch() -> None:
             head, _, args = line.partition(" ")
             name = head[1:] if line.startswith("/") else ""
             args = args.strip()
+            if name == "discard":
+                draft = None
+                print("No draft pending.")
+                continue
+            if name == "send" and not draft:
+                print("No draft pending. Type a message to start.")
+                continue
             if line == "/" or name == "help":
                 render_help_overview("kcx", args)
             elif name == "open":
                 if not args:
                     print("Use /open <project folder>. Current folder:", Path.cwd())
                     continue
-                os.chdir(Path(args.strip('"')).expanduser())
+                os.chdir(Path(args.strip('"\'')).expanduser())
                 default = project()
                 model = None
+                print("Workspace:", Path.cwd())
+                print("Model:", default or "No checkpoint. Use /scan or /model <name>.")
             elif name == "model":
                 if args:
                     model = None if args == "local" else args
+                    if not model:
+                        default = project()
                 print("Model:", model or default or "No checkpoint. Use /scan or /open.")
                 if not args:
                     print("Use /model ollama:tag, /model org/repo or /model local. Find models with /scan.")
             elif name == "resume" and not args:
                 print("Choose an ID below, then type /resume ID.")
                 subprocess.run([sys.executable, "-m", "lucid_machines", "sessions", "--limit", "5"])
-            elif not line.startswith("/") or name == "resume" or (name == "chat" and not args):
+            elif not line.startswith("/") or name in ("resume", "send") or (name == "chat" and not args):
+                if not name:
+                    draft = line
                 if not model and not default:
                     default = project()
                     if not default:
-                        print("Open your project with /open <folder> or run /scan then /model <name>.")
+                        print("No checkpoint in this folder. Use /open <folder> or /scan then /model <name>.")
+                        if draft:
+                            print("Message held locally. Use /send after choosing a model, or /discard.")
                         continue
                 from scripts.chat import main as chat
 
                 options = ["--model", model] if model else []
                 if name == "resume":
                     options += ["--resume", args]
-                chat(options, initial_prompt=None if name else line)
+                sending = not name or name == "send"
+                chat(options, initial_prompt=draft if sending else None)
+                if sending:
+                    draft = None
             elif name in _COMMANDS:
                 # Isolate subcommands that replace sys.argv or own the event loop.
                 parts = shlex.split(args, posix=os.name != "nt")
@@ -137,6 +187,8 @@ def launch() -> None:
             print()
             return
         except SystemExit:
+            if draft:
+                print("Draft retained. Use /send to retry or /discard.")
             continue
         except (ValueError, OSError, RuntimeError) as exc:
             print(f"KCX: {exc}")

@@ -74,7 +74,7 @@ def cover(width, height, folder, target, cursor):
         6: [(panel + _LABEL, "MODEL")],
         7: [(panel + _SIGNAL, fit(target or "No local checkpoint", size))],
     }
-    actions = ("/sessions", "/studio") if target else ("/open project", "/scan")
+    actions = ("/sessions", "/studio") if target else ("/open <folder>", "/scan")
     lines[9] = [(f"bold {_INK} bg:{_COPPER}", f" {actions[0]} "),
                 (panel, "  "), (f"bold {_INK} bg:{_SIGNAL}", f" {actions[1]} ")]
     if wide:

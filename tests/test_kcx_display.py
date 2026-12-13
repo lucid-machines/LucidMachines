@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +48,34 @@ def test_interactive_launcher_routes_once(monkeypatch, tmp_path):
         (["--model", "ollama:demo"], "hello"),
         (["--model", "ollama:demo", "--resume", "session-1"], None),
     ]
+
+
+@pytest.mark.parametrize("location", ["home", "project", "empty"])
+def test_home_discovery_and_draft(monkeypatch, tmp_path, location):
+    from lucid_machines import launcher
+    from scripts import chat
+
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "checkout"
+    (repo / "checkpoints").mkdir(parents=True)
+    for file in ("pyproject.toml", "triune_tokenizer.json", "checkpoints/latest.pt"):
+        (repo / file).touch()
+    monkeypatch.setattr(launcher, "__file__", str(repo / "lucid_machines/launcher.py"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    start = home if location == "home" else tmp_path
+    if location == "project":
+        (start / "checkpoints").mkdir()
+        (start / "checkpoints/best.pt").touch()
+    monkeypatch.chdir(start)
+    inputs = iter(["yo", "/model ollama:demo", "/send", "/send", "/exit"])
+    monkeypatch.setattr(launcher, "command_reader", lambda *a, **kw: lambda: next(inputs))
+    calls = []
+    monkeypatch.setattr(chat, "main", lambda options, initial_prompt: calls.append((Path.cwd(), options, initial_prompt)))
+    launcher.launch()
+    assert calls == [(repo if location == "home" else start,
+                      ["--model", "ollama:demo"] if location == "empty" else [], "yo")]
+    assert Path.cwd() == start
 
 
 @pytest.mark.parametrize("width,height", [(32, 12), (79, 24), (80, 24), (120, 30)])

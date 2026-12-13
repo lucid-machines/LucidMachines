@@ -122,6 +122,8 @@ kcx
 # Type / to browse, /open PATH to switch projects, /scan to find models,
 # /model ollama:tag to select one (or /model local for the project checkpoint),
 # /sessions to find conversations or /resume ID to continue with the selected model.
+# From home, KCX can discover the source checkout's checkpoint. Without a model,
+# the last unsent message stays in memory: /send to retry or /discard to forget.
 # Plain text starts chat. /exit returns to the launcher, then /exit leaves KCX.
 # Explicit subcommands keep their own model flags.
 kcx --help
