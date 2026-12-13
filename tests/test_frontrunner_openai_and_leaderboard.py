@@ -163,6 +163,57 @@ class TestFrontRunnerOpenAIAndLeaderboard(unittest.TestCase):
         self.assertTrue(all(not p.requires_grad for p in model.loop_core[0].ffn.experts[2].parameters()))
         self.assertTrue(all(p.requires_grad for p in model.loop_core[0].ffn.experts[3].parameters()))
 
+    def test_dense_core_only_routed_scale_and_state_preservation(self) -> None:
+        import torch
+        from evolve_junkie_v2 import _export_standard_state_dict
+
+        from lucid_machines.optim.centroid import CentroidSteerOptimizer
+
+        model = JunkieV2Transformer(_tiny_cfg()).eval()
+        orig_keys = set(model.state_dict().keys())
+        x = torch.randint(0, 256, (2, 10), dtype=torch.long)
+        y = torch.randint(0, 256, (2, 10), dtype=torch.long)
+
+        with torch.no_grad():
+            model.set_routed_expert_scale(0.0)
+            out_scale0 = model(x, num_loops=2, return_dict=True).logits
+            model.set_routed_expert_scale(1.0)
+            model.set_dense_core_only(True)
+            out_dense = model(x, num_loops=2, return_dict=True).logits
+            self.assertTrue(torch.allclose(out_scale0, out_dense, atol=1e-6))
+
+            model.set_dense_core_only(False)
+            out_full = model(x, num_loops=2, return_dict=True).logits
+            model.set_routed_expert_scale(0.5)
+            out_half = model(x, num_loops=2, return_dict=True).logits
+            self.assertFalse(torch.allclose(out_half, out_dense, atol=1e-5))
+            self.assertFalse(torch.allclose(out_half, out_full, atol=1e-5))
+
+        gpu_p, cpu_p = model.move_dense_core_to_device(torch.device("cpu"))
+        self.assertGreater(gpu_p, 0)
+        self.assertGreater(cpu_p, 0)
+        for p in model.loop_core[0].ffn.experts.parameters():
+            self.assertFalse(p.requires_grad)
+        model.token_embed.weight.requires_grad_(True)
+        model.final_head.weight.requires_grad_(True)
+
+        model.train()
+        opt = CentroidSteerOptimizer(
+            model,
+            lr=1e-3,
+            rank=16,
+            use_muon=True,
+            use_triangular_core=True,
+            use_8bit_base=False,
+        )
+        out_tr = model(x, targets=y, num_loops=2, return_dict=True, use_chunked_ce=True)
+        out_tr.lm_loss.backward()
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+
+        exported = _export_standard_state_dict(model)
+        self.assertEqual(set(exported.keys()), orig_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

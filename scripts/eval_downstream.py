@@ -1419,6 +1419,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--nvfp4", action="store_true", help="Pack loaded weights into 4-bit NVFP4Linear for low-VRAM evaluation")
+    p.add_argument("--dense_core_only", action="store_true", help="Park routed experts on CPU and evaluate dense shared core on GPU")
+    p.add_argument("--routed_expert_scale", type=float, default=1.0, help="Scale routed MoE experts relative to shared dense core")
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
     p.add_argument("--cartridge_bank", type=Path, default=None, help="Optional topic-clustered DeltaNetCartridgeBank directory")
     p.add_argument("--memory_alpha", type=float, default=0.12)
@@ -1538,7 +1540,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             )
             del ckpt_obj
             gc.collect()
-            if args.nvfp4:
+            if args.dense_core_only:
+                model.move_dense_core_to_device(device)
+            elif args.nvfp4:
                 model = _pack_model_nvfp4_chunked(model, device, hadamard=True)
             else:
                 model = model.to(device)
@@ -1579,6 +1583,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     if isinstance(model, JunkieV2Transformer):
         if bool(args.unitary_loops):
             model.config.unitary_loop_evolution = True
+        if float(args.routed_expert_scale) != 1.0:
+            model.set_routed_expert_scale(float(args.routed_expert_scale))
         calib_path = Path(args.calm_calib_json) if args.calm_calib_json is not None else None
         if calib_path is not None and calib_path.is_file():
             raw_cal = json.loads(calib_path.read_text(encoding="utf-8"))

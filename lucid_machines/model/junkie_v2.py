@@ -1103,6 +1103,87 @@ class JunkieV2Transformer(nn.Module):
         for p in self.ema_target.parameters():
             p.requires_grad_(False)
 
+    def set_dense_core_only(self, enabled: bool = True) -> int:
+        """Toggle dense shared-expert-only execution across all loop_core MoE blocks."""
+        updated = 0
+        for blk in self.loop_core:
+            ffn = getattr(blk, "ffn", None)
+            if isinstance(ffn, MoE_FFN):
+                ffn.dense_core_only = bool(enabled)
+                updated += 1
+        return updated
+
+    def set_routed_expert_scale(self, scale: float = 1.0) -> int:
+        """Scale routed MoE residual contribution relative to the shared dense core."""
+        updated = 0
+        for blk in self.loop_core:
+            ffn = getattr(blk, "ffn", None)
+            if isinstance(ffn, MoE_FFN):
+                ffn.routed_expert_scale = float(scale)
+                updated += 1
+        return updated
+
+    def move_dense_core_to_device(self, device: torch.device | str) -> tuple[int, int]:
+        """Park routed MoE experts/routers on CPU (frozen) and move the active dense core to `device`."""
+        target = torch.device(device)
+        tied = (
+            hasattr(self, "token_embed")
+            and hasattr(self, "final_head")
+            and self.token_embed.weight.data_ptr() == self.final_head.weight.data_ptr()
+        )
+        parked_ptrs: set[int] = set()
+        for blk in self.loop_core:
+            ffn = getattr(blk, "ffn", None)
+            if isinstance(ffn, MoE_FFN):
+                ffn.dense_core_only = True
+                to_park: list[nn.Module] = [ffn.experts, ffn.router]
+                if getattr(ffn, "loop_router_proj", None) is not None:
+                    to_park.append(ffn.loop_router_proj)
+                for sub in to_park:
+                    sub.to("cpu")
+                    for p in sub.parameters():
+                        p.requires_grad_(False)
+                        parked_ptrs.add(id(p))
+
+        for name, mod in self.named_children():
+            if name == "loop_core":
+                continue
+            mod.to(target)
+
+        for blk in self.loop_core:
+            for child_name, child_mod in blk.named_children():
+                if child_name == "ffn" and isinstance(child_mod, MoE_FFN):
+                    if getattr(child_mod, "shared", None) is not None:
+                        child_mod.shared.to(target)
+                else:
+                    child_mod.to(target)
+
+        for p_name, p_val in self._parameters.items():
+            if p_val is not None:
+                self._parameters[p_name].data = p_val.data.to(target)
+        for b_name, b_val in self._buffers.items():
+            if b_val is not None:
+                self._buffers[b_name] = b_val.to(target)
+
+        if tied and hasattr(self, "token_embed") and hasattr(self, "final_head"):
+            self.final_head.weight = self.token_embed.weight
+
+        seen_gpu: set[int] = set()
+        seen_cpu: set[int] = set()
+        gpu_params = 0
+        cpu_params = 0
+        for p in self.parameters():
+            pid = id(p)
+            if pid in parked_ptrs:
+                if pid not in seen_cpu:
+                    seen_cpu.add(pid)
+                    cpu_params += int(p.numel())
+            else:
+                if pid not in seen_gpu:
+                    seen_gpu.add(pid)
+                    gpu_params += int(p.numel())
+        return gpu_params, cpu_params
+
     @torch.no_grad()
     def snapshot_plastic_weights(self) -> list[torch.Tensor]:
         return [p.detach().clone() for p in self.plastic_parameters()]

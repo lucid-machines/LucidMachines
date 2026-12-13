@@ -424,6 +424,7 @@ def main() -> None:
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max_trainable_plastic_experts", type=int, default=8, help="Cap trainable plastic experts per loop layer (-1 = all)")
     parser.add_argument("--unfreeze_all_experts", action="store_true", help="Unfreeze all logic+plastic experts in BF16 (skip NVFP4 packing)")
+    parser.add_argument("--dense_core_only", action="store_true", help="Park routed MoE experts on CPU and train only the 275M dense looped core + embeddings on GPU")
     parser.add_argument("--trainable_expert_slice", type=str, default="", help="Optional lo:hi range of experts to keep BF16-trainable while packing others")
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True, help="Freeze tied token_embed/final_head during Stage 9 healing")
     parser.add_argument("--centroid_rank", type=int, default=64, help="Subspace rank for CentroidSteerOptimizer expert buffers")
@@ -470,33 +471,47 @@ def main() -> None:
     load_dtype = torch.bfloat16 if (device.type == "cuda" and caps.bf16_supported) else torch.float32
     expert_slice = _parse_expert_slice(args.trainable_expert_slice)
     unfreeze_all = bool(args.unfreeze_all_experts)
-    pack_nvfp4 = bool(args.nvfp4_frozen_logic_experts) and not unfreeze_all
+    dense_core = bool(args.dense_core_only)
+    pack_nvfp4 = bool(args.nvfp4_frozen_logic_experts) and (not unfreeze_all) and (not dense_core)
     model = build_junkie_v2_from_checkpoint(
         ckpt,
-        device=(torch.device("cpu") if pack_nvfp4 else device),
+        device=(torch.device("cpu") if (pack_nvfp4 or dense_core) else device),
         dtype=load_dtype,
         low_cpu_mem=True,
     )
     del ckpt
     gc.collect()
 
-    if pack_nvfp4 and device.type == "cuda":
-        packed_exps, frozen_exp_params = _pack_frozen_experts_nvfp4(
+    if dense_core:
+        gpu_p, cpu_p = model.move_dense_core_to_device(device)
+        if args.freeze_embeddings:
+            model.token_embed.weight.requires_grad_(False)
+            model.final_head.weight.requires_grad_(False)
+        else:
+            model.token_embed.weight.requires_grad_(True)
+            model.final_head.weight.requires_grad_(True)
+        print(
+            f"[DenseCore Turbo] gpu_params={gpu_p / 1e6:.1f}M cpu_parked_experts={cpu_p / 1e6:.1f}M",
+            flush=True,
+        )
+    else:
+        if pack_nvfp4 and device.type == "cuda":
+            packed_exps, frozen_exp_params = _pack_frozen_experts_nvfp4(
+                model,
+                device,
+                max_trainable_plastic=int(args.max_trainable_plastic_experts),
+                unfreeze_all_experts=unfreeze_all,
+                trainable_expert_range=expert_slice,
+            )
+            print(f"[NVFP4 Pack] packed={packed_exps} frozen experts ({frozen_exp_params / 1e6:.1f}M params)", flush=True)
+        model = model.to(device)
+        _configure_trainable_params(
             model,
-            device,
-            max_trainable_plastic=int(args.max_trainable_plastic_experts),
+            max_plastic_experts=int(args.max_trainable_plastic_experts),
+            freeze_embeddings=bool(args.freeze_embeddings),
             unfreeze_all_experts=unfreeze_all,
             trainable_expert_range=expert_slice,
         )
-        print(f"[NVFP4 Pack] packed={packed_exps} frozen experts ({frozen_exp_params / 1e6:.1f}M params)", flush=True)
-    model = model.to(device)
-    _configure_trainable_params(
-        model,
-        max_plastic_experts=int(args.max_trainable_plastic_experts),
-        freeze_embeddings=bool(args.freeze_embeddings),
-        unfreeze_all_experts=unfreeze_all,
-        trainable_expert_range=expert_slice,
-    )
     if device.type == "cuda":
         torch.cuda.empty_cache()
     if hasattr(model, "enable_gradient_checkpointing"):
@@ -619,7 +634,7 @@ def main() -> None:
     def _save_best(cur_alpha: float, val_l: float, grpo_n: int = 0) -> None:
         prev_alpha = float(model.config.coda_sdpa_alpha)
         model.set_coda_sdpa_alpha(cur_alpha)
-        clean_sd = _export_standard_state_dict(model) if args.nvfp4_frozen_logic_experts else model.state_dict()
+        clean_sd = _export_standard_state_dict(model) if (pack_nvfp4 or dense_core) else model.state_dict()
         _atomic_torch_save(
             {
                 "model_state_dict": clean_sd,
@@ -740,6 +755,8 @@ def main() -> None:
         if step <= 3 or step % 10 == 0 or step == args.heal_steps:
             vram_mb = (torch.cuda.max_memory_allocated() / 1e6) if device.type == "cuda" else 0.0
             elapsed_s = time.time() - t0
+            tok_done = int(step) * int(args.batch_size) * max(1, int(args.grad_accum)) * int(args.seq_len)
+            tok_per_s = float(tok_done) / max(1e-3, elapsed_s)
             gate_scale = (
                 round(float(torch.tanh(model.engram_gate.out_scale).item()), 4)
                 if model.engram_gate is not None
@@ -756,6 +773,7 @@ def main() -> None:
                 "coda_sdpa_alpha": round(cur_alpha, 3),
                 "engram_gate_scale": gate_scale,
                 "lr": round(cur_lr, 7),
+                "tok_per_s": round(tok_per_s, 1),
                 "peak_vram_mb": round(vram_mb, 1),
                 "elapsed_s": round(elapsed_s, 1),
             }
@@ -764,7 +782,7 @@ def main() -> None:
             gate_str = f" mem_gate={gate_scale:+.4f}" if gate_scale is not None else ""
             print(
                 f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} "
-                f"coda_alpha={cur_alpha:.3f}{gate_str} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
+                f"tok/s={tok_per_s:.0f} coda_alpha={cur_alpha:.3f}{gate_str} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
                 flush=True,
             )
 

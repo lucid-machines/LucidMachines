@@ -331,6 +331,8 @@ class MoE_FFN(nn.Module):
         self.num_logic_experts = int(num_experts) - self.num_plastic_experts
         self.factored_plastic_routing = bool(factored_plastic_routing)
         self.loop_step_conditioning = bool(loop_step_conditioning)
+        self.dense_core_only: bool = False
+        self.routed_expert_scale: float = 1.0
 
         Linear = FP8Linear if use_fp8 else (FP4Linear if use_fp4 else nn.Linear)
         hidden_dim = dim * EXPERT_HIDDEN_MULTIPLIER
@@ -954,6 +956,9 @@ class MoE_FFN(nn.Module):
         surprise_bonus: float = 0.0,
     ) -> torch.Tensor:
         """True Top-k sparse scatter-gather forward pass grouped by selected expert."""
+        r_scale = float(getattr(self, "routed_expert_scale", 1.0))
+        if (getattr(self, "dense_core_only", False) or r_scale <= 0.0) and self.shared_expert and self.shared is not None:
+            return (self.shared_scale * self.shared(x)).to(x.dtype)
         B, T, D = x.shape
         flat_x = x.reshape(-1, D)
         N_tok = flat_x.size(0)
@@ -962,6 +967,8 @@ class MoE_FFN(nn.Module):
         )
         gate_weights = F.softmax(logits, dim=-1)
         top_idx, weights = self._select_top_k(logits + self.expert_bias, gate_weights)
+        if r_scale != 1.0:
+            weights = weights * r_scale
 
         is_seq_experts = all(isinstance(e, nn.Sequential) for e in self.experts)
         if (
@@ -1090,6 +1097,9 @@ class MoE_FFN(nn.Module):
         surprise_bonus: float = 0.0,
     ):
         """If update_stats=False, skip bias/centroid updates (used during label generation)."""
+        r_scale = float(getattr(self, "routed_expert_scale", 1.0))
+        if (getattr(self, "dense_core_only", False) or r_scale <= 0.0) and self.shared_expert and self.shared is not None:
+            return (self.shared_scale * self.shared(x)).to(x.dtype)
         is_capturing = bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
         if (
             not self.training
@@ -1118,6 +1128,8 @@ class MoE_FFN(nn.Module):
         top_idx, selected_vals = self._select_top_k(biased_logits, gate_weights)
         flat_idx = top_idx.reshape(N_tok, self.top_k)
         flat_vals = selected_vals.reshape(N_tok, self.top_k)
+        if r_scale != 1.0:
+            flat_vals = flat_vals * r_scale
 
         def _get_submod_weight_bias(submod):
             if hasattr(submod, "original_layer"):

@@ -297,6 +297,7 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "max_trainable_plastic_experts",
         "freeze_embeddings",
         "nvfp4_frozen_logic_experts",
+        "dense_core_only",
         "use_8bit_base",
         "centroid_rank",
         "grad_ckpt_mode",
@@ -534,6 +535,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--max_trainable_plastic_experts", type=int, default=8)
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--dense_core_only", action="store_true", help="Park routed experts on CPU and train 275M dense core on GPU")
     parser.add_argument("--use_8bit_base", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--centroid_rank", type=int, default=64)
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
@@ -614,9 +616,11 @@ def main() -> dict[str, Any]:
             ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         except Exception:
             ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    dense_core = bool(args.dense_core_only)
+    pack_nvfp4 = bool(args.nvfp4_frozen_logic_experts) and (device.type == "cuda") and (not dense_core)
     model = build_junkie_v2_from_checkpoint(
         ckpt,
-        device=(torch.device("cpu") if (args.nvfp4_frozen_logic_experts and device.type == "cuda") else device),
+        device=(torch.device("cpu") if (pack_nvfp4 or dense_core) else device),
         dtype=load_dtype,
         low_cpu_mem=True,
     )
@@ -626,10 +630,14 @@ def main() -> dict[str, Any]:
         resume_ckpt.pop("model_state_dict", None)
     if warm_start_ckpt is not None:
         warm_start_ckpt.pop("model_state_dict", None)
-    if args.nvfp4_frozen_logic_experts and device.type == "cuda":
-        packed, f_params = _pack_frozen_experts_nvfp4(model, device, max_trainable_plastic=int(args.max_trainable_plastic_experts))
-        print(f"[NVFP4 Pack] packed={packed} frozen experts ({f_params / 1e6:.1f}M params)", flush=True)
-    model = model.to(device)
+    if dense_core:
+        gpu_p, cpu_p = model.move_dense_core_to_device(device)
+        print(f"[DenseCore Turbo SFT] gpu_params={gpu_p / 1e6:.1f}M cpu_parked_experts={cpu_p / 1e6:.1f}M", flush=True)
+    else:
+        if pack_nvfp4:
+            packed, f_params = _pack_frozen_experts_nvfp4(model, device, max_trainable_plastic=int(args.max_trainable_plastic_experts))
+            print(f"[NVFP4 Pack] packed={packed} frozen experts ({f_params / 1e6:.1f}M params)", flush=True)
+        model = model.to(device)
     if hasattr(model, "enable_gradient_checkpointing"):
         model.enable_gradient_checkpointing(
             str(args.grad_ckpt_mode).lower() != "none",
@@ -708,11 +716,19 @@ def main() -> dict[str, Any]:
         engram_mem.suffix_memory = None
         print("[ChatSFT] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
-    _configure_trainable_params(
-        model,
-        max_plastic_experts=int(args.max_trainable_plastic_experts),
-        freeze_embeddings=bool(args.freeze_embeddings),
-    )
+    if dense_core:
+        if args.freeze_embeddings:
+            model.token_embed.weight.requires_grad_(False)
+            model.final_head.weight.requires_grad_(False)
+        else:
+            model.token_embed.weight.requires_grad_(True)
+            model.final_head.weight.requires_grad_(True)
+    else:
+        _configure_trainable_params(
+            model,
+            max_plastic_experts=int(args.max_trainable_plastic_experts),
+            freeze_embeddings=bool(args.freeze_embeddings),
+        )
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = CentroidSteerOptimizer(
         model,
