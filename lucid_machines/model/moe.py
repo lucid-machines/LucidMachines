@@ -7,6 +7,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lucid_machines.kernels.fast_nvfp4 import (
+    NVFP4Linear,
+    fwht_16,
+    nvfp4_dequantize_3d,
+    nvfp4_dequantize_into,
+)
 from lucid_machines.kernels.fast_swiglu import FastGELU, fast_swiglu
 from lucid_machines.ops.centroid_steer import batched_qr
 
@@ -258,6 +264,124 @@ class _GroupedLinearFn(torch.autograd.Function):
         return gx, gw, None, None
 
 
+def _assemble_nvfp4_grouped_weights(
+    packed_fp4: torch.Tensor,
+    scale_fp4: torch.Tensor,
+    w_bf16: torch.Tensor | None,
+    target_dtype: torch.dtype,
+    hadamard: bool,
+) -> torch.Tensor:
+    """Dequantize stacked 3D NVFP4 expert weights and optionally append BF16 plastic expert weights."""
+    e_fp4 = int(packed_fp4.size(0))
+    n_out = int(packed_fp4.size(1))
+    k_in = int(packed_fp4.size(2)) * 2
+    if w_bf16 is None:
+        return nvfp4_dequantize_3d(packed_fp4, scale_fp4, dtype=target_dtype)
+    e_total = e_fp4 + int(w_bf16.size(0))
+    w_full = torch.empty((e_total, n_out, k_in), device=packed_fp4.device, dtype=target_dtype)
+    nvfp4_dequantize_into(packed_fp4, scale_fp4, w_full[:e_fp4])
+    if hadamard:
+        w_full[:e_fp4] = fwht_16(w_full[:e_fp4])
+    w_full[e_fp4:].copy_(w_bf16.to(dtype=target_dtype))
+    return w_full
+
+
+def _grouped_gemm_fallback(
+    x_2d: torch.Tensor,
+    weight_3d: torch.Tensor,
+    offs: torch.Tensor,
+    *,
+    transpose_w: bool,
+) -> torch.Tensor:
+    """CPU/FP32 reference fallback for grouped GEMM when ``torch._grouped_mm`` is unavailable."""
+    n_out = int(weight_3d.size(1)) if transpose_w else int(weight_3d.size(2))
+    out = torch.zeros((x_2d.size(0), n_out), device=x_2d.device, dtype=x_2d.dtype)
+    starts = offs.tolist()
+    prev = 0
+    for e_i, end in enumerate(starts):
+        if end > prev:
+            w_e = weight_3d[e_i].t() if transpose_w else weight_3d[e_i]
+            out[prev:end] = torch.mm(x_2d[prev:end], w_e)
+        prev = end
+    return out
+
+
+class _NVFP4GroupedLinearFn(torch.autograd.Function):
+    """Autograd-safe batched grouped GEMM over transient dequantized NVFP4 prefix + optional BF16 suffix."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_2d: torch.Tensor,
+        packed_fp4: torch.Tensor,
+        scale_fp4: torch.Tensor,
+        w_bf16: torch.Tensor | None,
+        offs: torch.Tensor,
+        drop_mask_col: torch.Tensor | None,
+        hadamard: bool,
+        use_grouped_mm: bool,
+    ) -> torch.Tensor:
+        rotate_x = bool(hadamard and w_bf16 is None)
+        x_in = fwht_16(x_2d) if rotate_x else x_2d
+        x_c = x_in if x_in.is_contiguous() else x_in.contiguous()
+        w_full = _assemble_nvfp4_grouped_weights(packed_fp4, scale_fp4, w_bf16, x_c.dtype, bool(hadamard))
+        if use_grouped_mm:
+            out = torch._grouped_mm(x_c, w_full.transpose(1, 2), offs=offs)
+        else:
+            out = _grouped_gemm_fallback(x_c, w_full, offs, transpose_w=True)
+        del w_full
+        if drop_mask_col is not None:
+            out.masked_fill_(drop_mask_col, 0.0)
+        x_save = x_c if (w_bf16 is not None and w_bf16.requires_grad) else None
+        ctx.save_for_backward(x_save, packed_fp4, scale_fp4, w_bf16, offs, drop_mask_col)
+        ctx.hadamard = bool(hadamard)
+        ctx.use_grouped_mm = bool(use_grouped_mm)
+        ctx.e_fp4 = int(packed_fp4.size(0))
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_save, packed_fp4, scale_fp4, w_bf16, offs, drop_mask_col = ctx.saved_tensors
+        go = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+        if drop_mask_col is not None:
+            if go is grad_out:
+                go = go.clone()
+            go.masked_fill_(drop_mask_col, 0.0)
+
+        gx = None
+        if ctx.needs_input_grad[0]:
+            w_full = _assemble_nvfp4_grouped_weights(packed_fp4, scale_fp4, w_bf16, go.dtype, ctx.hadamard)
+            if ctx.use_grouped_mm:
+                gx = torch._grouped_mm(go, w_full, offs=offs)
+            else:
+                gx = _grouped_gemm_fallback(go, w_full, offs, transpose_w=False)
+            del w_full
+            if ctx.hadamard and w_bf16 is None:
+                gx = fwht_16(gx)
+            if drop_mask_col is not None:
+                gx.masked_fill_(drop_mask_col, 0.0)
+
+        gw_bf16 = None
+        if w_bf16 is not None and ctx.needs_input_grad[3] and x_save is not None:
+            if ctx.use_grouped_mm:
+                gw_all = torch._grouped_mm(go.transpose(0, 1), x_save, offs=offs)
+                gw_bf16 = gw_all[ctx.e_fp4 :].to(dtype=w_bf16.dtype).contiguous()
+                del gw_all
+            else:
+                starts = offs.tolist()
+                grads = []
+                for e_i in range(ctx.e_fp4, ctx.e_fp4 + int(w_bf16.size(0))):
+                    prev = starts[e_i - 1] if e_i > 0 else 0
+                    end = starts[e_i]
+                    if end > prev:
+                        grads.append(torch.mm(go[prev:end].t(), x_save[prev:end]))
+                    else:
+                        grads.append(torch.zeros_like(w_bf16[0], dtype=go.dtype))
+                gw_bf16 = torch.stack(grads, dim=0).to(dtype=w_bf16.dtype).contiguous()
+
+        return gx, None, None, gw_bf16, None, None, None, None
+
+
 @dataclass
 class RoutingResult:
     """Unified routing statistics and assignment tensor container."""
@@ -424,7 +548,7 @@ class MoE_FFN(nn.Module):
             and all(w.data_ptr() == buf.data_ptr() + i * step_bytes for i, w in enumerate(w_list))
         )
         if not packed_ok:
-            with torch.no_grad():
+            with torch.inference_mode(False), torch.no_grad():
                 buf = torch.empty(target_shape, device=w0.device, dtype=w0.dtype)
                 for i, w in enumerate(w_list):
                     buf[i].copy_(w.data)
@@ -683,14 +807,36 @@ class MoE_FFN(nn.Module):
         return diag
 
     def _invalidate_packed_caches(self) -> None:
-        """Detach packed BMM buffers before mutating expert ModuleList topology."""
+        """Detach packed BMM and NVFP4 buffers before mutating expert ModuleList topology."""
         for exp in self.experts:
             for p in exp.parameters():
                 was_req = p.requires_grad
                 p.data = p.data.detach().clone()
                 p.requires_grad_(was_req)
-        self._w1_packed_storage = None
-        self._w2_packed_storage = None
+            for mod in exp.modules():
+                if isinstance(mod, NVFP4Linear):
+                    mod.packed_weight = mod.packed_weight.detach().clone()
+                    mod.scale = mod.scale.detach().clone()
+        for attr in (
+            "_w1_packed_storage",
+            "_w2_packed_storage",
+            "_wg_packed_storage",
+            "_wu_packed_storage",
+            "_wd_packed_storage",
+            "_wg_suffix_packed",
+            "_wu_suffix_packed",
+            "_wd_suffix_packed",
+            "_nograd_weight_stack_cache",
+            "_nograd_swiglu_stack_cache",
+            "_nvfp4_gate_proj_packed_storage",
+            "_nvfp4_gate_proj_scale_storage",
+            "_nvfp4_up_proj_packed_storage",
+            "_nvfp4_up_proj_scale_storage",
+            "_nvfp4_down_proj_packed_storage",
+            "_nvfp4_down_proj_scale_storage",
+        ):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
         self._oja_probe_cache = {}
         self._recorded_centroids_snapshot = None
         self._recorded_hidden_snapshot = None
@@ -1004,6 +1150,273 @@ class MoE_FFN(nn.Module):
             return False, False, False, False
         return True, all_bg, all_bu, all_bd
 
+    def _check_swiglu_nvfp4_batchable(self) -> tuple[bool, int, bool, bool, bool, bool, bool, bool]:
+        """Return ``(ok, e_fp4, all_bg, all_bu, all_bd, had_g, had_u, had_d)`` for NVFP4 prefix + optional BF16 suffix."""
+        if not self.experts or not all(isinstance(e, SwiGLUFFN) for e in self.experts) or self.use_fp4:
+            return False, 0, False, False, False, False, False, False
+        if any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules()):
+            return False, 0, False, False, False, False, False, False
+
+        e_fp4 = 0
+        seen_bf16 = False
+        had_g: bool | None = None
+        had_u: bool | None = None
+        had_d: bool | None = None
+        for e in self.experts:
+            if (
+                self._has_lora_adapter(e.gate_proj)
+                or self._has_lora_adapter(e.up_proj)
+                or self._has_lora_adapter(e.down_proj)
+            ):
+                return False, 0, False, False, False, False, False, False
+            is_nv = (
+                isinstance(e.gate_proj, NVFP4Linear)
+                and isinstance(e.up_proj, NVFP4Linear)
+                and isinstance(e.down_proj, NVFP4Linear)
+            )
+            if is_nv:
+                if seen_bf16:
+                    return False, 0, False, False, False, False, False, False
+                hg = bool(e.gate_proj.hadamard)
+                hu = bool(e.up_proj.hadamard)
+                hd = bool(e.down_proj.hadamard)
+                if had_g is None:
+                    had_g, had_u, had_d = hg, hu, hd
+                elif had_g != hg or had_u != hu or had_d != hd:
+                    return False, 0, False, False, False, False, False, False
+                e_fp4 += 1
+            elif (
+                isinstance(e.gate_proj, nn.Linear)
+                and isinstance(e.up_proj, nn.Linear)
+                and isinstance(e.down_proj, nn.Linear)
+                and self._submod_weight_bias(e.gate_proj)[0] is not None
+                and self._submod_weight_bias(e.up_proj)[0] is not None
+                and self._submod_weight_bias(e.down_proj)[0] is not None
+            ):
+                seen_bf16 = True
+            else:
+                return False, 0, False, False, False, False, False, False
+
+        if e_fp4 == 0:
+            return False, 0, False, False, False, False, False, False
+
+        any_bg = any(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
+        all_bg = all(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
+        any_bu = any(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
+        all_bu = all(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
+        any_bd = any(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
+        all_bd = all(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
+        if (any_bg != all_bg) or (any_bu != all_bu) or (any_bd != all_bd):
+            return False, 0, False, False, False, False, False, False
+        return True, e_fp4, all_bg, all_bu, all_bd, bool(had_g), bool(had_u), bool(had_d)
+
+    def _get_nvfp4_packed_3d(self, proj_name: str, e_fp4: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Consolidate NVFP4 prefix ``packed_weight`` and ``scale`` into zero-copy 3D views."""
+        p_list = [getattr(self.experts[i], proj_name).packed_weight for i in range(e_fp4)]
+        s_list = [getattr(self.experts[i], proj_name).scale for i in range(e_fp4)]
+        p0, s0 = p_list[0], s_list[0]
+        p_cache_attr = f"_nvfp4_{proj_name}_packed_storage"
+        s_cache_attr = f"_nvfp4_{proj_name}_scale_storage"
+        buf_p = getattr(self, p_cache_attr, None)
+        buf_s = getattr(self, s_cache_attr, None)
+        target_p_shape = (e_fp4, *p0.shape)
+        target_s_shape = (e_fp4, *s0.shape)
+        step_p = p0.numel() * p0.element_size()
+        step_s = s0.numel() * s0.element_size()
+        packed_ok = (
+            buf_p is not None
+            and buf_s is not None
+            and buf_p.shape == target_p_shape
+            and buf_s.shape == target_s_shape
+            and buf_p.device == p0.device
+            and buf_s.device == s0.device
+            and buf_p.dtype == p0.dtype
+            and buf_s.dtype == s0.dtype
+            and buf_p.is_contiguous()
+            and buf_s.is_contiguous()
+            and step_p > 0
+            and step_s > 0
+            and all(p.data_ptr() == buf_p.data_ptr() + i * step_p for i, p in enumerate(p_list))
+            and all(s.data_ptr() == buf_s.data_ptr() + i * step_s for i, s in enumerate(s_list))
+        )
+        if not packed_ok:
+            with torch.no_grad():
+                buf_p = torch.empty(target_p_shape, device=p0.device, dtype=p0.dtype)
+                buf_s = torch.empty(target_s_shape, device=s0.device, dtype=s0.dtype)
+                for i in range(e_fp4):
+                    buf_p[i].copy_(p_list[i])
+                    buf_s[i].copy_(s_list[i])
+                    mod = getattr(self.experts[i], proj_name)
+                    mod.packed_weight = buf_p[i]
+                    mod.scale = buf_s[i]
+                setattr(self, p_cache_attr, buf_p)
+                setattr(self, s_cache_attr, buf_s)
+        return buf_p, buf_s
+
+    def _run_swiglu_nvfp4_grouped(
+        self,
+        flat_x: torch.Tensor,
+        flat_idx: torch.Tensor,
+        flat_vals: torch.Tensor,
+        *,
+        e_fp4: int,
+        all_bg: bool,
+        all_bu: bool,
+        all_bd: bool,
+        had_g: bool,
+        had_u: bool,
+        had_d: bool,
+        capacity: int | None,
+        need_stats: bool,
+        need_subspace: bool,
+        batch_in_oja: torch.Tensor | None,
+        batch_hid_oja: torch.Tensor | None,
+        batch_hid_sum: torch.Tensor | None,
+        Q_in_cur: torch.Tensor | None,
+        Q_hid_cur: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Run single-pass merged-top_k grouped SwiGLU MoE over NVFP4 logic + optional BF16 plastic experts."""
+        N_tok, D = flat_x.shape
+        pg, sg = self._get_nvfp4_packed_3d("gate_proj", e_fp4)
+        pu, su = self._get_nvfp4_packed_3d("up_proj", e_fp4)
+        pd, sd = self._get_nvfp4_packed_3d("down_proj", e_fp4)
+
+        suf = self.experts[e_fp4:]
+        wg_bf16 = (
+            self._get_packed_expert_weights([self._submod_weight_bias(e.gate_proj)[0] for e in suf], "_wg_suffix_packed")
+            if suf
+            else None
+        )
+        wu_bf16 = (
+            self._get_packed_expert_weights([self._submod_weight_bias(e.up_proj)[0] for e in suf], "_wu_suffix_packed")
+            if suf
+            else None
+        )
+        wd_bf16 = (
+            self._get_packed_expert_weights([self._submod_weight_bias(e.down_proj)[0] for e in suf], "_wd_suffix_packed")
+            if suf
+            else None
+        )
+
+        autocast_on = torch.is_autocast_enabled(flat_x.device.type) if flat_x.is_cuda else torch.is_autocast_enabled()
+        flat_x_nv = flat_x
+        target_dt = sg.dtype if sg.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+        if autocast_on and flat_x_nv.is_cuda and flat_x_nv.dtype != target_dt:
+            flat_x_nv = flat_x_nv.to(target_dt)
+
+        bg_2d = (
+            torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            if all_bg
+            else None
+        )
+        bu_2d = (
+            torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            if all_bu
+            else None
+        )
+        bd_2d = (
+            torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            if all_bd
+            else None
+        )
+
+        flat_e = flat_idx.reshape(-1)
+        flat_w = flat_vals.reshape(-1)
+        n_assign = int(flat_e.numel())
+        tok_ids_all = torch.arange(N_tok, device=flat_x.device).repeat_interleave(self.top_k)
+        k_ids_all = torch.arange(self.top_k, device=flat_x.device).repeat(N_tok)
+
+        order_score = torch.argsort(flat_w.float(), descending=True, stable=True)
+        exp_sort = torch.argsort(flat_e[order_score], stable=True)
+        perm = order_score[exp_sort]
+        sorted_exp = flat_e[perm]
+        counts = torch.bincount(sorted_exp, minlength=self.num_experts)
+
+        if capacity is not None and capacity < N_tok:
+            cap_total = max(
+                int(capacity),
+                min(n_assign, int(math.ceil(n_assign / self.num_experts * MOE_CAPACITY_MULTIPLIER))),
+            )
+            starts = counts.cumsum(0) - counts
+            pos_in_exp = torch.arange(n_assign, device=flat_x.device) - starts[sorted_exp]
+            keep = pos_in_exp < cap_total
+            keep_sort = (~keep).to(torch.int8).argsort(stable=True)
+            perm_k = perm[keep_sort]
+            kept_mask = keep[keep_sort]
+            drop_mask_col: torch.Tensor | None = (~kept_mask).unsqueeze(1)
+            kept_counts = counts.clamp(max=cap_total)
+        else:
+            perm_k = perm
+            kept_mask = torch.ones_like(perm_k, dtype=torch.bool)
+            drop_mask_col = None
+            kept_counts = counts
+
+        exp_k = flat_e[perm_k]
+        tok_k = tok_ids_all[perm_k]
+        offs = kept_counts.cumsum(0).to(torch.int32)
+
+        accepted_counts = kept_counts if need_stats else None
+        overflow_total = (counts - kept_counts).clamp_min(0).sum() if need_stats else None
+        accepted_mask = None
+        if need_stats:
+            accepted_mask = torch.zeros((N_tok, self.top_k), dtype=torch.bool, device=flat_x.device)
+            accepted_mask[tok_k, k_ids_all[perm_k]] = kept_mask
+
+        x_g = flat_x_nv[tok_k]
+        c_list = None
+        if need_subspace and batch_in_oja is not None:
+            with torch.no_grad(), torch.amp.autocast(device_type=flat_x.device.type, enabled=False):
+                c_list = kept_counts.tolist()
+                x_f = x_g.detach().float()
+                pos = 0
+                for e_i, cnt in enumerate(c_list):
+                    if cnt > 0:
+                        x_e = x_f[pos : pos + cnt]
+                        batch_in_oja[e_i].add_(torch.mm(x_e.t(), torch.mm(x_e, Q_in_cur[e_i])))
+                        pos += cnt
+
+        sw_h_dim = int(pg.size(1))
+        use_gmm = bool(
+            hasattr(torch, "_grouped_mm")
+            and flat_x_nv.is_cuda
+            and flat_x_nv.dtype in (torch.bfloat16, torch.float16)
+            and (D % 16 == 0)
+            and (sw_h_dim % 16 == 0)
+        )
+        g_pre = _NVFP4GroupedLinearFn.apply(x_g, pg, sg, wg_bf16, offs, drop_mask_col, had_g, use_gmm)
+        u_pre = _NVFP4GroupedLinearFn.apply(x_g, pu, su, wu_bf16, offs, drop_mask_col, had_u, use_gmm)
+        if bg_2d is not None:
+            g_pre = g_pre + bg_2d[exp_k]
+        if bu_2d is not None:
+            u_pre = u_pre + bu_2d[exp_k]
+        h_sw = fast_swiglu(g_pre, u_pre)
+
+        if need_subspace and batch_hid_oja is not None and batch_hid_sum is not None:
+            with torch.no_grad(), torch.amp.autocast(device_type=flat_x.device.type, enabled=False):
+                if c_list is None:
+                    c_list = kept_counts.tolist()
+                h_f = h_sw.detach().float()
+                pos = 0
+                for e_i, cnt in enumerate(c_list):
+                    if cnt > 0:
+                        h_e = h_f[pos : pos + cnt]
+                        batch_hid_sum[e_i].add_(h_e.sum(dim=0))
+                        batch_hid_oja[e_i].add_(torch.mm(h_e.t(), torch.mm(h_e, Q_hid_cur[e_i])))
+                        pos += cnt
+
+        y = _NVFP4GroupedLinearFn.apply(h_sw, pd, sd, wd_bf16, offs, drop_mask_col, had_d, use_gmm)
+        if bd_2d is not None:
+            y = y + bd_2d[exp_k]
+        w_k = torch.where(kept_mask, flat_w[perm_k], flat_w.new_zeros(()))
+        routed_out = torch.zeros_like(flat_x)
+        routed_out = routed_out.index_add(0, tok_k, (y * w_k.unsqueeze(-1)).to(routed_out.dtype))
+        return routed_out, accepted_counts, accepted_mask, overflow_total
+
     def _get_swiglu_weight_stacks(
         self,
         flat_x: torch.Tensor,
@@ -1023,7 +1436,7 @@ class MoE_FFN(nn.Module):
         wg_list = [self._submod_weight_bias(e.gate_proj)[0] for e in self.experts]
         wu_list = [self._submod_weight_bias(e.up_proj)[0] for e in self.experts]
         wd_list = [self._submod_weight_bias(e.down_proj)[0] for e in self.experts]
-        if not torch.is_grad_enabled():
+        if not torch.is_grad_enabled() and not flat_x.is_cuda:
             cache_sig = (
                 flat_x.device,
                 wg_list[0].dtype,
@@ -1129,8 +1542,8 @@ class MoE_FFN(nn.Module):
             )
         ):
             sel_idx = top_idx[0]
-            w1_sel = torch.stack([e[0].weight for e in self.experts], dim=0)[sel_idx]
-            w2_sel = torch.stack([e[2].weight for e in self.experts], dim=0)[sel_idx]
+            w1_sel = self._get_packed_expert_weights([e[0].weight for e in self.experts], "_w1_packed_storage")[sel_idx]
+            w2_sel = self._get_packed_expert_weights([e[2].weight for e in self.experts], "_w2_packed_storage")[sel_idx]
             x_sel = flat_x.unsqueeze(0).expand(self.top_k, 1, D)
             h_pre = torch.bmm(x_sel, w1_sel.transpose(1, 2))
             if self.experts[0][0].bias is not None and all(e[0].bias is not None for e in self.experts):
@@ -1149,6 +1562,34 @@ class MoE_FFN(nn.Module):
         can_batch_swiglu, all_bg, all_bu, all_bd = self._check_swiglu_batchable()
         if N_tok == 1 and can_batch_swiglu and not self.use_fp8:
             out = self._run_swiglu_single_token(flat_x, top_idx[0], weights[0], all_bg, all_bu, all_bd).to(flat_x.dtype)
+            if self.shared_expert:
+                out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+            return out.reshape(B, T, D)
+
+        nv_batch = (False, 0, False, False, False, False, False, False)
+        if not can_batch_swiglu and N_tok > 1:
+            nv_batch = self._check_swiglu_nvfp4_batchable()
+        if nv_batch[0] and N_tok > 1:
+            out, _, _, _ = self._run_swiglu_nvfp4_grouped(
+                flat_x,
+                top_idx,
+                weights,
+                e_fp4=nv_batch[1],
+                all_bg=nv_batch[2],
+                all_bu=nv_batch[3],
+                all_bd=nv_batch[4],
+                had_g=nv_batch[5],
+                had_u=nv_batch[6],
+                had_d=nv_batch[7],
+                capacity=None,
+                need_stats=False,
+                need_subspace=False,
+                batch_in_oja=None,
+                batch_hid_oja=None,
+                batch_hid_sum=None,
+                Q_in_cur=None,
+                Q_hid_cur=None,
+            )
             if self.shared_expert:
                 out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
             return out.reshape(B, T, D)
@@ -1382,6 +1823,12 @@ class MoE_FFN(nn.Module):
             has_fp8_tensor=has_fp8_tensor,
             has_packed_weight=has_packed_weight,
         )
+        nv_batch = (
+            self._check_swiglu_nvfp4_batchable()
+            if (not can_batch_swiglu and not is_capturing and N_tok > 1)
+            else (False, 0, False, False, False, False, False, False)
+        )
+        can_batch_nvfp4_swiglu = bool(nv_batch[0])
 
         # During training/grad_accum, keep shared_expert on the default stream to avoid cross-stream AccumulateGrad syncs.
         use_shared_stream = bool(x.is_cuda and self.shared_expert and not is_capturing and not self.training)
@@ -1409,8 +1856,8 @@ class MoE_FFN(nn.Module):
         ):
             out = torch.zeros_like(flat_x)
             if can_batch_bmm:
-                W1_stack = torch.stack([_get_submod_weight_bias(e[0])[0] for e in self.experts], dim=0)
-                W2_stack = torch.stack([_get_submod_weight_bias(e[2])[0] for e in self.experts], dim=0)
+                W1_stack = self._get_packed_expert_weights([_get_submod_weight_bias(e[0])[0] for e in self.experts], "_w1_packed_storage")
+                W2_stack = self._get_packed_expert_weights([_get_submod_weight_bias(e[2])[0] for e in self.experts], "_w2_packed_storage")
                 sel_idx = flat_idx[0]  # [top_k]
                 w1_sel = W1_stack[sel_idx]  # [top_k, H_ffn, D]
                 w2_sel = W2_stack[sel_idx]  # [top_k, D, H_ffn]
@@ -1539,7 +1986,7 @@ class MoE_FFN(nn.Module):
                 m_splits = None
                 cap_aligned = 0
                 nograd_stacks = None
-                if not torch.is_grad_enabled() and no_lora_e0 and no_lora_e2:
+                if not torch.is_grad_enabled() and not x.is_cuda and no_lora_e0 and no_lora_e2:
                     w_pairs = [(_get_submod_weight_bias(e[0])[0], _get_submod_weight_bias(e[2])[0]) for e in self.experts]
                     cache_sig = (
                         x.device,
@@ -1971,6 +2418,35 @@ class MoE_FFN(nn.Module):
                 if self._overflow_counter.device != overflow_total.device:
                     self._overflow_counter = self._overflow_counter.to(overflow_total.device)
                 self._overflow_counter.add_(overflow_total)
+        elif can_batch_nvfp4_swiglu:
+            routed_nv, nv_acc, nv_mask, nv_over = self._run_swiglu_nvfp4_grouped(
+                flat_x,
+                flat_idx,
+                flat_vals,
+                e_fp4=nv_batch[1],
+                all_bg=nv_batch[2],
+                all_bu=nv_batch[3],
+                all_bd=nv_batch[4],
+                had_g=nv_batch[5],
+                had_u=nv_batch[6],
+                had_d=nv_batch[7],
+                capacity=(capacity if self.training else None),
+                need_stats=need_stats,
+                need_subspace=need_subspace,
+                batch_in_oja=batch_in_oja,
+                batch_hid_oja=batch_hid_oja,
+                batch_hid_sum=batch_hid_sum,
+                Q_in_cur=Q_in_cur,
+                Q_hid_cur=Q_hid_cur,
+            )
+            out = out + routed_nv
+            if need_stats:
+                accepted_counts = nv_acc
+                accepted_mask = nv_mask
+                if nv_over is not None:
+                    if self._overflow_counter.device != nv_over.device:
+                        self._overflow_counter = self._overflow_counter.to(nv_over.device)
+                    self._overflow_counter.add_(nv_over)
         else:
             flat_e = flat_idx.reshape(-1)
             flat_w = flat_vals.reshape(-1)

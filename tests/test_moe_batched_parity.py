@@ -238,9 +238,10 @@ def test_swiglu_moe_vectorized_dispatch_capacity_and_subspace_parity():
     assert float((x.grad - x_ref.grad).abs().max().item()) < 1e-5
     for e_idx in range(num_experts):
         for p_a, p_b in zip(moe.experts[e_idx].parameters(), moe_ref.experts[e_idx].parameters()):
-            if p_a.grad is None and p_b.grad is None:
+            if p_b.grad is None:
+                assert p_a.grad is None or float(p_a.grad.abs().max().item()) == 0.0
                 continue
-            assert p_a.grad is not None and p_b.grad is not None
+            assert p_a.grad is not None
             assert float((p_a.grad - p_b.grad).abs().max().item()) < 1e-5
     assert torch.isfinite(moe.last_input_subspace).all()
     assert torch.isfinite(moe.last_hidden_subspace).all()

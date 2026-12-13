@@ -429,6 +429,63 @@ def nvfp4_dequantize(
     return (vals * group_scale).to(dtype)
 
 
+def nvfp4_dequantize_into(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize 2D or 3D packed NVFP4 weights in-place into preallocated ``out``."""
+    if packed.ndim < 2 or out.shape[:-1] != packed.shape[:-1] or out.shape[-1] != packed.shape[-1] * 2:
+        raise ValueError(
+            f"Shape mismatch for nvfp4_dequantize_into: packed={tuple(packed.shape)} out={tuple(out.shape)}"
+        )
+    if packed.numel() == 0:
+        return out
+
+    if (
+        is_turbo_mode_enabled()
+        and is_triton_available()
+        and packed.is_cuda
+        and out.is_cuda
+        and out.is_contiguous()
+    ):
+        p_contig = packed.contiguous()
+        s_contig = scale.contiguous()
+        n_bytes = int(p_contig.numel())
+        BLOCK_BYTES = 1024
+        _nvfp4_dequant_kernel[(triton.cdiv(n_bytes, BLOCK_BYTES),)](
+            p_contig,
+            s_contig,
+            out,
+            n_bytes,
+            BLOCK_BYTES=BLOCK_BYTES,
+            num_warps=4,
+        )
+        return out
+
+    deq = nvfp4_dequantize(
+        packed.reshape(-1, packed.shape[-1]),
+        scale.reshape(-1, scale.shape[-1]),
+        dtype=out.dtype,
+    ).view(out.shape)
+    out.copy_(deq)
+    return out
+
+
+def nvfp4_dequantize_3d(
+    packed_3d: torch.Tensor,
+    scale_3d: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Dequantize stacked 3D NVFP4 weights ``[E, N, K // 2]`` to ``[E, N, K]`` in a single kernel launch."""
+    out = torch.empty(
+        (packed_3d.size(0), packed_3d.size(1), packed_3d.size(2) * 2),
+        device=packed_3d.device,
+        dtype=dtype,
+    )
+    return nvfp4_dequantize_into(packed_3d, scale_3d, out)
+
+
 def nvfp4_linear(
     x: torch.Tensor,
     packed_weight: torch.Tensor,

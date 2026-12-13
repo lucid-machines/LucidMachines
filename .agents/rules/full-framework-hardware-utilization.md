@@ -40,7 +40,7 @@ Complete 216-file repository audit inventory — check this map before implement
 - `fast_gla.py`: `fast_chunk_gla`, `fast_recurrent_gated_deltanet`, `fast_chunk_gated_deltanet` (with FLA/KDA & Triton scan dispatch).
 - `fast_lora.py`: `fast_lora_forward`, `fast_lora_linear`, `fast_qkv_lora_linear`, `fast_gate_up_lora_linear` (SwiGLU gate+up base+LoRA fusion).
 - `fast_muon.py`: `compute_polar_express_coeffs`, `compute_muon_update_scale`, `fast_zeropower_via_polar_express`, `fast_zeropower_via_polar_express_batched`, `fast_zeropower_via_newtonschulz5`, `fast_zeropower_via_newtonschulz5_batched`.
-- `fast_nvfp4.py`: `NVFP4Linear`, `fwht_16`, `nvfp4_quantize`, `nvfp4_dequantize`, `nvfp4_linear`.
+- `fast_nvfp4.py`: `NVFP4Linear`, `fwht_16`, `nvfp4_quantize`, `nvfp4_dequantize`, `nvfp4_dequantize_into`, `nvfp4_dequantize_3d`, `nvfp4_linear`.
 - `fast_rmsnorm.py`: `FastRMSNorm`, `fast_rmsnorm`, `fast_fused_add_rmsnorm`.
 - `fast_rope.py`: `fast_rope`.
 - `fast_swiglu.py`: `FastSwiGLU`, `FastGELU`, `fast_swiglu`, `fast_gelu` (used inside `SwiGLUFFN` and batched `MoE_FFN`).
@@ -55,7 +55,7 @@ Complete 216-file repository audit inventory — check this map before implement
 ### 5.3 Model Architecture, Surgery, Copy & Memory Stack (`lucid_machines/model/` & `universal.py`)
 - `junkie_v2.py`: `JunkieV2Config`, `JunkieV2Output`, `JunkieV2Transformer` (`enable_memory_gate`, `enable_episodic_cross_attn`, `enable_calm_logit_fuser`, `enable_pointer_copy`, `move_dense_core_to_device`, `set_routed_expert_scale`), `adapt_state_dict_for_model`.
 - `pointer_copy.py`: `PointerCopyHead` (causal pointer-generator copy attention + chunked log-mixture NLL + KV-cache `copy_keys`/`copy_ids`).
-- `moe.py`: `RoutingResult`, `SwiGLUFFN`, `MoE_FFN` (`_GroupedLinearFn` via `torch._grouped_mm`, `_get_te_grouped_linears`, `torch.bmm` capacity gather/scatter, and single-token decode for both `nn.Sequential` and `SwiGLUFFN` experts + `dense_core_only` + Block-Oja subspace stats).
+- `moe.py`: `RoutingResult`, `SwiGLUFFN`, `MoE_FFN` (`_GroupedLinearFn` via `torch._grouped_mm`, `_NVFP4GroupedLinearFn` for batched NVFP4 + hybrid split-plasticity `SwiGLUFFN` experts, `_get_te_grouped_linears`, `torch.bmm` capacity gather/scatter, and single-token decode for both `nn.Sequential` and `SwiGLUFFN` experts + `dense_core_only` + Block-Oja subspace stats).
 - `attention.py`: `VectorisedGLA` (zero-copy packed QKVG + fused Triton decode/prefill), `HybridAttention` (GLA + Flash/SDPA blend).
 - `block.py`: `TransformerBlock` (compile-safe gradient checkpointing for `none`, `moe`, `half`, `full`), `norms.py` (`RMSNorm`, `StepConditionedRMSNorm`), `rotary.py` (`RotaryEmbedding`, `rotate_half`, `apply_rotary`), `router.py` (`GumbelSoftmaxRouter`).
 - `jev.py`: `JEVRoutingResult`, `JEVLatentPredictor`, `JEVObjective`, `JEVExitRouter`, `EMALatentTargetEncoder`, `CALMJEVCalibrationResult`, `DualSignalHaltingGate`, `ConformalCALMHaltingCalibrator`.

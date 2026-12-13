@@ -7,7 +7,15 @@ import unittest
 
 import torch
 
+import lucid_machines.model.moe as moe_mod
+from lucid_machines.kernels.fast_nvfp4 import (
+    nvfp4_dequantize,
+    nvfp4_dequantize_3d,
+    nvfp4_dequantize_into,
+    nvfp4_quantize,
+)
 from lucid_machines.model.block import TransformerBlock
+from lucid_machines.model.fp4 import convert_to_nvfp4
 from lucid_machines.model.moe import MoE_FFN
 
 
@@ -103,6 +111,95 @@ class SwiGLUMoEAndCompileTests(unittest.TestCase):
                 out_c, _, _ = compiled_blk(x_c, update_stats=False)
                 out_c.sum().backward()
                 self.assertIsNotNone(x_c.grad)
+
+    def test_nvfp4_dequantize_into_and_3d_parity(self) -> None:
+        torch.manual_seed(41)
+        w3d = torch.randn(4, 16, 32, dtype=torch.float32)
+        p_list, s_list = [], []
+        for i in range(4):
+            p_i, s_i = nvfp4_quantize(w3d[i])
+            p_list.append(p_i)
+            s_list.append(s_i)
+        p3 = torch.stack(p_list, dim=0)
+        s3 = torch.stack(s_list, dim=0)
+
+        deq_3d = nvfp4_dequantize_3d(p3, s3, dtype=torch.float32)
+        deq_into = torch.empty((4, 16, 32), dtype=torch.float32)
+        nvfp4_dequantize_into(p3, s3, deq_into)
+        ref = torch.stack([nvfp4_dequantize(p_list[i], s_list[i], dtype=torch.float32) for i in range(4)], dim=0)
+        self.assertTrue(torch.allclose(deq_3d, ref, atol=1e-6))
+        self.assertTrue(torch.allclose(deq_into, ref, atol=1e-6))
+
+    def _assert_nvfp4_moe_parity(self, *, hadamard: bool, hybrid_plastic: bool) -> None:
+        torch.manual_seed(53 + int(hadamard) * 7 + int(hybrid_plastic) * 13)
+        batched = MoE_FFN(
+            dim=32,
+            num_experts=4,
+            top_k=2,
+            use_swiglu=True,
+            shared_expert=True,
+            shared_scale=0.5,
+        )
+        n_fp4 = 3 if hybrid_plastic else 4
+        for idx in range(n_fp4):
+            convert_to_nvfp4(batched.experts[idx], hadamard=hadamard, protect_sensitive=True)
+            for p in batched.experts[idx].parameters():
+                p.requires_grad_(False)
+
+        ok, e_fp4, _, _, _, hg, hu, hd = batched._check_swiglu_nvfp4_batchable()
+        self.assertTrue(ok)
+        self.assertEqual(e_fp4, n_fp4)
+        self.assertEqual((hg, hu, hd), (hadamard, hadamard, hadamard))
+
+        ref = copy.deepcopy(batched)
+        ref._check_swiglu_nvfp4_batchable = lambda: (False, 0, False, False, False, False, False, False)  # type: ignore[method-assign]
+
+        old_mult = moe_mod.MOE_CAPACITY_MULTIPLIER
+        moe_mod.MOE_CAPACITY_MULTIPLIER = 4.0
+        try:
+            ref.train()
+            batched.train()
+            x_base = torch.randn(2, 2, 32)
+            x_ref = x_base.clone().detach().requires_grad_(True)
+            x_bat = x_base.clone().detach().requires_grad_(True)
+
+            y_ref = ref(x_ref, update_stats=True)
+            y_bat = batched(x_bat, update_stats=True)
+            self.assertLess((y_ref - y_bat).abs().max().item(), 1e-4)
+
+            loss_w = torch.randn_like(y_ref)
+            (y_ref * loss_w).sum().backward()
+            (y_bat * loss_w).sum().backward()
+            self.assertLess((x_ref.grad - x_bat.grad).abs().max().item(), 1e-4)
+            self.assertLess((ref.router.weight.grad - batched.router.weight.grad).abs().max().item(), 1e-4)
+
+            if hybrid_plastic:
+                for attr in ("gate_proj", "up_proj", "down_proj"):
+                    pr = getattr(ref.experts[3], attr)
+                    pb = getattr(batched.experts[3], attr)
+                    self.assertIsNotNone(pr.weight.grad)
+                    self.assertIsNotNone(pb.weight.grad)
+                    self.assertLess((pr.weight.grad - pb.weight.grad).abs().max().item(), 1e-4)
+                    self.assertLess((pr.bias.grad - pb.bias.grad).abs().max().item(), 1e-4)
+
+            ref.eval()
+            batched.eval()
+            with torch.no_grad():
+                x_eval = torch.randn(2, 4, 32)
+                self.assertLess((ref.sparse_forward(x_eval) - batched.sparse_forward(x_eval)).abs().max().item(), 1e-4)
+                x_one = torch.randn(1, 1, 32)
+                self.assertLess((ref(x_one, update_stats=False) - batched(x_one, update_stats=False)).abs().max().item(), 1e-4)
+                self.assertLess((ref.sparse_forward(x_one) - batched.sparse_forward(x_one)).abs().max().item(), 1e-4)
+        finally:
+            moe_mod.MOE_CAPACITY_MULTIPLIER = old_mult
+
+    def test_nvfp4_batched_swiglu_all_frozen_forward_backward_and_sparse_parity(self) -> None:
+        self._assert_nvfp4_moe_parity(hadamard=False, hybrid_plastic=False)
+        self._assert_nvfp4_moe_parity(hadamard=True, hybrid_plastic=False)
+
+    def test_nvfp4_hybrid_split_plasticity_swiglu_forward_and_grad_parity(self) -> None:
+        self._assert_nvfp4_moe_parity(hadamard=False, hybrid_plastic=True)
+        self._assert_nvfp4_moe_parity(hadamard=True, hybrid_plastic=True)
 
 
 if __name__ == "__main__":

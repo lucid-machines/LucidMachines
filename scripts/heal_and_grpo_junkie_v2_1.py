@@ -580,6 +580,7 @@ def main() -> None:
             resident_gpu_layers=2,
             optimizer=optimizer,
             activation_checkpointing=True,
+            layers_path="loop_core",
         )
 
     sampler = _DomainBalancedShardSampler(
