@@ -8,11 +8,13 @@ import math
 import operator
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
-from contextlib import nullcontext
+import threading
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Optional
 
 import sympy as sp
@@ -77,6 +79,32 @@ _PCT_OF_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%\s*of\s*([-+]?\d+(?:\.\d+)?)", flag
 _PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 
 
+@contextmanager
+def _calc_timeout(seconds: int = 2):
+    if (
+        seconds <= 0
+        or os.name != "posix"
+        or not hasattr(signal, "SIGALRM")
+        or threading.current_thread() is not threading.main_thread()
+    ):
+        yield
+        return
+
+    def _on_alarm(_signum: int, _frame: Any) -> None:
+        raise TimeoutError(f"Expression evaluation timed out after {seconds}s")
+
+    prev_handler = signal.getsignal(signal.SIGALRM)
+    prev_timer = signal.setitimer(signal.ITIMER_REAL, float(seconds))
+    signal.signal(signal.SIGALRM, _on_alarm)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        signal.signal(signal.SIGALRM, prev_handler)
+        if prev_timer[0] > 0.0:
+            signal.setitimer(signal.ITIMER_REAL, *prev_timer)
+
+
 def _format_sympy_val(val: Any) -> tuple[str, Optional[float]]:
     if isinstance(val, (list, tuple)):
         if len(val) == 1:
@@ -134,8 +162,12 @@ def _eval_calc_ast(node: ast.AST, env: dict[str, Any], funcs: dict[str, Callable
             raise ValueError(f"Disallowed function call: {fname!r}")
         if fname == "factorial":
             arg0 = _eval_calc_ast(node.args[0], env, funcs, depth=depth + 1)
-            if len(node.args) != 1 or int(sp.N(arg0)) > 100 or int(sp.N(arg0)) < 0:
-                raise ValueError("factorial argument out of safe bounds [0, 100]")
+            if len(node.args) != 1 or int(sp.N(arg0)) > 200 or int(sp.N(arg0)) < 0:
+                raise ValueError("factorial argument out of safe bounds [0, 200]")
+        if fname == "binomial":
+            b_args = [_eval_calc_ast(a, env, funcs, depth=depth + 1) for a in node.args]
+            if len(b_args) != 2 or any(abs(int(sp.N(a))) > 200 for a in b_args):
+                raise ValueError("binomial arguments out of safe bounds [-200, 200]")
         args = [_eval_calc_ast(a, env, funcs, depth=depth + 1) for a in node.args]
         return funcs[fname](*args)
     raise ValueError(f"Disallowed AST node: {type(node).__name__}")
@@ -174,7 +206,7 @@ class SafeMathCodeSandbox:
         return s
 
     @classmethod
-    def eval_calc(cls, expr: str) -> dict[str, Any]:
+    def eval_calc(cls, expr: str, *, timeout: int = 2) -> dict[str, Any]:
         """Evaluate arithmetic, algebra (`solve(3*x + 7 - 43, x)` or `3*x + 7 = 43`), and SymPy calls."""
         raw = cls._preprocess_math_text(expr)
         if not raw or len(raw) > 256:
@@ -205,24 +237,25 @@ class SafeMathCodeSandbox:
         }
 
         try:
-            if "=" in raw and "==" not in raw:
-                lhs_s, rhs_s = raw.split("=", 1)
-                lhs_node = ast.parse(lhs_s.strip(), mode="eval")
-                rhs_node = ast.parse(rhs_s.strip(), mode="eval")
-                lhs_expr = _eval_calc_ast(lhs_node, env, funcs)
-                rhs_expr = _eval_calc_ast(rhs_node, env, funcs)
-                diff = lhs_expr - rhs_expr
-                syms = sorted(diff.free_symbols, key=lambda s: s.name)
-                if syms:
-                    sol = sp.solve(sp.Eq(lhs_expr, rhs_expr), syms[0])
-                    res_str, val_f = _format_sympy_val(sol)
+            with _calc_timeout(timeout):
+                if "=" in raw and "==" not in raw:
+                    lhs_s, rhs_s = raw.split("=", 1)
+                    lhs_node = ast.parse(lhs_s.strip(), mode="eval")
+                    rhs_node = ast.parse(rhs_s.strip(), mode="eval")
+                    lhs_expr = _eval_calc_ast(lhs_node, env, funcs)
+                    rhs_expr = _eval_calc_ast(rhs_node, env, funcs)
+                    diff = lhs_expr - rhs_expr
+                    syms = sorted(diff.free_symbols, key=lambda s: s.name)
+                    if syms:
+                        sol = sp.solve(sp.Eq(lhs_expr, rhs_expr), syms[0])
+                        res_str, val_f = _format_sympy_val(sol)
+                    else:
+                        eq_holds = bool(sp.simplify(diff) == 0)
+                        res_str, val_f = ("True", 1.0) if eq_holds else _format_sympy_val(lhs_expr)
                 else:
-                    eq_holds = bool(sp.simplify(diff) == 0)
-                    res_str, val_f = ("True", 1.0) if eq_holds else _format_sympy_val(lhs_expr)
-            else:
-                tree = ast.parse(raw, mode="eval")
-                out = _eval_calc_ast(tree, env, funcs)
-                res_str, val_f = _format_sympy_val(out)
+                    tree = ast.parse(raw, mode="eval")
+                    out = _eval_calc_ast(tree, env, funcs)
+                    res_str, val_f = _format_sympy_val(out)
             return {"success": True, "result": res_str, "value": val_f, "error": None}
         except Exception as exc:
             return {"success": False, "result": "", "value": None, "error": str(exc)}

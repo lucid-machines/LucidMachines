@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -332,7 +333,17 @@ class SelfBootstrappingRLVRTrainer:
             return zeros, zeros
 
         with self._amp_ctx():
-            logits, _ = forward_causal_lm(self.model, seq_t[:, :-1], force_depth=2)
+            try:
+                out = self.model(
+                    seq_t[:, :-1],
+                    num_loops=2,
+                    return_dict=True,
+                    update_stats=False,
+                    enable_calm_logit_fusion=False,
+                )
+                logits = getattr(out, "logits", out[0] if isinstance(out, tuple) else out)
+            except TypeError:
+                logits, _ = forward_causal_lm(self.model, seq_t[:, :-1], force_depth=2)
         comp_logits = logits[:, start:end, :].float()
         comp_targets = seq_t[:, 1 + start : 1 + end]
         comp_lp = F.log_softmax(comp_logits, dim=-1).gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)
@@ -398,12 +409,23 @@ class SelfBootstrappingRLVRTrainer:
         return float(loss.detach().item())
 
     def train_step(self, task: VerifiableTask) -> dict[str, Any]:
+        step_t0 = time.perf_counter()
         prompt_ids = self._encode(task.prompt)
         if not prompt_ids:
             raise ValueError(f"Empty prompt for task {task.task_id}")
+        is_first_step = self.step_idx == 0
+
+        t0 = time.perf_counter()
         comp_ids_list, comp_texts = self._sample_rollouts(task.prompt, prompt_ids)
+        t_rollout = time.perf_counter() - t0
+        if is_first_step:
+            print(
+                f"[SelfPlay RLVR step1] rollouts done in {t_rollout:.1f}s lens={[len(c) for c in comp_texts]}",
+                flush=True,
+            )
         full_seqs = [prompt_ids + c_ids for c_ids in comp_ids_list]
 
+        t0 = time.perf_counter()
         rewards: list[float] = []
         for c_str in comp_texts:
             r, _info = verify_rollout(task, c_str, sandbox_timeout=self.sandbox_timeout)
@@ -418,12 +440,16 @@ class SelfBootstrappingRLVRTrainer:
                     verifier_passed=True,
                     family=f"selfplay_{task.category}",
                 )
+        t_verify = time.perf_counter() - t0
+        if is_first_step:
+            print(f"[SelfPlay RLVR step1] verify done in {t_verify:.1f}s rewards={rewards}", flush=True)
 
         reward_t = torch.tensor(rewards, device=self.device, dtype=torch.float32)
         mean_r = reward_t.mean()
         std_r = reward_t.std(unbiased=False)
         adv = (reward_t - mean_r) / (std_r + 1e-6)
 
+        t0 = time.perf_counter()
         with torch.no_grad():
             old_lp, mask = self._sequence_logprobs(full_seqs, len(prompt_ids))
             if self._ref_cpu_state:
@@ -431,7 +457,11 @@ class SelfBootstrappingRLVRTrainer:
                     ref_lp, _ = self._sequence_logprobs(full_seqs, len(prompt_ids))
             else:
                 ref_lp = old_lp
+        t_ref = time.perf_counter() - t0
+        if is_first_step:
+            print(f"[SelfPlay RLVR step1] old/ref logprobs done in {t_ref:.1f}s", flush=True)
 
+        t0 = time.perf_counter()
         self.model.train()
         self.optimizer.zero_grad()
         max_len = max(len(s) for s in full_seqs)
@@ -454,9 +484,16 @@ class SelfBootstrappingRLVRTrainer:
             pg_loss_val += float(pg_loss_i.detach().item())
             kl_loss_val += float(kl_loss_i.detach().item())
             loss_val += float(loss_i.detach().item())
+        t_bwd = time.perf_counter() - t0
+        if is_first_step:
+            print(f"[SelfPlay RLVR step1] backward done in {t_bwd:.1f}s", flush=True)
 
+        t0 = time.perf_counter()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
+        t_opt = time.perf_counter() - t0
+        if is_first_step:
+            print(f"[SelfPlay RLVR step1] optimizer step done in {t_opt:.1f}s", flush=True)
 
         self.step_idx += 1
         rft_loss: Optional[float] = None
@@ -474,6 +511,7 @@ class SelfBootstrappingRLVRTrainer:
             "max_reward": float(reward_t.max().item()),
             "verified_traces": len(self.verified_traces),
             "rft_loss": float(rft_loss) if rft_loss is not None else -1.0,
+            "dt": time.perf_counter() - step_t0,
         }
 
     def train(
@@ -501,7 +539,7 @@ class SelfBootstrappingRLVRTrainer:
             if s == 0 or done % max(1, int(log_every)) == 0 or done == total_steps:
                 print(
                     f"[SelfPlay RLVR {done}/{total_steps}] cat={task.category} reward={metrics['mean_reward']:.3f} "
-                    f"loss={metrics['loss']:.4f} verified={metrics['verified_traces']}",
+                    f"loss={metrics['loss']:.4f} verified={metrics['verified_traces']} dt={metrics.get('dt', 0.0):.1f}s",
                     flush=True,
                 )
             if (
