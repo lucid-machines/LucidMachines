@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 import sympy as sp
@@ -423,29 +424,40 @@ class ToolIntegratedReasoningEngine:
     def decode(self, ids: list[int]) -> str:
         return str(self.tokenizer.decode(ids))
 
-    def forward_step(
+    def _amp_ctx(self) -> Any:
+        if self.device.type == "cuda" and torch.cuda.is_bf16_supported():
+            return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        return nullcontext()
+
+    def _forward_step_cached(
         self,
         input_ids: torch.Tensor,
         *,
         num_loops: int = 4,
         adaptive_calm: bool = False,
-    ) -> tuple[torch.Tensor, float]:
-        """Run one forward pass supporting JunkieV2Transformer and generic causal models."""
-        try:
-            out = self.model(
-                input_ids,
-                num_loops=int(num_loops),
-                adaptive_halt=bool(adaptive_calm),
-                return_dict=True,
-                memory=self.memory,
-                memory_cartridge=self.cartridge,
-                cartridge_bank=self.cartridge_bank,
-                memory_alpha=self.memory_alpha,
-                enable_calm_logit_fusion=self.enable_calm_logit_fusion,
-                calm_fusion_max_lambda=self.calm_fusion_max_lambda,
-            )
-        except TypeError:
-            out = self.model(input_ids)
+        past_key_values: Optional[Any] = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, float, Optional[Any]]:
+        """Run one forward pass with optional KV/recurrent cache, supporting generic causal models."""
+        with self._amp_ctx():
+            try:
+                out = self.model(
+                    input_ids,
+                    num_loops=int(num_loops),
+                    adaptive_halt=bool(adaptive_calm),
+                    return_dict=True,
+                    update_stats=False,
+                    memory=self.memory,
+                    memory_cartridge=self.cartridge,
+                    cartridge_bank=(self.cartridge_bank if past_key_values is None else None),
+                    memory_alpha=self.memory_alpha,
+                    enable_calm_logit_fusion=self.enable_calm_logit_fusion,
+                    calm_fusion_max_lambda=self.calm_fusion_max_lambda,
+                    past_key_values=past_key_values,
+                    use_cache=bool(use_cache),
+                )
+            except TypeError:
+                out = self.model(input_ids)
 
         if isinstance(out, tuple):
             logits = out[0]
@@ -459,6 +471,24 @@ class ToolIntegratedReasoningEngine:
             surp = float(state["mean_surprise"])
         elif hasattr(out, "mean_surprise") and out.mean_surprise is not None:
             surp = float(out.mean_surprise)
+        new_pkv = getattr(out, "past_key_values", None) if use_cache else None
+        return logits, surp, new_pkv
+
+    def forward_step(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        num_loops: int = 4,
+        adaptive_calm: bool = False,
+    ) -> tuple[torch.Tensor, float]:
+        """Run one forward pass supporting JunkieV2Transformer and generic causal models."""
+        logits, surp, _ = self._forward_step_cached(
+            input_ids,
+            num_loops=num_loops,
+            adaptive_calm=adaptive_calm,
+            past_key_values=None,
+            use_cache=False,
+        )
         return logits, surp
 
     @staticmethod
@@ -511,15 +541,35 @@ class ToolIntegratedReasoningEngine:
         steps_run = 0
         model_tokens = 0
         finished = False
+        past_key_values: Optional[Any] = None
+        pending_ids: list[int] = list(full_ids[-max_seq:])
 
         while len(gen_ids) < int(max_new_tokens):
-            win = full_ids[-max_seq:]
-            inp = torch.tensor(win, dtype=torch.long, device=self.device).unsqueeze(0)
-            logits, surp = self.forward_step(inp, num_loops=num_loops, adaptive_calm=adaptive_calm)
+            if past_key_values is not None and len(full_ids) <= max_seq and pending_ids:
+                inp = torch.tensor(pending_ids, dtype=torch.long, device=self.device).unsqueeze(0)
+                logits, surp, past_key_values = self._forward_step_cached(
+                    inp,
+                    num_loops=num_loops,
+                    adaptive_calm=adaptive_calm,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+            else:
+                past_key_values = None
+                win = full_ids[-max_seq:]
+                inp = torch.tensor(win, dtype=torch.long, device=self.device).unsqueeze(0)
+                logits, surp, past_key_values = self._forward_step_cached(
+                    inp,
+                    num_loops=num_loops,
+                    adaptive_calm=adaptive_calm,
+                    past_key_values=None,
+                    use_cache=True,
+                )
             tok, lp = self._sample_token(logits[0, -1], temperature=temperature, top_p=top_p)
 
             full_ids.append(tok)
             gen_ids.append(tok)
+            pending_ids = [tok]
             logp_sum += lp
             surp_sum += surp
             steps_run += 1
@@ -550,6 +600,7 @@ class ToolIntegratedReasoningEngine:
                         slice_ids = inj_ids[:rem]
                         full_ids.extend(slice_ids)
                         gen_ids.extend(slice_ids)
+                        pending_ids.extend(slice_ids)
                     if stop_substrings and any(s in (gen_text + inj_str) for s in stop_substrings):
                         break
                     continue

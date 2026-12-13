@@ -119,15 +119,35 @@ class JEVSurpriseTreeSearcher:
         t_fail = int(node.tool_failures)
         finished = False
         start_gen_len = len(gen_ids)
+        past_key_values: Optional[Any] = None
+        pending_ids: list[int] = list(full_ids[-max_seq:])
 
         for _ in range(self.step_tokens):
-            win = full_ids[-max_seq:]
-            inp = torch.tensor(win, dtype=torch.long, device=self.engine.device).unsqueeze(0)
-            logits, surp = self.engine.forward_step(inp, num_loops=num_loops, adaptive_calm=False)
+            if past_key_values is not None and len(full_ids) <= max_seq and pending_ids:
+                inp = torch.tensor(pending_ids, dtype=torch.long, device=self.engine.device).unsqueeze(0)
+                logits, surp, past_key_values = self.engine._forward_step_cached(
+                    inp,
+                    num_loops=num_loops,
+                    adaptive_calm=False,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                )
+            else:
+                past_key_values = None
+                win = full_ids[-max_seq:]
+                inp = torch.tensor(win, dtype=torch.long, device=self.engine.device).unsqueeze(0)
+                logits, surp, past_key_values = self.engine._forward_step_cached(
+                    inp,
+                    num_loops=num_loops,
+                    adaptive_calm=False,
+                    past_key_values=None,
+                    use_cache=True,
+                )
             tok, lp = self.engine._sample_token(logits[0, -1], temperature=sample_temp, top_p=self.top_p)
 
             full_ids.append(tok)
             gen_ids.append(tok)
+            pending_ids = [tok]
             cum_lp += lp
             n_tok += 1
             cum_surp += surp
