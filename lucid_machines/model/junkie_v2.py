@@ -82,6 +82,7 @@ class JunkieV2Output:
     surprise_scores: list[float] = field(default_factory=list)
     mean_surprise: float = 0.0
     jev_loss: Optional[torch.Tensor] = None
+    jev_z_pred: Optional[torch.Tensor] = None
     lm_loss: Optional[torch.Tensor] = None
     converged_hidden: Optional[torch.Tensor] = None
     coda_hidden: Optional[torch.Tensor] = None
@@ -741,6 +742,7 @@ class JunkieV2Transformer(nn.Module):
         accum_ep_masks: list[torch.Tensor] = []
         prev_delta = 1.0
         jev_losses: list[torch.Tensor] = []
+        last_z_pred: Optional[torch.Tensor] = None
         precomputed_logits: Optional[torch.Tensor] = None
 
         init_coda_states = past_key_values.get("coda") if (caching and past_key_values is not None) else None
@@ -789,6 +791,8 @@ class JunkieV2Transformer(nn.Module):
             z_pred_step: Optional[torch.Tensor] = None
             if compute_jev_loss or (self.episodic_cross_attn is not None and memory is not None):
                 z_pred_step = self.jev_predictor(h_prev)
+            if z_pred_step is not None:
+                last_z_pred = z_pred_step
             if compute_jev_loss and z_pred_step is not None:
                 z_tgt = self.ema_target.encode(h)
                 jev_losses.append(self.jev_objective(z_pred_step, z_tgt))
@@ -1057,6 +1061,7 @@ class JunkieV2Transformer(nn.Module):
             surprise_scores=surprise_scores,
             mean_surprise=mean_surp,
             jev_loss=jev_loss_val,
+            jev_z_pred=last_z_pred,
             lm_loss=lm_loss_val,
             converged_hidden=h,
             coda_hidden=coda_hidden_val,

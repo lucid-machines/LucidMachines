@@ -17,9 +17,16 @@ from lucid_machines.model.semantic_memory import (
     DomainCartridgeRouter,
     NVMeDenseSemanticIndex,
     VariableSuffixMemory,
+    _hash_ngram_64,
+    _hash_ngrams_64_batch,
+    retrieve_rag_context,
 )
 from lucid_machines.trainer.grpo import verify_rollout
 from lucid_machines.trainer.jev_tree_search import JEVStepNode, JEVSurpriseTreeSearcher
+from lucid_machines.trainer.open_book_memory import (
+    build_distractor_hardened_episodic_batch,
+    compute_jev_memory_infonce,
+)
 from lucid_machines.trainer.rlvr_selfplay import (
     ProgrammaticOriginalTaskGenerator,
     SelfBootstrappingRLVRTrainer,
@@ -146,14 +153,38 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
             gc.collect()
 
     def test_variable_suffix_memory_longest_match_and_domain_router(self) -> None:
-        from lucid_machines.model.semantic_memory import _hash_ngram_64, _hash_ngrams_64_batch
+        from lucid_machines.model.semantic_memory import _hash_ngram_64, _hash_ngrams_64_batch, _hash_ngrams_64_torch
 
         seq_hash_test = np.arange(100, 130, dtype=np.int64)
+        seq_t = torch.from_numpy(seq_hash_test[:-1]).unsqueeze(0)
         for n_len in range(3, 13):
             batch_h = _hash_ngrams_64_batch(seq_hash_test[:-1], n_len)
+            torch_h = _hash_ngrams_64_torch(seq_t, n_len)[0].numpy().view(np.uint64)
             self.assertEqual(len(batch_h), len(seq_hash_test) - n_len)
             for pos in range(len(batch_h)):
-                self.assertEqual(int(batch_h[pos]), _hash_ngram_64(seq_hash_test[pos : pos + n_len], n_len))
+                ref_h = _hash_ngram_64(seq_hash_test[pos : pos + n_len], n_len)
+                self.assertEqual(int(batch_h[pos]), ref_h)
+                self.assertEqual(int(torch_h[pos]), ref_h)
+
+        # Verify batched ingestion + compile produces sorted uint64 keys & exact top-K rankings
+        suf_batch = VariableSuffixMemory(min_n=3, max_n=6, topk=2)
+        win_batch = np.asarray(
+            [
+                [10, 20, 30, 99, 10, 20, 30],
+                [10, 20, 30, 99, 10, 20, 30],
+                [10, 20, 30, 77, 10, 20, 30],
+            ],
+            dtype=np.int64,
+        )
+        added_cnt = suf_batch.ingest_token_batch(win_batch)
+        self.assertGreater(added_cnt, 0)
+        compiled_m = suf_batch.compile()
+        self.assertGreater(compiled_m, 0)
+        self.assertTrue(bool(np.all(suf_batch.keys[:-1] <= suf_batch.keys[1:])))
+        q_b = torch.tensor([[1, 10, 20, 30]], dtype=torch.long)
+        b_ids, b_probs, _ = suf_batch.lookup_longest_match(q_b, vocab_size=256, start_pos=3)
+        self.assertEqual(int(b_ids[0, 0, 0].item()), 99)
+        self.assertAlmostEqual(float(b_probs[0, 0, 0].item()), 2.0 / 3.0, places=4)
 
         with tempfile.TemporaryDirectory() as tmp:
             mem = HashEngramMemory(hidden_dim=64, rank=16, ngram_sizes=(3,))
@@ -394,6 +425,106 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
         self.assertIsNotNone(reloaded.calm_logit_fuser)
         self.assertAlmostEqual(float(reloaded.calm_logit_fuser.surprise_threshold.item()), 0.25, places=5)
         self.assertAlmostEqual(float(reloaded.calm_logit_fuser.surprise_slope.item()), 2.5, places=5)
+
+    def test_fast_hash_ngrams_64_fnv_parity_and_suffix_batch_compile(self) -> None:
+        from lucid_machines.kernels.dispatcher import set_turbo_mode
+        from lucid_machines.kernels.fast_engram_hash import fast_hash_ngrams_64_fnv
+
+        rng = np.random.default_rng(7)
+        seqs = rng.integers(0, 32000, size=(4, 24), dtype=np.int64)
+        devs = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            set_turbo_mode(True)
+            devs.append(torch.device("cuda"))
+
+        for dev in devs:
+            seq_t = torch.from_numpy(seqs).to(dev)
+            for n in (3, 4, 7, 10, 12):
+                out_t = fast_hash_ngrams_64_fnv(seq_t, n).cpu().numpy().view(np.uint64)
+                for b in range(seqs.shape[0]):
+                    np_ref = _hash_ngrams_64_batch(seqs[b], n)
+                    np.testing.assert_array_equal(out_t[b], np_ref)
+                    py_ref = np.asarray(
+                        [_hash_ngram_64(seqs[b, i : i + n], n) for i in range(seqs.shape[1] - n + 1)],
+                        dtype=np.uint64,
+                    )
+                    np.testing.assert_array_equal(out_t[b], py_ref)
+
+        # Batched VariableSuffixMemory GPU/CPU ingestion & radix compile top-K ranking
+        suf = VariableSuffixMemory(min_n=4, max_n=8, topk=4)
+        wins = torch.tensor(
+            [
+                [10, 11, 12, 13, 99, 10, 11, 12, 13, 99],
+                [10, 11, 12, 13, 42, 20, 21, 22, 23, 24],
+            ],
+            dtype=torch.long,
+            device=devs[-1],
+        )
+        added = suf.ingest_token_batch(wins)
+        self.assertGreater(added, 0)
+        entries = suf.compile()
+        self.assertGreater(entries, 0)
+        q_t = torch.tensor([[10, 11, 12, 13]], dtype=torch.long)
+        ids, probs, conf = suf.lookup_longest_match(q_t, vocab_size=256, start_pos=3)
+        self.assertGreater(float(conf[0, 0].item()), 0.0)
+        self.assertEqual(int(ids[0, 0, 0].item()), 99)
+        self.assertAlmostEqual(float(probs[0, 0, 0].item()), 2.0 / 3.0, places=5)
+        self.assertEqual(int(ids[0, 0, 1].item()), 42)
+        self.assertAlmostEqual(float(probs[0, 0, 1].item()), 1.0 / 3.0, places=5)
+
+    def test_retrieve_rag_context_skips_empty_local_shard_hits(self) -> None:
+        cfg = _tiny_v4_cfg()
+        model = JunkieV2Transformer(cfg).eval()
+        tok = _ByteTokenizer()
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = HashEngramMemory(hidden_dim=64, rank=16, ngram_sizes=(3,))
+            idx = NVMeDenseSemanticIndex(rank=16, next_k=4)
+            # First 6 vectors match query tightly but have empty text (like local_shards);
+            # 7th vector has actual text and should be surfaced via over-fetch.
+            q_ids = tok.encode("Quantum electrodynamics tests")
+            with torch.no_grad():
+                pooled = model.token_embed(torch.tensor(q_ids, dtype=torch.long)).float().mean(dim=0, keepdim=True)
+                q_vec = (pooled @ mem.basis.float()).cpu().numpy().astype(np.float32)
+            vecs = np.repeat(q_vec, 7, axis=0)
+            vecs[6] = vecs[6] * 0.99
+            texts = ["", "", "", "", "", "", "QED describes light and matter interactions cleanly."]
+            idx.add_batch(vecs, texts)
+            idx.finalize_and_save(Path(tmp) / "semantic_index", num_clusters=1, kmeans_iters=2)
+            mem.semantic_index = idx
+            rag = retrieve_rag_context(model, tok, mem, "Quantum electrodynamics tests", top_k=1, nprobe=1, min_similarity=0.1)
+            self.assertIn("QED describes light and matter interactions cleanly.", rag)
+            del idx, mem
+            gc.collect()
+
+    def test_jev_z_pred_and_open_book_infonce_gradient_flow(self) -> None:
+        model = JunkieV2Transformer(_tiny_v4_cfg(hidden_dim=64, num_heads=4, head_dim=16)).train()
+        x = torch.randint(0, 256, (2, 12), dtype=torch.long)
+        y = torch.randint(0, 256, (2, 12), dtype=torch.long)
+        y[:, :4] = -100
+        pos_lat = torch.randn(2, 4, 64)
+        ep_msk = torch.ones((2, 4), dtype=torch.bool)
+        d_lat, d_msk = build_distractor_hardened_episodic_batch(pos_lat, ep_msk, mode="distractor")
+        self.assertIsNotNone(d_lat)
+        e_lat, e_msk = build_distractor_hardened_episodic_batch(pos_lat, ep_msk, mode="empty")
+        self.assertIsNone(e_lat)
+        self.assertIsNone(e_msk)
+
+        out = model(
+            x,
+            targets=y,
+            num_loops=2,
+            compute_jev_loss=True,
+            external_episodic_latents=d_lat,
+            external_episodic_mask=d_msk,
+            return_dict=True,
+        )
+        self.assertIsNotNone(out.jev_z_pred)
+        infonce = compute_jev_memory_infonce(out.jev_z_pred, pos_lat, prompt_mask=(y == -100))
+        self.assertTrue(torch.isfinite(infonce).item())
+        total = out.lm_loss + 0.05 * out.jev_loss + 0.05 * infonce
+        total.backward()
+        grad_norm = sum(float(p.grad.abs().sum().item()) for p in model.jev_predictor.parameters() if p.grad is not None)
+        self.assertGreater(grad_norm, 0.0)
 
 
 if __name__ == "__main__":

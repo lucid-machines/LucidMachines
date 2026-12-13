@@ -5,13 +5,13 @@ from __future__ import annotations
 import gc
 import json
 import os
-from collections import Counter
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
 
+from ..kernels.fast_engram_hash import fast_hash_ngrams_64_fnv
 from .engram_memory import DeltaNetMemoryCartridge
 from .memory_cpu import DeltaNetCartridgeBank
 
@@ -19,6 +19,7 @@ _FNV64_OFFSET = np.uint64(14695981039346656037)
 _FNV64_PRIME = np.uint64(1099511628211)
 _SPLITMIX64_GAMMA = np.uint64(0x9E3779B97F4A7C15)
 _MASK64 = np.uint64(0xFFFFFFFFFFFFFFFF)
+_EMPTY_TEXT_REC = b'{"text": ""}\n'
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -78,6 +79,11 @@ def _hash_ngrams_64_batch(key_arr: np.ndarray, n: int) -> np.ndarray:
         h *= np.uint64(0x94D049BB133111EB)
         h ^= h >> np.uint64(31)
     return h
+
+
+def _hash_ngrams_64_torch(keys_2d: torch.Tensor, n: int) -> torch.Tensor:
+    """Delegate variable-suffix FNV-1a + splitmix64 hashing to the fused Triton GPU/PyTorch kernel."""
+    return fast_hash_ngrams_64_fnv(keys_2d, n)
 
 
 class NVMeDenseSemanticIndex:
@@ -231,7 +237,7 @@ class NVMeDenseSemanticIndex:
         init_idx = rng.choice(N, size=C, replace=False)
         centroids = vecs_f32[init_idx].copy()
 
-        # Spherical mini-batch / chunked k-means in pure NumPy (subsample centroids when N > 500K for speed)
+        # Spherical mini-batch / chunked k-means (CUDA Tensor Cores when available, else NumPy CPU)
         chunk = max(4096, min(65536, N))
         if N > 500_000:
             km_idx = rng.choice(N, size=500_000, replace=False)
@@ -239,29 +245,61 @@ class NVMeDenseSemanticIndex:
         else:
             km_vecs = vecs_f32
         N_km = int(km_vecs.shape[0])
-        km_assign = np.zeros((N_km,), dtype=np.int32)
-        for _ in range(max(1, int(kmeans_iters))):
-            for i0 in range(0, N_km, chunk):
-                i1 = min(N_km, i0 + chunk)
-                sims = km_vecs[i0:i1] @ centroids.T
-                km_assign[i0:i1] = np.argmax(sims, axis=1).astype(np.int32, copy=False)
-            new_cent = np.zeros_like(centroids)
-            np.add.at(new_cent, km_assign, km_vecs)
-            norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
-            empty = (norms[:, 0] <= 1e-8)
-            if np.any(empty):
-                refill = rng.choice(N_km, size=int(empty.sum()), replace=True)
-                new_cent[empty] = km_vecs[refill]
-                norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
-            centroids = (new_cent / np.maximum(norms, 1e-8)).astype(np.float32, copy=False)
-        del km_assign, km_vecs
-        gc.collect()
 
-        # Final assignment across all N vectors + reorder contiguously by cluster ID
-        assign = np.zeros((N,), dtype=np.int32)
-        for i0 in range(0, N, chunk):
-            i1 = min(N, i0 + chunk)
-            assign[i0:i1] = np.argmax(vecs_f32[i0:i1] @ centroids.T, axis=1).astype(np.int32, copy=False)
+        if torch.cuda.is_available() and N >= 10_000:
+            dev_c = torch.device("cuda")
+            centroids_g = torch.from_numpy(centroids).to(device=dev_c, dtype=torch.float32)
+            km_vecs_g = torch.from_numpy(km_vecs).to(device=dev_c, dtype=torch.float32)
+            for _ in range(max(1, int(kmeans_iters))):
+                new_cent_g = torch.zeros_like(centroids_g)
+                for i0 in range(0, N_km, chunk):
+                    i1 = min(N_km, i0 + chunk)
+                    kc = km_vecs_g[i0:i1]
+                    a_loc = torch.matmul(kc, centroids_g.t()).argmax(dim=1)
+                    new_cent_g.index_add_(0, a_loc, kc)
+                norms_g = torch.linalg.vector_norm(new_cent_g, dim=-1, keepdim=True)
+                empty_idx = torch.nonzero(norms_g[:, 0] <= 1e-8, as_tuple=False).squeeze(1)
+                if empty_idx.numel() > 0:
+                    refill = torch.randint(0, N_km, (int(empty_idx.numel()),), device=dev_c)
+                    new_cent_g[empty_idx] = km_vecs_g[refill]
+                    norms_g = torch.linalg.vector_norm(new_cent_g, dim=-1, keepdim=True)
+                centroids_g = new_cent_g / norms_g.clamp_min(1e-8)
+            del km_vecs_g, km_vecs
+
+            assign = np.zeros((N,), dtype=np.int32)
+            g_chunk = max(chunk, 262144)
+            centroids_gt = centroids_g.t().contiguous()
+            for i0 in range(0, N, g_chunk):
+                i1 = min(N, i0 + g_chunk)
+                vc = torch.from_numpy(vecs_f32[i0:i1]).to(device=dev_c, dtype=torch.float32)
+                assign[i0:i1] = torch.matmul(vc, centroids_gt).argmax(dim=1).cpu().numpy().astype(np.int32, copy=False)
+            centroids = centroids_g.cpu().numpy().astype(np.float32, copy=False)
+            del centroids_g, centroids_gt
+            torch.cuda.empty_cache()
+        else:
+            km_assign = np.zeros((N_km,), dtype=np.int32)
+            for _ in range(max(1, int(kmeans_iters))):
+                for i0 in range(0, N_km, chunk):
+                    i1 = min(N_km, i0 + chunk)
+                    sims = km_vecs[i0:i1] @ centroids.T
+                    km_assign[i0:i1] = np.argmax(sims, axis=1).astype(np.int32, copy=False)
+                new_cent = np.zeros_like(centroids)
+                np.add.at(new_cent, km_assign, km_vecs)
+                norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
+                empty = (norms[:, 0] <= 1e-8)
+                if np.any(empty):
+                    refill = rng.choice(N_km, size=int(empty.sum()), replace=True)
+                    new_cent[empty] = km_vecs[refill]
+                    norms = np.linalg.norm(new_cent, axis=-1, keepdims=True)
+                centroids = (new_cent / np.maximum(norms, 1e-8)).astype(np.float32, copy=False)
+            del km_assign, km_vecs
+            gc.collect()
+
+            # Final assignment across all N vectors + reorder contiguously by cluster ID
+            assign = np.zeros((N,), dtype=np.int32)
+            for i0 in range(0, N, chunk):
+                i1 = min(N, i0 + chunk)
+                assign[i0:i1] = np.argmax(vecs_f32[i0:i1] @ centroids.T, axis=1).astype(np.int32, copy=False)
 
         order = np.argsort(assign, kind="stable")
         sorted_assign = assign[order]
@@ -282,11 +320,15 @@ class NVMeDenseSemanticIndex:
         # Write texts.jsonl + byte offsets
         texts_tmp = root / "texts.jsonl.tmp"
         text_offsets = np.zeros((N,), dtype=np.int64)
-        with open(texts_tmp, "wb") as fp:
+        with open(texts_tmp, "wb", buffering=4 * 1024 * 1024) as fp:
             pos = 0
             for out_idx, src_idx in enumerate(order.tolist()):
                 text_offsets[out_idx] = pos
-                rec_bytes = (json.dumps({"text": all_texts[src_idx]}, ensure_ascii=False) + "\n").encode("utf-8")
+                txt = all_texts[src_idx]
+                if not txt:
+                    rec_bytes = _EMPTY_TEXT_REC
+                else:
+                    rec_bytes = (json.dumps({"text": txt}, ensure_ascii=False) + "\n").encode("utf-8")
                 fp.write(rec_bytes)
                 pos += len(rec_bytes)
         os.replace(texts_tmp, root / "texts.jsonl")
@@ -576,8 +618,11 @@ class VariableSuffixMemory:
         self.max_n = max(self.min_n, int(max_n))
         self.topk = max(1, int(topk))
 
-        # Staging counts during ingestion: (hash64, length) -> Counter(next_token)
-        self._stage_counters: dict[tuple[int, int], Counter[int]] = {}
+        # Flat compact tensor staging during ingestion (zero Python dict / Counter overhead)
+        self._stage_h: list[torch.Tensor] = []  # int64 (two's-complement uint64) on CPU
+        self._stage_n: list[torch.Tensor] = []  # uint8 on CPU
+        self._stage_nt: list[torch.Tensor] = []  # int32 on CPU
+        self._stage_count: int = 0
 
         # Compact sorted arrays built on compile()/save()/load()
         self.keys: Optional[np.ndarray] = None  # [M] uint64 sorted ascending
@@ -587,85 +632,252 @@ class VariableSuffixMemory:
         self.topk_counts: Optional[np.ndarray] = None  # [M, K] uint16
 
     def __len__(self) -> int:
+        if self._stage_h:
+            return int(self.compile())
         if self.keys is not None:
             return int(self.keys.shape[0])
-        return len(self._stage_counters)
+        return 0
+
+    def ingest_token_batch(
+        self,
+        windows_2d: np.ndarray | torch.Tensor,
+        *,
+        canonical_map: Optional[np.ndarray | torch.Tensor] = None,
+        device: Optional[torch.device] = None,
+    ) -> int:
+        """Index batched `[B, L]` token windows directly on CUDA GPU or CPU tensors."""
+        if torch.is_tensor(windows_2d):
+            arr = windows_2d.detach()
+            if arr.ndim == 1:
+                arr = arr.unsqueeze(0)
+            if device is not None and arr.device != device:
+                arr = arr.to(device=device, dtype=torch.int64, non_blocking=True)
+            else:
+                arr = arr.to(dtype=torch.int64)
+        else:
+            np_arr = np.asarray(windows_2d, dtype=np.int64)
+            if np_arr.ndim == 1:
+                np_arr = np_arr[None, :]
+            target_dev = device if device is not None else torch.device("cpu")
+            arr = torch.from_numpy(np_arr).to(device=target_dev, dtype=torch.int64)
+
+        B, L = int(arr.size(0)), int(arr.size(1))
+        if B <= 0 or L <= self.min_n:
+            return 0
+
+        if canonical_map is not None:
+            cmap_t = (
+                canonical_map.to(device=arr.device, dtype=torch.int64)
+                if torch.is_tensor(canonical_map)
+                else torch.from_numpy(np.asarray(canonical_map, dtype=np.int64)).to(device=arr.device)
+            )
+            if cmap_t.numel() > 0:
+                key_seq = cmap_t[arr.clamp(0, int(cmap_t.numel()) - 1)]
+            else:
+                key_seq = arr
+        else:
+            key_seq = arr
+
+        prefixes = key_seq[:, :-1]
+        max_n_eff = min(self.max_n, L - 1)
+        h_parts: list[torch.Tensor] = []
+        n_parts: list[torch.Tensor] = []
+        nt_parts: list[torch.Tensor] = []
+        added = 0
+        for n in range(self.min_n, max_n_eff + 1):
+            hashes = _hash_ngrams_64_torch(prefixes, n)  # [B, L - n]
+            nt = arr[:, n:]
+            valid = nt >= 0
+            if not bool(valid.any().item()):
+                continue
+            h_v = hashes[valid]
+            nt_v = nt[valid].to(torch.int32)
+            cnt_v = int(h_v.numel())
+            h_parts.append(h_v)
+            n_parts.append(torch.full((cnt_v,), n, dtype=torch.uint8, device=arr.device))
+            nt_parts.append(nt_v)
+            added += cnt_v
+
+        if added > 0:
+            self._stage_h.append(torch.cat(h_parts, dim=0).cpu())
+            self._stage_n.append(torch.cat(n_parts, dim=0).cpu())
+            self._stage_nt.append(torch.cat(nt_parts, dim=0).cpu())
+            self._stage_count += added
+        return added
 
     def ingest_token_sequence(
         self,
         tokens: Sequence[int] | np.ndarray,
         *,
-        canonical_map: Optional[np.ndarray] = None,
+        canonical_map: Optional[np.ndarray | torch.Tensor] = None,
+        device: Optional[torch.device] = None,
     ) -> int:
         """Index variable-length token prefixes `[t-n : t]` -> `tokens[t]` for `n in [min_n..max_n]`."""
-        arr = np.asarray(tokens, dtype=np.int64).reshape(-1)
-        L = int(arr.shape[0])
-        if L <= self.min_n:
+        arr = np.asarray(tokens, dtype=np.int64).reshape(1, -1)
+        return self.ingest_token_batch(arr, canonical_map=canonical_map, device=device)
+
+    def _compile_on_device(
+        self,
+        h_all: torch.Tensor,
+        n_all: torch.Tensor,
+        nt_all: torch.Tensor,
+        w_all: torch.Tensor,
+        exec_dev: torch.device,
+    ) -> int:
+        # Flip sign bit so signed int64 sort matches uint64 unsigned ascending order
+        sign_flip = -1 << 63
+        h_ord = (h_all ^ sign_flip).to(exec_dev)
+        n_d = n_all.to(exec_dev)
+        nt_d = nt_all.to(exec_dev)
+        w_d = w_all.to(exec_dev)
+
+        # Step A: Sort by (h_ord, n, nt) and reduce weights for identical (hash, length, next_tok) triples
+        sec1 = (n_d.to(torch.int64) << 32) | (nt_d.to(torch.int64) & 0xFFFFFFFF)
+        del n_d, nt_d
+        p1 = torch.argsort(sec1)
+        h_ord = h_ord[p1]
+        sec1 = sec1[p1]
+        w_d = w_d[p1]
+        del p1
+        p2 = torch.argsort(h_ord, stable=True)
+        h_ord = h_ord[p2]
+        sec1 = sec1[p2]
+        w_d = w_d[p2]
+        del p2
+
+        n_tot = int(h_ord.numel())
+        chg1 = torch.empty(n_tot, dtype=torch.bool, device=exec_dev)
+        chg1[0] = True
+        if n_tot > 1:
+            chg1[1:] = (h_ord[1:] != h_ord[:-1]) | (sec1[1:] != sec1[:-1])
+        u_idx = torch.nonzero(chg1, as_tuple=False).squeeze(1)
+        uid = chg1.to(torch.int64).cumsum(0) - 1
+        m_u = int(u_idx.numel())
+        u_w = torch.zeros(m_u, dtype=torch.int32, device=exec_dev).scatter_add_(0, uid, w_d)
+        u_h_ord = h_ord[u_idx]
+        u_sec1 = sec1[u_idx]
+        u_n = (u_sec1 >> 32).to(torch.uint8)
+        u_nt = (u_sec1 & 0xFFFFFFFF).to(torch.int32)
+        del h_ord, sec1, w_d, chg1, u_idx, uid, u_sec1
+
+        # Step B: Sort within each (h_ord, n) group by descending count u_w, ties by ascending u_nt
+        sec2 = ((-u_w.to(torch.int64)) << 32) | (u_nt.to(torch.int64) & 0xFFFFFFFF)
+        q1 = torch.argsort(sec2)
+        u_h_ord = u_h_ord[q1]
+        u_n = u_n[q1]
+        u_nt = u_nt[q1]
+        u_w = u_w[q1]
+        del q1, sec2
+        q2 = torch.argsort(u_n, stable=True)
+        u_h_ord = u_h_ord[q2]
+        u_n = u_n[q2]
+        u_nt = u_nt[q2]
+        u_w = u_w[q2]
+        del q2
+        q3 = torch.argsort(u_h_ord, stable=True)
+        u_h_ord = u_h_ord[q3]
+        u_n = u_n[q3]
+        u_nt = u_nt[q3]
+        u_w = u_w[q3]
+        del q3
+
+        g_chg = torch.empty(m_u, dtype=torch.bool, device=exec_dev)
+        g_chg[0] = True
+        if m_u > 1:
+            g_chg[1:] = (u_h_ord[1:] != u_h_ord[:-1]) | (u_n[1:] != u_n[:-1])
+        g_starts = torch.nonzero(g_chg, as_tuple=False).squeeze(1)
+        m_groups = int(g_starts.numel())
+        g_id = g_chg.to(torch.int64).cumsum(0) - 1
+        g_counts = torch.zeros(m_groups, dtype=torch.int32, device=exec_dev).scatter_add_(0, g_id, u_w)
+        g_ends = torch.empty(m_groups, dtype=torch.int64, device=exec_dev)
+        if m_groups > 1:
+            g_ends[:-1] = g_starts[1:]
+        g_ends[-1] = m_u
+        g_len = g_ends - g_starts
+
+        tk_ids = torch.full((m_groups, self.topk), -1, dtype=torch.int32, device=exec_dev)
+        tk_cnts = torch.zeros((m_groups, self.topk), dtype=torch.int32, device=exec_dev)
+        for k in range(self.topk):
+            mk = g_len > k
+            if not bool(mk.any().item()):
+                break
+            sk = g_starts[mk] + k
+            tk_ids[mk, k] = u_nt[sk]
+            tk_cnts[mk, k] = u_w[sk].clamp(0, 65535).to(torch.int32)
+
+        raw_keys_i64 = (u_h_ord[g_starts] ^ sign_flip).cpu().numpy()
+        self.keys = np.ascontiguousarray(raw_keys_i64.view(np.uint64), dtype=np.uint64)
+        self.lengths = np.ascontiguousarray(u_n[g_starts].cpu().numpy(), dtype=np.uint8)
+        self.counts = np.ascontiguousarray(g_counts.clamp(0, 0x7FFFFFFF).cpu().numpy(), dtype=np.uint32)
+        self.topk_ids = np.ascontiguousarray(tk_ids.cpu().numpy(), dtype=np.int32)
+        self.topk_counts = np.ascontiguousarray(tk_cnts.cpu().numpy(), dtype=np.uint16)
+
+        del u_h_ord, u_n, u_nt, u_w, g_chg, g_starts, g_id, g_counts, g_ends, g_len, tk_ids, tk_cnts
+        if exec_dev.type == "cuda":
+            torch.cuda.empty_cache()
+        return m_groups
+
+    def compile(self, *, device: Optional[torch.device] = None) -> int:
+        """Compile staged flat tensors into sorted arrays via CUDA/CPU radix sorting."""
+        if not self._stage_h:
+            return int(self.keys.shape[0]) if self.keys is not None else 0
+
+        h_parts: list[torch.Tensor] = list(self._stage_h)
+        n_parts: list[torch.Tensor] = list(self._stage_n)
+        nt_parts: list[torch.Tensor] = list(self._stage_nt)
+        w_parts: list[torch.Tensor] = [torch.ones(int(t.numel()), dtype=torch.int32) for t in self._stage_h]
+        self._stage_h.clear()
+        self._stage_n.clear()
+        self._stage_nt.clear()
+        self._stage_count = 0
+        gc.collect()
+
+        # Merge existing compiled entries if incremental ingest occurred
+        if (
+            self.keys is not None
+            and self.lengths is not None
+            and self.topk_ids is not None
+            and self.topk_counts is not None
+            and self.keys.size > 0
+        ):
+            k_width = int(self.topk_ids.shape[1])
+            ok_h = torch.from_numpy(self.keys.view(np.int64)).unsqueeze(1).expand(-1, k_width)
+            ok_n = torch.from_numpy(self.lengths).unsqueeze(1).expand(-1, k_width)
+            ok_nt = torch.from_numpy(self.topk_ids)
+            ok_w = torch.from_numpy(self.topk_counts.astype(np.int32, copy=False))
+            valid_old = (ok_nt >= 0) & (ok_w > 0)
+            if bool(valid_old.any().item()):
+                h_parts.append(ok_h[valid_old])
+                n_parts.append(ok_n[valid_old])
+                nt_parts.append(ok_nt[valid_old])
+                w_parts.append(ok_w[valid_old])
+
+        h_all = torch.cat(h_parts, dim=0)
+        n_all = torch.cat(n_parts, dim=0)
+        nt_all = torch.cat(nt_parts, dim=0)
+        w_all = torch.cat(w_parts, dim=0)
+        del h_parts, n_parts, nt_parts, w_parts
+
+        if h_all.numel() == 0:
+            self.keys = np.empty((0,), dtype=np.uint64)
+            self.lengths = np.empty((0,), dtype=np.uint8)
+            self.counts = np.empty((0,), dtype=np.uint32)
+            self.topk_ids = np.empty((0, self.topk), dtype=np.int32)
+            self.topk_counts = np.empty((0, self.topk), dtype=np.uint16)
             return 0
-        if canonical_map is not None and canonical_map.size > 0:
-            clip_ids = np.clip(arr, 0, canonical_map.shape[0] - 1)
-            key_seq = canonical_map[clip_ids]
-        else:
-            key_seq = arr
 
-        added = 0
-        prefixes = key_seq[:-1]
-        max_n_eff = min(self.max_n, L - 1)
-        for n in range(self.min_n, max_n_eff + 1):
-            hashes = _hash_ngrams_64_batch(prefixes, n)
-            next_toks = arr[n:]
-            for h_raw, nt_raw in zip(hashes.tolist(), next_toks.tolist()):
-                next_tok = int(nt_raw)
-                if next_tok < 0:
-                    continue
-                pair = (int(h_raw), n)
-                bucket = self._stage_counters.get(pair)
-                if bucket is None:
-                    self._stage_counters[pair] = Counter({next_tok: 1})
-                else:
-                    bucket[next_tok] += 1
-                added += 1
-        return added
-
-    def compile(self) -> int:
-        """Compile staged counters into compact sorted arrays for fast longest-suffix lookup."""
-        if not self._stage_counters:
-            return len(self)
-        # Merge existing compiled entries back if incremental ingest happened
-        if self.keys is not None and self.lengths is not None and self.topk_ids is not None and self.topk_counts is not None:
-            for i in range(int(self.keys.shape[0])):
-                pair = (int(self.keys[i]), int(self.lengths[i]))
-                bucket = self._stage_counters.setdefault(pair, Counter())
-                for k_i in range(int(self.topk_ids.shape[1])):
-                    tid = int(self.topk_ids[i, k_i])
-                    tc = int(self.topk_counts[i, k_i])
-                    if tid >= 0 and tc > 0:
-                        bucket[tid] += tc
-
-        items = sorted(self._stage_counters.items(), key=lambda kv: (kv[0][0], kv[0][1]))
-        M = len(items)
-        keys = np.zeros((M,), dtype=np.uint64)
-        lengths = np.zeros((M,), dtype=np.uint8)
-        counts = np.zeros((M,), dtype=np.uint32)
-        tk_ids = np.full((M, self.topk), -1, dtype=np.int32)
-        tk_cnts = np.zeros((M, self.topk), dtype=np.uint16)
-
-        for idx, ((h, n), cnt_map) in enumerate(items):
-            keys[idx] = np.uint64(h)
-            lengths[idx] = np.uint8(min(255, n))
-            tot = int(sum(cnt_map.values()))
-            counts[idx] = np.uint32(min(tot, 0xFFFFFFFF))
-            for j, (tid, tc) in enumerate(cnt_map.most_common(self.topk)):
-                tk_ids[idx, j] = int(tid)
-                tk_cnts[idx, j] = np.uint16(min(tc, 65535))
-
-        self.keys = keys
-        self.lengths = lengths
-        self.counts = counts
-        self.topk_ids = tk_ids
-        self.topk_counts = tk_cnts
-        self._stage_counters.clear()
-        return M
+        exec_dev = (
+            device
+            if device is not None
+            else (torch.device("cuda") if (torch.cuda.is_available() and h_all.numel() >= 100_000) else torch.device("cpu"))
+        )
+        try:
+            return self._compile_on_device(h_all, n_all, nt_all, w_all, exec_dev)
+        except torch.cuda.OutOfMemoryError:
+            if exec_dev.type == "cuda":
+                torch.cuda.empty_cache()
+                return self._compile_on_device(h_all, n_all, nt_all, w_all, torch.device("cpu"))
+            raise
 
     def save(self, dir_path: str | Path) -> Path:
         root = Path(dir_path)
@@ -912,9 +1124,10 @@ def retrieve_rag_context(
     basis_f32 = basis.detach().to(device=emb_w.device, dtype=torch.float32)
     q_np = torch.matmul(pooled, basis_f32).float().cpu().numpy()
 
+    k_req = max(1, int(top_k))
     hits_batch = sem_idx.search(
         q_np,
-        top_k=max(1, int(top_k)),
+        top_k=max(8, k_req * 4),
         nprobe=max(1, int(nprobe)),
         min_similarity=float(min_similarity),
         fetch_texts=True,
@@ -936,6 +1149,8 @@ def retrieve_rag_context(
             snip = snip[:room].rstrip()
         snippets.append(f"- {snip}")
         used += len(snip) + 3
+        if len(snippets) >= k_req:
+            break
 
     if not snippets:
         return ""

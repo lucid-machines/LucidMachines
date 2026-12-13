@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -55,21 +56,23 @@ def _load_dotenv_hf_token() -> None:
 
 def _flush_shard_decode_batch(
     tok: Any,
-    wins: list[np.ndarray],
+    wins: np.ndarray | list[np.ndarray],
 ) -> Iterator[tuple[str, np.ndarray, str]]:
-    if not wins:
+    n_w = int(wins.shape[0]) if isinstance(wins, np.ndarray) else len(wins)
+    if n_w == 0:
         return
+    id_lists = wins.tolist() if isinstance(wins, np.ndarray) else [w.tolist() for w in wins]
     if tok is not None and hasattr(tok, "decode_batch"):
         try:
-            snips = tok.decode_batch([w.tolist() for w in wins])
+            snips = tok.decode_batch(id_lists)
         except Exception:
-            snips = [str(tok.decode(w.tolist())) for w in wins]
+            snips = [str(tok.decode(ids)) for ids in id_lists]
     elif tok is not None:
-        snips = [str(tok.decode(w.tolist())) for w in wins]
+        snips = [str(tok.decode(ids)) for ids in id_lists]
     else:
-        snips = [""] * len(wins)
-    for win_arr, snip_raw in zip(wins, snips):
-        yield "local_shards", win_arr, str(snip_raw or "").strip()[:240]
+        snips = [""] * n_w
+    for idx, snip_raw in enumerate(snips):
+        yield "local_shards", wins[idx], str(snip_raw or "").strip()[:240]
 
 
 def _iter_shard_passages(
@@ -85,7 +88,6 @@ def _iter_shard_passages(
         return
     per_shard = max(1, (int(max_passages) + len(shards) - 1) // len(shards))
     yielded = 0
-    win_buf: list[np.ndarray] = []
     for sp in shards:
         if yielded >= max_passages:
             break
@@ -93,22 +95,36 @@ def _iter_shard_passages(
         n_win = max(0, int(mm.shape[0]) // int(window_tokens))
         if n_win == 0:
             continue
-        step = max(1, n_win // per_shard)
+        shard_budget = min(n_win, per_shard, int(max_passages) - yielded)
+        if n_win <= shard_budget:
+            num_slabs = 1
+            slab_wins_target = n_win
+            stride_slots = n_win
+        else:
+            num_slabs = min(16, max(1, shard_budget // 256))
+            slab_wins_target = (shard_budget + num_slabs - 1) // num_slabs
+            stride_slots = max(slab_wins_target, n_win // num_slabs)
+
         taken = 0
-        for w_idx in range(0, n_win, step):
-            if taken >= per_shard or yielded >= max_passages:
+        for s_idx in range(num_slabs):
+            if taken >= shard_budget or yielded >= max_passages:
                 break
-            p0 = w_idx * int(window_tokens)
-            p1 = p0 + int(window_tokens)
-            win_buf.append(np.asarray(mm[p0:p1], dtype=np.int64))
-            taken += 1
-            yielded += 1
-            if len(win_buf) >= int(decode_chunk):
-                yield from _flush_shard_decode_batch(tok, win_buf)
-                win_buf.clear()
-    if win_buf:
-        yield from _flush_shard_decode_batch(tok, win_buf)
-        win_buf.clear()
+            s_start = s_idx * stride_slots
+            s_count = min(shard_budget - taken, slab_wins_target, max(0, n_win - s_start))
+            if s_count <= 0:
+                break
+            t0_off = s_start * int(window_tokens)
+            t1_off = (s_start + s_count) * int(window_tokens)
+            slab = np.asarray(mm[t0_off:t1_off], dtype=np.int64).reshape(s_count, int(window_tokens))
+            if tok is None:
+                for idx in range(s_count):
+                    yield "local_shards", slab[idx], ""
+            else:
+                for b0 in range(0, s_count, int(decode_chunk)):
+                    blk = slab[b0 : b0 + int(decode_chunk)]
+                    yield from _flush_shard_decode_batch(tok, blk)
+            taken += s_count
+            yielded += s_count
 
 
 def _encode_text_to_window(tok: Any, text: str, *, window_tokens: int, min_tokens: int) -> np.ndarray | None:
@@ -218,6 +234,7 @@ def _iter_full_original_stack(
     target_passages: int,
     window_tokens: int,
     min_tokens: int,
+    decode_shard_snippets: bool = False,
 ) -> Iterator[tuple[str, np.ndarray, str]]:
     """Stream strictly original public knowledge + local shards matching full 500K target proportions."""
     scale = float(max(1, int(target_passages))) / 500_000.0
@@ -228,7 +245,12 @@ def _iter_full_original_stack(
     q_stem = max(0, int(target_passages) - q_local - q_wiki - q_edu - q_code)
 
     if shards_dir is not None and shards_dir.exists():
-        yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens, tok=tok)
+        yield from _iter_shard_passages(
+            shards_dir,
+            max_passages=q_local,
+            window_tokens=window_tokens,
+            tok=(tok if decode_shard_snippets else None),
+        )
 
     yield from _iter_hf_streaming(
         "wikimedia/wikipedia",
@@ -315,6 +337,7 @@ def _iter_mega_original_stack(
     target_passages: int,
     window_tokens: int,
     min_tokens: int,
+    decode_shard_snippets: bool = False,
 ) -> Iterator[tuple[str, np.ndarray, str]]:
     """Stream 4M+ 100% original passages across local shards, Wiki, FineWeb-Edu, Math, Code, and Human QA."""
     tot = max(1, int(target_passages))
@@ -326,7 +349,12 @@ def _iter_mega_original_stack(
     q_qa = max(0, tot - q_local - q_wiki - q_edu - q_math - q_code)
 
     if shards_dir is not None and shards_dir.exists():
-        yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens, tok=tok)
+        yield from _iter_shard_passages(
+            shards_dir,
+            max_passages=q_local,
+            window_tokens=window_tokens,
+            tok=(tok if decode_shard_snippets else None),
+        )
 
     yield from _iter_hf_streaming(
         "wikimedia/wikipedia",
@@ -587,6 +615,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--suffix_min_n", type=int, default=4)
     parser.add_argument("--suffix_max_n", type=int, default=10)
     parser.add_argument("--suffix_max_passages", type=int, default=25000)
+    parser.add_argument("--decode_shard_snippets", action="store_true", help="Decode raw uint16 shard snippets into texts.jsonl (slower)")
     parser.add_argument("--nvfp4", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -646,6 +675,11 @@ def main() -> dict[str, Any]:
         emb_w = model.token_embed.weight.detach()
     basis_dev = engram_mem.basis.detach().to(device=device, dtype=torch.float32)
     canonical_map = getattr(engram_mem, "_canonical_map", None)
+    canonical_map_dev = (
+        torch.from_numpy(np.asarray(canonical_map, dtype=np.int64)).to(device=emb_w.device)
+        if canonical_map is not None and np.asarray(canonical_map).size > 0
+        else None
+    )
 
     sem_index = NVMeDenseSemanticIndex(rank=int(engram_mem.rank), next_k=4)
     suffix_mem = VariableSuffixMemory(
@@ -665,6 +699,7 @@ def main() -> dict[str, Any]:
                 target_passages=target_total,
                 window_tokens=win_tok,
                 min_tokens=min_tok,
+                decode_shard_snippets=bool(args.decode_shard_snippets),
             )
             return
 
@@ -675,11 +710,17 @@ def main() -> dict[str, Any]:
                 target_passages=target_total,
                 window_tokens=win_tok,
                 min_tokens=min_tok,
+                decode_shard_snippets=bool(args.decode_shard_snippets),
             )
             return
 
         if args.shards_dir is not None and Path(args.shards_dir).exists():
-            yield from _iter_shard_passages(Path(args.shards_dir), max_passages=target_total, window_tokens=win_tok, tok=tok)
+            yield from _iter_shard_passages(
+                Path(args.shards_dir),
+                max_passages=target_total,
+                window_tokens=win_tok,
+                tok=(tok if args.decode_shard_snippets else None),
+            )
 
         if args.text_jsonl is not None and Path(args.text_jsonl).is_file():
             with Path(args.text_jsonl).open(encoding="utf-8") as fp:
@@ -713,7 +754,7 @@ def main() -> dict[str, Any]:
     batch_wins: list[np.ndarray] = []
     batch_txts: list[str] = []
     batch_srcs: list[str] = []
-    source_counts: dict[str, int] = {}
+    source_counts: Counter[str] = Counter()
     total_passages = 0
     total_tokens = 0
     suffix_passages = 0
@@ -723,32 +764,59 @@ def main() -> dict[str, Any]:
         if not batch_wins:
             return
         n_b = len(batch_wins)
-        pad_len = max(int(w.shape[0]) for w in batch_wins)
-        x_np = np.zeros((n_b, pad_len), dtype=np.int64)
-        mask_np = np.zeros((n_b, pad_len), dtype=np.float32)
-        nt_ids = np.full((n_b, 4), -1, dtype=np.int32)
-        nt_probs = np.zeros((n_b, 4), dtype=np.float16)
+        first_len = int(batch_wins[0].shape[0])
+        same_len = all(int(w.shape[0]) == first_len for w in batch_wins)
 
-        for bi, win in enumerate(batch_wins):
-            L = int(win.shape[0])
-            body_len = max(1, L - 1)
-            x_np[bi, :body_len] = np.clip(win[:body_len], 0, vocab_lim - 1)
-            mask_np[bi, :body_len] = 1.0
-            nt_ids[bi, 0] = int(win[-1]) % vocab_lim
-            nt_probs[bi, 0] = np.float16(1.0)
-            src = batch_srcs[bi]
-            source_counts[src] = source_counts.get(src, 0) + 1
-            total_tokens += L
-            if suffix_passages < suffix_cap and ((total_passages + bi) % suffix_stride == 0):
-                suffix_mem.ingest_token_sequence(win, canonical_map=canonical_map)
-                suffix_passages += 1
+        if same_len:
+            w_mat = np.stack(batch_wins, axis=0)
+            body_len = max(1, first_len - 1)
+            nt_ids = np.full((n_b, 4), -1, dtype=np.int32)
+            nt_ids[:, 0] = (w_mat[:, -1] % vocab_lim).astype(np.int32)
+            nt_probs = np.zeros((n_b, 4), dtype=np.float16)
+            nt_probs[:, 0] = np.float16(1.0)
+            total_tokens += n_b * first_len
+            source_counts.update(batch_srcs)
 
-        with torch.no_grad():
-            x_t = torch.from_numpy(x_np).to(device=emb_w.device)
-            m_t = torch.from_numpy(mask_np).to(device=emb_w.device).unsqueeze(-1)
-            emb_b = emb_w[x_t].float() * m_t
-            pooled_b = emb_b.sum(dim=1) / m_t.sum(dim=1).clamp_min(1.0)
-            proj_b = torch.matmul(pooled_b, basis_dev).float().cpu().numpy()
+            with torch.no_grad():
+                w_t = torch.from_numpy(w_mat).to(device=emb_w.device, dtype=torch.int64, non_blocking=True)
+                x_t = w_t[:, :body_len].clamp(0, vocab_lim - 1)
+                pooled_b = emb_w[x_t].mean(dim=1, dtype=torch.float32)
+                proj_b = torch.matmul(pooled_b, basis_dev).float().cpu().numpy()
+
+                rem_suf = max(0, suffix_cap - suffix_passages)
+                if rem_suf > 0:
+                    suf_idx = [bi for bi in range(n_b) if (total_passages + bi) % suffix_stride == 0][:rem_suf]
+                    if suf_idx:
+                        suffix_mem.ingest_token_batch(
+                            w_t[suf_idx], canonical_map=canonical_map_dev, device=emb_w.device
+                        )
+                        suffix_passages += len(suf_idx)
+        else:
+            pad_len = max(int(w.shape[0]) for w in batch_wins)
+            x_np = np.zeros((n_b, pad_len), dtype=np.int64)
+            mask_np = np.zeros((n_b, pad_len), dtype=np.float32)
+            nt_ids = np.full((n_b, 4), -1, dtype=np.int32)
+            nt_probs = np.zeros((n_b, 4), dtype=np.float16)
+
+            for bi, win in enumerate(batch_wins):
+                L = int(win.shape[0])
+                body_len = max(1, L - 1)
+                x_np[bi, :body_len] = np.clip(win[:body_len], 0, vocab_lim - 1)
+                mask_np[bi, :body_len] = 1.0
+                nt_ids[bi, 0] = int(win[-1]) % vocab_lim
+                nt_probs[bi, 0] = np.float16(1.0)
+                total_tokens += L
+                if suffix_passages < suffix_cap and ((total_passages + bi) % suffix_stride == 0):
+                    suffix_mem.ingest_token_sequence(win, canonical_map=canonical_map_dev, device=emb_w.device)
+                    suffix_passages += 1
+            source_counts.update(batch_srcs)
+
+            with torch.no_grad():
+                x_t = torch.from_numpy(x_np).to(device=emb_w.device)
+                m_t = torch.from_numpy(mask_np).to(device=emb_w.device).unsqueeze(-1)
+                emb_b = emb_w[x_t].float() * m_t
+                pooled_b = emb_b.sum(dim=1) / m_t.sum(dim=1).clamp_min(1.0)
+                proj_b = torch.matmul(pooled_b, basis_dev).float().cpu().numpy()
 
         sem_index.add_batch(proj_b, batch_txts, next_tok_ids=nt_ids, next_tok_probs=nt_probs)
         total_passages += n_b
@@ -793,13 +861,15 @@ def main() -> dict[str, Any]:
     )
 
     # Enrich index_meta.json cleanly with per-source provenance stats
+    src_counts_dict = dict(source_counts)
     meta_path = sem_root / "index_meta.json"
     if meta_path.is_file():
         meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta_obj["source_counts"] = source_counts
+        meta_obj["source_counts"] = src_counts_dict
         meta_obj["preset"] = args.preset
         meta_path.write_text(json.dumps(meta_obj, indent=2), encoding="utf-8")
 
+    suffix_mem.compile(device=device)
     suf_root = suffix_mem.save(mem_dir / "suffix_memory")
     elapsed = round(time.perf_counter() - t0, 2)
     summary = {
@@ -808,7 +878,7 @@ def main() -> dict[str, Any]:
         "suffix_memory_dir": str(suf_root),
         "suffix_stats": suffix_mem.stats(),
         "passages_processed": total_passages,
-        "source_counts": source_counts,
+        "source_counts": src_counts_dict,
         "elapsed_s": elapsed,
     }
     print(json.dumps(summary, indent=2), flush=True)

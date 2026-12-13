@@ -41,6 +41,10 @@ from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
 from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
+from lucid_machines.trainer.open_book_memory import (  # noqa: E402
+    build_distractor_hardened_episodic_batch,
+    compute_jev_memory_infonce,
+)
 
 _SQUAD_UNANSWERABLE_ANS = "I cannot answer that based on the provided context."
 
@@ -300,6 +304,8 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "disable_nvme_sync_in_train",
         "train_episodic_cross_attn",
         "jev_loss_weight",
+        "memory_infonce_weight",
+        "distractor_hardening",
         "seed",
     )
     config = {
@@ -544,6 +550,18 @@ def main() -> dict[str, Any]:
         type=float,
         default=0.05,
         help="Auxiliary JEV latent predictor loss weight during SFT (0 disables JEV supervision)",
+    )
+    parser.add_argument(
+        "--memory_infonce_weight",
+        type=float,
+        default=0.0,
+        help="Open-book InfoNCE alignment weight between JEV predictions and positive episodic latents",
+    )
+    parser.add_argument(
+        "--distractor_hardening",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Mix helpful (50%), distractor (25%), and empty (25%) episodic memory batches during training",
     )
     parser.add_argument(
         "--reset_best_val_on_warm_start",
@@ -793,6 +811,7 @@ def main() -> dict[str, Any]:
             t_loops = random.choice(loop_choices)
             ep_lat = None
             ep_msk = None
+            pos_ep_lat = None
             if (
                 bool(args.train_episodic_cross_attn)
                 and saved_sem is not None
@@ -808,8 +827,14 @@ def main() -> dict[str, Any]:
                         nprobe=4,
                         min_similarity=0.20,
                     )
+                    pos_ep_lat = ep_lat
+                if bool(args.distractor_hardening) and ep_lat is not None:
+                    r_ob = random.random()
+                    ob_mode = "helpful" if r_ob < 0.50 else ("distractor" if r_ob < 0.75 else "empty")
+                    ep_lat, ep_msk = build_distractor_hardened_episodic_batch(ep_lat, ep_msk, mode=ob_mode)
             with ctx_fn():
-                want_jev = float(args.jev_loss_weight) > 0.0
+                want_jev_loss = float(args.jev_loss_weight) > 0.0
+                want_jev = want_jev_loss or (float(args.memory_infonce_weight) > 0.0 and pos_ep_lat is not None)
                 out = model(
                     x,
                     targets=y,
@@ -833,8 +858,19 @@ def main() -> dict[str, Any]:
                         y.reshape(-1),
                         ignore_index=-100,
                     )
-                if want_jev and getattr(out, "jev_loss", None) is not None:
+                if want_jev_loss and getattr(out, "jev_loss", None) is not None:
                     loss = loss + float(args.jev_loss_weight) * out.jev_loss
+                if (
+                    float(args.memory_infonce_weight) > 0.0
+                    and pos_ep_lat is not None
+                    and getattr(out, "jev_z_pred", None) is not None
+                ):
+                    prompt_mask = y == -100
+                    loss = loss + float(args.memory_infonce_weight) * compute_jev_memory_infonce(
+                        out.jev_z_pred,
+                        pos_ep_lat,
+                        prompt_mask=prompt_mask,
+                    )
                 (loss / float(max(1, int(args.grad_accum)))).backward()
                 step_loss += float(loss.detach().item()) / float(max(1, int(args.grad_accum)))
 

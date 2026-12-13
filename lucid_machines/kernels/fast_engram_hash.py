@@ -22,6 +22,11 @@ _GOLDEN: int = -0x61C8864680B583EB
 _MASK34: int = 0x3FFFFFFFF
 _MASK37: int = 0x1FFFFFFFFF
 _MASK33: int = 0x1FFFFFFFF
+_FNV64_OFFSET_U64: int = 14695981039346656037
+_FNV64_PRIME_I64: int = 1099511628211
+_FNV_SALT_U64: int = 0x517CC1B727220A95
+_FNV_CTOK_I64: int = 0x9E3779B9
+_FNV_SM_C2: int = -0x6B2FB644ECCEEE15
 
 if is_triton_available():
     import triton
@@ -33,6 +38,38 @@ if is_triton_available():
     _MASK34_TL = tl.constexpr(_MASK34)
     _MASK37_TL = tl.constexpr(_MASK37)
     _MASK33_TL = tl.constexpr(_MASK33)
+    _FNV64_PRIME_TL = tl.constexpr(_FNV64_PRIME_I64)
+    _FNV_CTOK_TL = tl.constexpr(_FNV_CTOK_I64)
+    _FNV_SM_C2_TL = tl.constexpr(_FNV_SM_C2)
+
+    @triton.jit
+    def _triton_hash_ngrams_64_fnv_kernel(
+        keys_ptr,
+        out_ptr,
+        init_val,
+        m,
+        stride_kb,
+        stride_kl,
+        stride_ob,
+        stride_om,
+        NGRAM: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        b = tl.program_id(1)
+        offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        mask = offs < m
+        row_ptr = keys_ptr + b * stride_kb
+        h = tl.full([BLOCK_M], init_val, dtype=tl.int64)
+        for k in tl.static_range(NGRAM):
+            tok = tl.load(row_ptr + (offs + k) * stride_kl, mask=mask, other=0).to(tl.int64) & 0xFFFFFFFF
+            h = (h ^ (tok + _FNV_CTOK_TL)) * _FNV64_PRIME_TL
+        h = h ^ ((h >> 30) & _MASK34_TL)
+        h = h * _MIX_C1_TL
+        h = h ^ ((h >> 27) & _MASK37_TL)
+        h = h * _FNV_SM_C2_TL
+        h = h ^ ((h >> 31) & _MASK33_TL)
+        tl.store(out_ptr + b * stride_ob + offs * stride_om, h, mask=mask)
 
     @triton.jit
     def _triton_fused_engram_ingest_kernel(
@@ -67,7 +104,7 @@ if is_triton_available():
             h = h ^ ((h >> 30) & _MASK34_TL)
             h = h * _MIX_C1_TL
         h = h ^ ((h >> 27) & _MASK37_TL)
-        h = h * _MIX_C2_TL
+        h = h * _FNV_SM_C2_TL
         h = h ^ ((h >> 31) & _MASK33_TL)
         keys = tl.where(h == 0, 1, h)
 
@@ -130,7 +167,7 @@ if is_triton_available():
             h = h ^ ((h >> 30) & _MASK34_TL)
             h = h * _MIX_C1_TL
         h = h ^ ((h >> 27) & _MASK37_TL)
-        h = h * _MIX_C2_TL
+        h = h * _FNV_SM_C2_TL
         h = h ^ ((h >> 31) & _MASK33_TL)
         key = tl.where(h == 0, 1, h)
 
@@ -183,7 +220,7 @@ if is_triton_available():
             h = h ^ ((h >> 30) & _MASK34_TL)
             h = h * _MIX_C1_TL
         h = h ^ ((h >> 27) & _MASK37_TL)
-        h = h * _MIX_C2_TL
+        h = h * _FNV_SM_C2_TL
         h = h ^ ((h >> 31) & _MASK33_TL)
         keys = tl.where(h == 0, 1, h)
 
@@ -251,9 +288,64 @@ def compute_ngram_hashes(tokens: torch.Tensor, ngram: int) -> torch.Tensor:
         h = h ^ ((h >> 30) & _MASK34)
         h = h * _MIX_C1
     h = h ^ ((h >> 27) & _MASK37)
-    h = h * _MIX_C2
+    h = h * _FNV_SM_C2
     h = h ^ ((h >> 31) & _MASK33)
     return torch.where(h == 0, torch.ones_like(h), h)
+
+
+def fast_hash_ngrams_64_fnv(keys: torch.Tensor, ngram: int) -> torch.Tensor:
+    """Compute bit-identical signed int64 FNV-1a + SplitMix64 hashes for variable-length suffixes.
+
+    Uses a fused Triton GPU kernel on CUDA when Turbo Mode is active, with a bit-identical
+    vectorized PyTorch fallback. Supports 1-D ``[L]`` or 2-D ``[B, L]`` token ID tensors.
+    """
+    n = int(ngram)
+    squeeze_out = keys.ndim == 1
+    k2d = keys.unsqueeze(0) if squeeze_out else keys
+    if k2d.ndim != 2:
+        raise ValueError(f"Expected 1-D or 2-D keys tensor, got shape {tuple(keys.shape)}")
+
+    B, L = int(k2d.size(0)), int(k2d.size(1))
+    if n <= 0 or L < n or B <= 0:
+        empty = torch.empty((B, 0), dtype=torch.int64, device=keys.device)
+        return empty.squeeze(0) if squeeze_out else empty
+
+    m = L - n + 1
+    u = (_FNV64_OFFSET_U64 ^ ((n * _FNV_SALT_U64) & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
+    init_val = u - (1 << 64) if u >= (1 << 63) else u
+
+    if is_turbo_mode_enabled() and is_triton_available() and k2d.is_cuda:
+        try:
+            k_i64 = k2d.to(torch.int64).contiguous()
+            out = torch.empty((B, m), dtype=torch.int64, device=k_i64.device)
+            BLOCK_M = 256
+            grid = (triton.cdiv(m, BLOCK_M), B)
+            _triton_hash_ngrams_64_fnv_kernel[grid](
+                k_i64,
+                out,
+                init_val,
+                m,
+                int(k_i64.stride(0)),
+                int(k_i64.stride(1)),
+                int(out.stride(0)),
+                int(out.stride(1)),
+                NGRAM=n,
+                BLOCK_M=BLOCK_M,
+            )
+            return out.squeeze(0) if squeeze_out else out
+        except Exception:
+            pass
+
+    h = torch.full((B, m), init_val, dtype=torch.int64, device=k2d.device)
+    k_u32 = k2d.to(torch.int64) & 0xFFFFFFFF
+    for off in range(n):
+        h = (h ^ (k_u32[:, off : off + m] + _FNV_CTOK_I64)) * _FNV64_PRIME_I64
+    h = h ^ ((h >> 30) & _MASK34)
+    h = h * _MIX_C1
+    h = h ^ ((h >> 27) & _MASK37)
+    h = h * _FNV_SM_C2
+    h = h ^ ((h >> 31) & _MASK33)
+    return h.squeeze(0) if squeeze_out else h
 
 
 def _torch_engram_ingest_fallback(

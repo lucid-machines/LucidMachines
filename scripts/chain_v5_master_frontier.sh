@@ -192,6 +192,8 @@ if [ ! -f "$V5_CHAT_FINAL" ]; then
         --warmup_steps 40 \
         --min_lr_ratio 0.10 \
         --jev_loss_weight 0.05 \
+        --memory_infonce_weight 0.05 \
+        --distractor_hardening \
         --elastic_loops "2,3" \
         --train_episodic_cross_attn \
         --disable_nvme_sync_in_train \
