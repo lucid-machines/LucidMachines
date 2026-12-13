@@ -92,34 +92,32 @@ if [ ! -f "$INIT_CKPT" ]; then
     exit 1
 fi
 
-# Stage 16a: Dense-Core Laptop Turbo CPT on 39 GB shards (~32.8M tokens in BF16 at 15K-35K tok/s)
+# Stage 16a: Dense-Core Laptop Turbo CPT on 39 GB shards (~16.4M tokens in BF16 at ~9K tok/s)
 CURRENT_STAGE="stage_16a_dense_core_cpt"
 if [ ! -f "$TURBO_CPT_CKPT" ]; then
-    TURBO_CPT_STEPS="${TURBO_CPT_STEPS:-4000}"
-    log "Stage 16a: Running ${TURBO_CPT_STEPS}-step Dense-Core Laptop Turbo CPT (unfrozen embeddings + 275M core) -> ${TURBO_CPT_DIR}"
-    write_status "$CURRENT_STAGE" "running" "Dense-Core Laptop Turbo CPT (${TURBO_CPT_STEPS} steps, 39 GB local shards, BF16)"
+    TURBO_CPT_STEPS="${TURBO_CPT_STEPS:-1000}"
+    log "Stage 16a: Running ${TURBO_CPT_STEPS}-step Dense-Core Laptop Turbo CPT (unfrozen embeddings + 293M core, bs=8x4) -> ${TURBO_CPT_DIR}"
+    write_status "$CURRENT_STAGE" "running" "Dense-Core Laptop Turbo CPT (${TURBO_CPT_STEPS} steps x 16,384 tok, 39 GB shards, BF16)"
     python3 -u scripts/heal_and_grpo_junkie_v2_1.py \
         --checkpoint "$INIT_CKPT" \
         --output_dir "$TURBO_CPT_DIR" \
         --tokenizer_path triune_tokenizer.json \
-        --memory_dir "$V3_MEM" \
         --shard_dirs "data/junkie_v2_shards/junkie_stage1:0.50,data/junkie_v2_shards/junkie_knowledge_2026:0.25,data/junkie_v2_shards/junkie_reasoning_2026:0.25" \
         --sft_ratio 0.0 \
         --disable_nvme_sync_in_train \
         --dense_core_only \
         --no-freeze_embeddings \
-        --train_memory_gate \
         --heal_steps "$TURBO_CPT_STEPS" \
         --grpo_steps 0 \
-        --batch_size 4 \
+        --batch_size 8 \
         --grad_accum 4 \
         --seq_len 512 \
         --lr 3.0e-4 \
-        --elastic_loops "2,3" \
+        --elastic_loops "1,2" \
         --start_coda_alpha 1.0 \
         --end_coda_alpha 1.0 \
         --grad_ckpt_mode half \
-        --eval_every 500 \
+        --eval_every 250 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 

@@ -619,6 +619,7 @@ class JunkieV2Transformer(nn.Module):
         calm_fusion_max_lambda: float = 0.35,
         external_episodic_latents: Optional[torch.Tensor] = None,
         external_episodic_mask: Optional[torch.Tensor] = None,
+        skip_halt_metrics: bool = False,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
@@ -797,17 +798,22 @@ class JunkieV2Transformer(nn.Module):
                 z_tgt = self.ema_target.encode(h)
                 jev_losses.append(self.jev_objective(z_pred_step, z_tgt))
 
-            jev_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
-            d_val = float(rel_delta.mean().item())
-            s_val = float(surprise.mean().item())
-            state_deltas.append(d_val)
-            surprise_scores.append(s_val)
-            prev_delta = d_val
+            if skip_halt_metrics and not adaptive_halt and memory is None:
+                jev_halt = None
+                d_val = 0.0
+                s_val = 0.0
+            else:
+                jev_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
+                d_val = float(rel_delta.mean().item())
+                s_val = float(surprise.mean().item())
+                state_deltas.append(d_val)
+                surprise_scores.append(s_val)
+                prev_delta = d_val
 
-            if update_stats:
-                for blk in self.loop_core:
-                    if isinstance(blk.ffn, MoE_FFN):
-                        blk.ffn.record_expert_surprise(s_val)
+                if update_stats:
+                    for blk in self.loop_core:
+                        if isinstance(blk.ffn, MoE_FFN):
+                            blk.ffn.record_expert_surprise(s_val)
 
             if self.training and update_stats:
                 self.ema_target.update_from(self.final_norm if hasattr(self.final_norm, "weight") else None)
@@ -842,7 +848,9 @@ class JunkieV2Transformer(nn.Module):
                     h = h + delta_ep.to(device=h.device, dtype=h.dtype)
                     episodic_recalls += len(ep_hits)
 
-            should_halt = jev_halt
+            should_halt = jev_halt if jev_halt is not None else torch.zeros(
+                (B_seq,), dtype=torch.bool, device=x.device
+            )
             if active_mask is not None and t_idx >= int(self.config.min_loops):
                 tok_diff = torch.linalg.vector_norm((h - h_prev).detach().float(), dim=-1)
                 tok_norm = torch.linalg.vector_norm(h.detach().float(), dim=-1).clamp_min(1e-6)

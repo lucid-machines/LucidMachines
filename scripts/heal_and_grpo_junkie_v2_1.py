@@ -436,6 +436,7 @@ def main() -> None:
         help="Gradient checkpointing mode during Stage 9 healing",
     )
     parser.add_argument("--layer_streaming", action="store_true")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the training forward module")
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
@@ -651,6 +652,11 @@ def main() -> None:
             torch.cuda.empty_cache()
         model.set_coda_sdpa_alpha(prev_alpha)
 
+    fwd_model: nn.Module = model
+    if bool(args.compile) and device.type == "cuda" and hasattr(torch, "compile"):
+        print("[Junkie v2.1] Enabling torch.compile(mode='default') for training forward passes", flush=True)
+        fwd_model = torch.compile(model, mode="default")
+
     model.train()
     heal_log: list[dict[str, Any]] = []
     anneal_steps = max(1, int(round(0.75 * max(1, args.heal_steps))))
@@ -688,7 +694,7 @@ def main() -> None:
             want_loop_aux = (t_loops > 2 and float(args.loop_aux_weight) > 0.0)
             want_la = (lookahead_proj is not None and float(args.lookahead_weight) > 0.0 and tgt.size(1) > 2)
             with amp_ctx():
-                out = model(
+                out = fwd_model(
                     inp,
                     num_loops=t_loops,
                     adaptive_halt=False,
@@ -704,6 +710,7 @@ def main() -> None:
                     dynamic_tokenizer=dyn_tok,
                     compress_mode=args.compress_mode,
                     return_coda_hidden=want_la,
+                    skip_halt_metrics=(dense_core and engram_mem is None),
                 )
                 micro_loss = out.lm_loss + (0.05 * out.jev_loss if out.jev_loss is not None else 0.0)
                 if want_loop_aux and len(out.loop_hiddens) >= 2:
