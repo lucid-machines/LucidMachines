@@ -298,6 +298,78 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
                 self.assertTrue(np.isfinite(row["loss"]))
             self.assertTrue((Path(tmp) / "rlvr_selfplay_metrics.json").is_file())
 
+    def test_jev_calm_knn_fusion_and_hybrid_kv_cache(self) -> None:
+        from lucid_machines.model.memory_cpu import CALMMemoryLogitFuser
+
+        fuser = CALMMemoryLogitFuser(max_lambda=0.45)
+        logits = torch.zeros((1, 3, 256), dtype=torch.float32)
+        tok_ids = torch.full((1, 3, 2), 42, dtype=torch.long)
+        tok_probs = torch.full((1, 3, 2), 0.5, dtype=torch.float32)
+        mem_conf = torch.ones((1, 3), dtype=torch.float32)
+        _, lam_low = fuser(logits, tok_ids, tok_probs, mem_conf, jev_surprise=0.0)
+        _, lam_high = fuser(logits, tok_ids, tok_probs, mem_conf, jev_surprise=0.9)
+        self.assertGreater(float(lam_high.mean().item()), float(lam_low.mean().item()))
+
+        rng = np.random.default_rng(19)
+        rank = 16
+        vecs = rng.normal(size=(24, rank)).astype(np.float32)
+        texts = [f"sem knn passage {i}" for i in range(24)]
+        next_ids = np.full((24, 4), -1, dtype=np.int32)
+        next_ids[:, 0] = 77
+        next_probs = np.zeros((24, 4), dtype=np.float16)
+        next_probs[:, 0] = np.float16(1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = HashEngramMemory(hidden_dim=64, rank=rank, ngram_sizes=(3,))
+            idx = NVMeDenseSemanticIndex(rank=rank, next_k=4)
+            idx.add_batch(vecs, texts, next_tok_ids=next_ids, next_tok_probs=next_probs)
+            idx.finalize_and_save(Path(tmp) / "semantic_index", num_clusters=4, kmeans_iters=5, seed=19)
+            suf = VariableSuffixMemory(min_n=3, max_n=12, topk=4)
+            suf.ingest_token_sequence(list(range(10, 30)))
+            suf.save(Path(tmp) / "suffix_memory")
+            mem.save(tmp)
+
+            loaded_mem = HashEngramMemory.load(tmp)
+            model = JunkieV2Transformer(_tiny_v4_cfg()).eval()
+            with torch.no_grad():
+                target_full = loaded_mem.basis @ torch.from_numpy(vecs[3]).float()
+                model.jev_predictor.w2.bias = None
+                inp = torch.randint(0, 256, (1, 14), dtype=torch.long)
+                out = model(
+                    inp,
+                    memory=loaded_mem,
+                    enable_calm_logit_fusion=True,
+                    calm_fusion_max_lambda=0.45,
+                    return_dict=True,
+                )
+                self.assertEqual(tuple(out.logits.shape), (1, 14, 256))
+                self.assertIsNotNone(out.calm_fusion_lambda_mean)
+                self.assertGreaterEqual(float(out.calm_fusion_lambda_mean), 0.0)
+
+                # Verify KV-cache hybrid adaptive depth preserves up to (max_n - 1) = 11 suffix tail IDs
+                past = None
+                for step_i in range(6):
+                    step_tok = torch.tensor([[10 + step_i]], dtype=torch.long) if step_i > 0 else inp
+                    step_out = model(
+                        step_tok,
+                        num_loops=4,
+                        adaptive_halt=True,
+                        exit_policy="hybrid",
+                        memory=loaded_mem,
+                        enable_calm_logit_fusion=True,
+                        calm_fusion_max_lambda=0.45,
+                        past_key_values=past,
+                        use_cache=True,
+                        return_dict=True,
+                    )
+                    past = step_out.past_key_values
+                    self.assertIsNotNone(past)
+                self.assertEqual(int(past["tail_ids"].size(1)), 11)
+                self.assertEqual(target_full.numel(), 64)
+
+            del out, step_out, past, model, loaded_mem, idx, mem
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

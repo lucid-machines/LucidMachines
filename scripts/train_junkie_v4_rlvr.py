@@ -94,6 +94,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--kl_coef", type=float, default=0.04)
     parser.add_argument("--rft_every", type=int, default=4)
     parser.add_argument("--use_tir", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--curriculum", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--max_trainable_plastic_experts", type=int, default=8)
     parser.add_argument("--freeze_embeddings", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--nvfp4_frozen_logic_experts", action=argparse.BooleanOptionalAction, default=True)
@@ -218,9 +219,18 @@ def main() -> dict[str, Any]:
     )
 
     gen = ProgrammaticOriginalTaskGenerator(seed=int(args.seed))
-    tasks = gen.generate_mixed_tasks(int(args.num_programmatic_tasks))
-    tasks.extend(_load_gsm8k_train_tasks(args.gsm8k_train_jsonl, limit=max(0, int(args.num_programmatic_tasks) // 3)))
-    random.shuffle(tasks)
+    gsm_tasks = _load_gsm8k_train_tasks(args.gsm8k_train_jsonl, limit=max(0, int(args.num_programmatic_tasks) // 3))
+    if bool(args.curriculum):
+        tasks = gen.generate_curriculum_tasks(int(args.num_programmatic_tasks))
+        # Weave GSM8K train tasks into the medium/hard second half of the curriculum
+        mid_idx = len(tasks) // 3
+        tail = tasks[mid_idx:] + gsm_tasks
+        random.shuffle(tail)
+        tasks = tasks[:mid_idx] + tail
+    else:
+        tasks = gen.generate_mixed_tasks(int(args.num_programmatic_tasks))
+        tasks.extend(gsm_tasks)
+        random.shuffle(tasks)
     # Keep the task stream identical to an uninterrupted run after a resume.
     offset = start_step % max(1, len(tasks))
     if offset:

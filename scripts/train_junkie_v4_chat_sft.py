@@ -46,15 +46,26 @@ _SQUAD_UNANSWERABLE_ANS = "I cannot answer that based on the provided context."
 
 _DEFAULT_CHAT_SOURCE_WEIGHTS: dict[str, float] = {
     "OpenAssistant/oasst1": 0.22,
-    "OpenAssistant/oasst2": 0.23,
+    "OpenAssistant/oasst2": 0.24,
     "databricks/databricks-dolly-15k": 0.25,
     "lucid_programmatic_chat": 0.15,
     "allenai/sciq": 0.04,
     "abisee/cnn_dailymail": 0.04,
     "rajpurkar/squad_v2": 0.025,
-    "rajpurkar/squad_v2_unanswerable": 0.015,
+    "rajpurkar/squad_v2_unanswerable": 0.005,
     "mandarjoshi/trivia_qa": 0.03,
 }
+
+
+def _cosine_lr(step: int, total_steps: int, base_lr: float, warmup_steps: int, min_lr_ratio: float) -> float:
+    w = max(0, int(warmup_steps))
+    if w > 0 and step <= w:
+        return float(base_lr) * (float(step) / float(w))
+    t = max(1, int(total_steps) - w)
+    prog = min(1.0, max(0.0, float(step - w) / float(t)))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * prog))
+    min_lr = float(base_lr) * max(0.0, min(1.0, float(min_lr_ratio)))
+    return min_lr + (float(base_lr) - min_lr) * cosine
 
 
 def _load_chat_conversations(chat_jsonl: Path, *, max_rows: int = 0) -> list[list[dict[str, str]]]:
@@ -263,6 +274,10 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "chat_jsonl",
         "reasoning_jsonl",
         "reasoning_ratio",
+        "tir_jsonl",
+        "tir_ratio",
+        "warmup_steps",
+        "min_lr_ratio",
         "memory_dir",
         "cartridge_bank",
         "memory_alpha",
@@ -283,6 +298,8 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "grad_ckpt_mode",
         "balanced_sampling",
         "disable_nvme_sync_in_train",
+        "train_episodic_cross_attn",
+        "jev_loss_weight",
         "seed",
     )
     config = {
@@ -487,6 +504,10 @@ def main() -> dict[str, Any]:
     parser.add_argument("--chat_jsonl", type=Path, default=Path("data/junkie_v4_chat/human_chat_sft_train.jsonl"))
     parser.add_argument("--reasoning_jsonl", type=Path, default=Path("data/junkie_v2_sft/reasoning_math_sft_train.jsonl"))
     parser.add_argument("--reasoning_ratio", type=float, default=0.25)
+    parser.add_argument("--tir_jsonl", type=Path, default=None, help="Optional verified TIR corpus JSONL for tool/reasoning cold-start")
+    parser.add_argument("--tir_ratio", type=float, default=0.35, help="Fraction of batches sampled from --tir_jsonl")
+    parser.add_argument("--warmup_steps", type=int, default=80)
+    parser.add_argument("--min_lr_ratio", type=float, default=0.10)
     parser.add_argument("--memory_dir", type=Path, default=None)
     parser.add_argument("--cartridge_bank", type=Path, default=None)
     parser.add_argument("--memory_alpha", type=float, default=0.12)
@@ -512,6 +533,18 @@ def main() -> dict[str, Any]:
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
     parser.add_argument("--balanced_sampling", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--train_episodic_cross_attn",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Pre-fetch NVMe semantic episodic latents before forward so episodic_cross_attn trains without WDDM sync stalls",
+    )
+    parser.add_argument(
+        "--jev_loss_weight",
+        type=float,
+        default=0.05,
+        help="Auxiliary JEV latent predictor loss weight during SFT (0 disables JEV supervision)",
+    )
     parser.add_argument(
         "--reset_best_val_on_warm_start",
         action="store_true",
@@ -629,9 +662,24 @@ def main() -> dict[str, Any]:
 
     raw_reasoning_pool = _load_reasoning_as_chat(args.reasoning_jsonl)
     reasoning_pool = _filter_reasoning_for_chat(raw_reasoning_pool) if args.balanced_sampling else raw_reasoning_pool
+    tir_pool: Any = None
+    tir_count = 0
+    if args.tir_jsonl is not None and Path(args.tir_jsonl).is_file():
+        tir_tagged = _load_chat_conversations_with_sources(args.tir_jsonl)
+        random.shuffle(tir_tagged)
+        n_tir_val = min(48, max(2, len(tir_tagged) // 50)) if len(tir_tagged) > 20 else 0
+        if n_tir_val > 0:
+            val_pool.extend(msgs for _, msgs in tir_tagged[:n_tir_val])
+            tir_train_tagged = tir_tagged[n_tir_val:]
+        else:
+            tir_train_tagged = tir_tagged
+        tir_count = len(tir_train_tagged)
+        if tir_train_tagged:
+            tir_pool = _BalancedChatSampler(tir_train_tagged)
+            print(f"[ChatSFT] TIR pool mix ({tir_count:,}): {json.dumps(tir_pool.summary())}", flush=True)
     print(
         f"[ChatSFT] train_chat={len(tagged_all) - len(val_pool):,} val_chat={len(val_pool):,} "
-        f"reasoning_replay={len(reasoning_pool):,} (filtered from {len(raw_reasoning_pool):,})",
+        f"reasoning_replay={len(reasoning_pool):,} (filtered from {len(raw_reasoning_pool):,}) tir_pool={tir_count:,}",
         flush=True,
     )
 
@@ -712,24 +760,62 @@ def main() -> dict[str, Any]:
     sample_prompts = [
         "Hey! Who are you?",
         "Give me exactly 2 short bullet points on why math verification helps reasoning.",
-        "If I buy 7 notebooks at $12 each, what is the total?",
+        "If I buy 7 notebooks at $12 each, what is the total? Use <calc>...</calc> if helpful and put your final answer in \\boxed{...}.",
+        "Write a Python function `is_prime(n)` returning True iff integer n >= 2 is prime, inside ```python ... ```.",
+        "Supporting Record: Station Helios-9 is located in Oslo, specializes in niobium.\nDistractor Note: Stale Station Helios-9-Alt in Zurich should be ignored.\nQuestion: Which city hosts Station Helios-9?",
     ]
 
+    eff_tir_ratio = float(args.tir_ratio) if tir_pool is not None else 0.0
+    eff_reason_ratio = float(args.reasoning_ratio) if reasoning_pool else 0.0
     for step in range(start_step, int(args.steps) + 1):
+        cur_lr = _cosine_lr(
+            step,
+            int(args.steps),
+            float(args.lr),
+            int(args.warmup_steps),
+            float(args.min_lr_ratio),
+        )
+        optimizer.param_groups[0]["lr"] = cur_lr
+        if hasattr(optimizer, "set_lr"):
+            optimizer.set_lr(cur_lr)
         model.train()
         optimizer.zero_grad()
         step_loss = 0.0
         for _acc in range(max(1, int(args.grad_accum))):
-            use_reason = bool(reasoning_pool and random.random() < float(args.reasoning_ratio))
-            pool = reasoning_pool if use_reason else train_chat_pool
+            r_pick = random.random()
+            if tir_pool is not None and r_pick < eff_tir_ratio:
+                pool = tir_pool
+            elif reasoning_pool and r_pick < eff_tir_ratio + eff_reason_ratio:
+                pool = reasoning_pool
+            else:
+                pool = train_chat_pool
             x, y = _prepare_batch(tok, pool, batch_size=int(args.batch_size), seq_len=int(args.seq_len), vocab_lim=vocab_lim, device=device)
             t_loops = random.choice(loop_choices)
+            ep_lat = None
+            ep_msk = None
+            if (
+                bool(args.train_episodic_cross_attn)
+                and saved_sem is not None
+                and engram_mem is not None
+                and hasattr(model, "token_embed")
+            ):
+                with torch.no_grad():
+                    emb_q = model.token_embed(x)
+                    ep_lat, ep_msk, _ = saved_sem.retrieve_episodic_slots(
+                        emb_q,
+                        engram_mem.basis,
+                        top_k=4,
+                        nprobe=4,
+                        min_similarity=0.20,
+                    )
             with ctx_fn():
+                want_jev = float(args.jev_loss_weight) > 0.0
                 out = model(
                     x,
                     targets=y,
                     num_loops=int(t_loops),
                     return_dict=True,
+                    compute_jev_loss=want_jev,
                     use_chunked_ce=True,
                     ce_chunk_size=1024,
                     ignore_index=-100,
@@ -737,6 +823,8 @@ def main() -> dict[str, Any]:
                     cartridge_bank=cart_bank,
                     memory_alpha=float(args.memory_alpha),
                     enable_calm_logit_fusion=False,
+                    external_episodic_latents=ep_lat,
+                    external_episodic_mask=ep_msk,
                 )
                 loss = getattr(out, "lm_loss", None)
                 if loss is None:
@@ -745,6 +833,8 @@ def main() -> dict[str, Any]:
                         y.reshape(-1),
                         ignore_index=-100,
                     )
+                if want_jev and getattr(out, "jev_loss", None) is not None:
+                    loss = loss + float(args.jev_loss_weight) * out.jev_loss
                 (loss / float(max(1, int(args.grad_accum)))).backward()
                 step_loss += float(loss.detach().item()) / float(max(1, int(args.grad_accum)))
 

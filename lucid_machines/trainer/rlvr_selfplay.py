@@ -162,6 +162,65 @@ class ProgrammaticOriginalTaskGenerator:
             )
         return tasks
 
+    def generate_curriculum_tasks(self, n: int) -> list[VerifiableTask]:
+        """Build Easy (30%) -> Medium (40%) -> Hard (30%) tasks across math, Python, and open-book QA."""
+        total = max(1, int(n))
+        n_easy = max(1, int(round(total * 0.30)))
+        n_med = max(1, int(round(total * 0.40)))
+        n_hard = max(0, total - n_easy - n_med)
+
+        # Easy tier: 1-step math, open-book QA, basic Python
+        easy: list[VerifiableTask] = []
+        easy_py = [t for t in self.generate_python_tasks(max(2, n_easy // 3)) if "digit_sum" in t.task_id or "sum_even_squares" in t.task_id]
+        easy_math_raw = self.generate_math_tasks(max(6, n_easy * 2))
+        easy_math = [t for idx, t in enumerate(easy_math_raw) if (idx % 6) in (0, 1)][: max(1, n_easy - len(easy_py) - max(1, n_easy // 4))]
+        easy_ob = self.generate_open_book_tasks(max(1, n_easy - len(easy_py) - len(easy_math)))
+        easy = (easy_math + easy_py + easy_ob)[:n_easy]
+        self.rng.shuffle(easy)
+
+        # Medium tier: linear eqs, word problems, binomial, intermediate Python
+        med_math_raw = self.generate_math_tasks(max(6, n_med * 2))
+        med_math = [t for idx, t in enumerate(med_math_raw) if (idx % 6) in (2, 4, 5)][: max(1, int(round(n_med * 0.6)))]
+        med_py_raw = self.generate_python_tasks(max(5, n_med))
+        med_py = [t for t in med_py_raw if "gcd_pair" in t.task_id or "prefix_max" in t.task_id or "count_palindromes" in t.task_id][: max(1, int(round(n_med * 0.25)))]
+        med_ob = self.generate_open_book_tasks(max(0, n_med - len(med_math) - len(med_py)))
+        med = (med_math + med_py + med_ob)[:n_med]
+        self.rng.shuffle(med)
+
+        # Hard tier: 2x2 systems, mixed hard math + fib/is_prime Python
+        hard_math_raw = self.generate_math_tasks(max(6, n_hard * 2))
+        hard_math = [t for idx, t in enumerate(hard_math_raw) if (idx % 6) in (3, 2, 5)][: max(1, int(round(n_hard * 0.65)))]
+        hard_py: list[VerifiableTask] = []
+        for idx in range(max(1, n_hard - len(hard_math))):
+            if idx % 2 == 0:
+                hard_py.append(
+                    VerifiableTask(
+                        task_id=f"orig_py_fib_hard_{idx}",
+                        category="python",
+                        prompt=format_conversation(
+                            [{"role": "user", "content": "Write a Python function `fib(n)` returning the n-th Fibonacci number (fib(0)=0, fib(1)=1) inside ```python ... ```."}],
+                            add_generation_prompt=True,
+                        ),
+                        test_code="if fib(0) != 0 or fib(1) != 1 or fib(10) != 55:\n    raise ValueError('fib failed')",
+                    )
+                )
+            else:
+                hard_py.append(
+                    VerifiableTask(
+                        task_id=f"orig_py_is_prime_hard_{idx}",
+                        category="python",
+                        prompt=format_conversation(
+                            [{"role": "user", "content": "Write a Python function `is_prime(n)` returning True iff integer n >= 2 is prime, inside ```python ... ```."}],
+                            add_generation_prompt=True,
+                        ),
+                        test_code="if is_prime(1) or not is_prime(2) or not is_prime(29) or is_prime(51):\n    raise ValueError('is_prime failed')",
+                    )
+                )
+        hard = (hard_math + hard_py)[:n_hard]
+        self.rng.shuffle(hard)
+        combined = easy + med + hard
+        return combined[:total] if len(combined) >= total else (combined + self.generate_mixed_tasks(total - len(combined)))
+
     def generate_mixed_tasks(
         self,
         n: int,
@@ -365,7 +424,7 @@ class SelfBootstrappingRLVRTrainer:
     def _rft_replay_step(self) -> Optional[float]:
         if not self.verified_traces:
             return None
-        prompt_t, comp_t = self.verified_traces[-1]
+        prompt_t, comp_t = random.choice(self.verified_traces)
         p_ids = self._encode(prompt_t)
         c_ids = self._encode(comp_t)
         if not p_ids or not c_ids:
@@ -448,6 +507,22 @@ class SelfBootstrappingRLVRTrainer:
         reward_t = torch.tensor(rewards, device=self.device, dtype=torch.float32)
         mean_r = reward_t.mean()
         std_r = reward_t.std(unbiased=False)
+        if float(std_r.item()) < 1e-6 and float(mean_r.item()) <= 1e-6:
+            self.step_idx += 1
+            rft_loss = self._rft_replay_step() if self.verified_traces else None
+            return {
+                "step": float(self.step_idx),
+                "task_id": task.task_id,
+                "category": task.category,
+                "loss": 0.0,
+                "pg_loss": 0.0,
+                "kl_loss": 0.0,
+                "mean_reward": float(mean_r.item()),
+                "max_reward": float(reward_t.max().item()),
+                "verified_traces": len(self.verified_traces),
+                "rft_loss": float(rft_loss) if rft_loss is not None else -1.0,
+                "dt": time.perf_counter() - step_t0,
+            }
         adv = (reward_t - mean_r) / (std_r + 1e-6)
 
         t0 = time.perf_counter()

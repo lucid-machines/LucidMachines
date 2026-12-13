@@ -399,6 +399,7 @@ def main() -> None:
         help="Gradient checkpointing mode during Stage 9 healing",
     )
     parser.add_argument("--layer_streaming", action="store_true")
+    parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -474,6 +475,10 @@ def main() -> None:
     engram_mem: Optional[HashEngramMemory] = None
     if args.memory_dir is not None and (args.memory_dir / "memory_meta.json").is_file():
         engram_mem = HashEngramMemory.load(args.memory_dir)
+        if bool(args.disable_nvme_sync_in_train):
+            engram_mem.semantic_index = None
+            engram_mem.suffix_memory = None
+            print("[Junkie v2.1] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
     param_roles: dict[str, str] = {}
     if args.train_memory_gate:

@@ -678,7 +678,8 @@ class JunkieV2Transformer(nn.Module):
                 x = x + delta_eng.to(device=x.device, dtype=x.dtype)
             if caching:
                 ng = getattr(memory, "ngram_sizes", (2, 3)) or (2, 3)
-                max_tail = max(2, int(max(ng)) - 1)
+                suf_max_n = int(getattr(getattr(memory, "suffix_memory", None), "max_n", 0) or 0)
+                max_tail = max(2, int(max(ng)) - 1, suf_max_n - 1)
                 new_tail_ids = lookup_ids[:, -max_tail:].detach().clone()
         elif caching:
             tail_ids = past_key_values.get("tail_ids") if past_key_values is not None else None
@@ -799,7 +800,11 @@ class JunkieV2Transformer(nn.Module):
                 and hasattr(memory, "retrieve_episodic_slots")
                 and (t_idx == 1 or s_val >= float(getattr(memory, "recall_surprise_threshold", 0.08)))
             ):
-                ep_lat, ep_msk, ep_hits = memory.retrieve_episodic_slots(z_pred_step, top_k=4, min_similarity=0.18)
+                q_ep = (
+                    0.5 * F.normalize(z_pred_step.float(), dim=-1)
+                    + 0.5 * F.normalize(h_prelude.float(), dim=-1)
+                ).to(dtype=h.dtype)
+                ep_lat, ep_msk, ep_hits = memory.retrieve_episodic_slots(q_ep, top_k=4, min_similarity=0.18)
                 if bool(ep_msk.any().item()):
                     accum_ep_latents.append(ep_lat)
                     accum_ep_masks.append(ep_msk)
@@ -882,12 +887,17 @@ class JunkieV2Transformer(nn.Module):
                     episodic_slots_used = int(external_episodic_mask.sum().item())
                 else:
                     episodic_slots_used = int(external_episodic_latents.size(0) * external_episodic_latents.size(1))
+                if episodic_slots_used > 0:
+                    precomputed_logits = None
             elif accum_ep_latents:
                 cat_lat = torch.cat(accum_ep_latents, dim=1)[:, :12, :]
                 cat_msk = torch.cat(accum_ep_masks, dim=1)[:, :12]
                 h = h + self.episodic_cross_attn(h, cat_lat, cat_msk)
                 episodic_slots_used = int(cat_msk.sum().item())
+                if episodic_slots_used > 0:
+                    precomputed_logits = None
 
+        mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
         lm_loss_val: Optional[torch.Tensor] = None
         coda_hidden_val: Optional[torch.Tensor] = None
         calm_fusion_lambda_mean = 0.0
@@ -942,8 +952,64 @@ class JunkieV2Transformer(nn.Module):
                 tok_ids_m, tok_probs_m, mem_conf_m = memory.retrieve_engram_next_token_dist(
                     lookup_ids, self.vocab_size, start_pos=engram_start_pos
                 )
+                sem_idx = getattr(memory, "semantic_index", None)
+                if (
+                    not torch.is_grad_enabled()
+                    and sem_idx is not None
+                    and len(sem_idx) > 0
+                    and hasattr(memory, "basis")
+                ):
+                    with torch.no_grad():
+                        z_pred_final = self.jev_predictor(h)
+                        q_sem = (
+                            0.5 * F.normalize(z_pred_final.float(), dim=-1)
+                            + 0.5 * F.normalize(h_prelude.float(), dim=-1)
+                        ).to(dtype=h.dtype)
+                        q_tail = q_sem[:, -32:, :] if T_seq > 32 else q_sem
+                        tok_ids_s, tok_probs_s, mem_conf_s = sem_idx.retrieve_knn_next_token_dist(
+                            q_tail,
+                            memory.basis,
+                            self.vocab_size,
+                            top_k=8,
+                            nprobe=4,
+                            min_similarity=0.22,
+                        )
+                    dev_l = logits.device
+                    tok_ids_s = tok_ids_s.to(dev_l)
+                    tok_probs_s = tok_probs_s.to(dev_l)
+                    mem_conf_s = mem_conf_s.to(dev_l)
+                    if T_seq > 32:
+                        pad_t = T_seq - int(q_tail.size(1))
+                        k_s = int(tok_ids_s.size(-1))
+                        tok_ids_s = torch.cat(
+                            [torch.full((B_seq, pad_t, k_s), -1, dtype=tok_ids_s.dtype, device=dev_l), tok_ids_s],
+                            dim=1,
+                        )
+                        tok_probs_s = torch.cat(
+                            [torch.zeros((B_seq, pad_t, k_s), dtype=tok_probs_s.dtype, device=dev_l), tok_probs_s],
+                            dim=1,
+                        )
+                        mem_conf_s = torch.cat(
+                            [torch.zeros((B_seq, pad_t), dtype=mem_conf_s.dtype, device=dev_l), mem_conf_s],
+                            dim=1,
+                        )
+                    tok_ids_m = tok_ids_m.to(dev_l)
+                    tok_probs_m = tok_probs_m.to(dev_l).float() * mem_conf_m.to(dev_l).float().unsqueeze(-1)
+                    tok_probs_s = tok_probs_s.float() * mem_conf_s.float().unsqueeze(-1)
+                    tok_ids_m = torch.cat([tok_ids_m, tok_ids_s], dim=-1)
+                    tok_probs_m = torch.cat([tok_probs_m, tok_probs_s], dim=-1)
+                    c_m = mem_conf_m.to(dev_l).float()
+                    c_s = mem_conf_s.float()
+                    mem_conf_m = (c_m + c_s - c_m * c_s).clamp(0.0, 1.0)
                 fuser = self.calm_logit_fuser or CALMMemoryLogitFuser(max_lambda=float(calm_fusion_max_lambda))
-                logits, lam_t = fuser(logits, tok_ids_m, tok_probs_m, mem_conf_m)
+                logits, lam_t = fuser(
+                    logits,
+                    tok_ids_m,
+                    tok_probs_m,
+                    mem_conf_m,
+                    jev_surprise=mean_surp,
+                    max_lambda_override=(float(calm_fusion_max_lambda) if enable_calm_logit_fusion else None),
+                )
                 calm_fusion_lambda_mean = float(lam_t.mean().item()) if lam_t.numel() > 0 else 0.0
             if targets is not None:
                 lm_loss_val = fast_cross_entropy(
@@ -955,8 +1021,6 @@ class JunkieV2Transformer(nn.Module):
 
         if not return_dict:
             return (logits if logits is not None else lm_loss_val), None  # type: ignore[return-value]
-
-        mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
         jev_loss_val = torch.stack(jev_losses).mean() if jev_losses else None
         out_cache = (
             {

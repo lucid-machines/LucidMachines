@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import gc
 import json
 import math
@@ -44,8 +45,10 @@ from lucid_machines.inference import (
 from lucid_machines.kernels.dispatcher import set_turbo_mode
 from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge, HashEngramMemory
 from lucid_machines.model.fp4 import convert_to_nvfp4
+from lucid_machines.model.jev import CALMJEVCalibrationResult, ConformalCALMHaltingCalibrator
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer
 from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank
+from lucid_machines.model.semantic_memory import retrieve_rag_context
 from lucid_machines.runtime.capabilities import PrecisionCapabilities
 from lucid_machines.trainer.jev_tree_search import JEVSurpriseTreeSearcher
 from lucid_machines.trainer.tool_reasoning import ToolIntegratedReasoningEngine
@@ -296,9 +299,9 @@ def _forward_with_mode(
             "loops_4": (4, False, "jev"),
             "cortex": (4, False, "jev"),
             "reflex": (1, False, "jev"),
-            "adaptive_calm": (4, True, "calm_jev"),
-            "calm": (4, True, "calm_jev"),
-            "calm_entropy_guard": (4, True, "calm_jev"),
+            "adaptive_calm": (4, True, "hybrid"),
+            "calm": (4, True, "hybrid"),
+            "calm_entropy_guard": (4, True, "hybrid"),
         }
         if mode not in mode_map:
             raise ValueError(f"Unknown JunkieV2 eval mode: {mode!r}")
@@ -314,6 +317,7 @@ def _forward_with_mode(
                 num_loops=num_loops,
                 adaptive_halt=adapt,
                 exit_policy=policy,
+                calm_entropy_beta=float(calm_entropy_beta),
                 return_dict=True,
                 update_stats=False,
                 memory=memory,
@@ -985,6 +989,7 @@ def evaluate_model_on_tasks(
     eval_batch_size: int = 0,
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
+    use_nvme_rag: bool = False,
 ) -> dict[str, Any]:
     """Run multiple-choice & generative evaluation and exit-compute accounting across modes."""
     dev = device or next(model.parameters()).device
@@ -1003,6 +1008,24 @@ def evaluate_model_on_tasks(
         base_vocab_sz = raw_tok_sz
 
     task_datasets = {t: _load_task_examples(t, max_samples=max_samples) for t in tasks}
+    if bool(use_nvme_rag) and memory is not None and getattr(memory, "semantic_index", None) is not None:
+        rag_hits = 0
+        for t_items in task_datasets.values():
+            for it in t_items:
+                raw_ctx = str(it.get("context") or "")
+                rag_blk = retrieve_rag_context(
+                    model,
+                    tokenizer,
+                    memory,
+                    raw_ctx,
+                    top_k=2,
+                    min_similarity=0.34,
+                    max_chars=360,
+                )
+                if rag_blk:
+                    it["context"] = f"{rag_blk}\n\n{raw_ctx}"
+                    rag_hits += 1
+        print(f"[Eval RAG] Enriched {rag_hits} evaluation prompts with NVMe semantic snippets", flush=True)
     results: dict[str, Any] = {
         "tasks": tasks,
         "modes": {},
@@ -1010,6 +1033,7 @@ def evaluate_model_on_tasks(
         "calm_entropy_beta": calm_entropy_beta,
         "calm_calib_entropy": calm_calib_entropy,
         "memory_enabled": bool(memory is not None or memory_cartridge is not None),
+        "nvme_rag_enabled": bool(use_nvme_rag),
     }
 
     for mode in modes:
@@ -1386,12 +1410,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--calm_tau", type=float, default=0.20)
     p.add_argument("--calm_entropy_beta", type=float, default=0.25)
     p.add_argument("--calm_calib_entropy", type=float, default=3.5)
+    p.add_argument("--auto_calibrate_calm", action="store_true", help="Run split-conformal CALM+JEV calibration before eval")
+    p.add_argument("--calm_calib_json", type=Path, default=None, help="Path to load/save ConformalCALMHaltingCalibrator JSON")
     p.add_argument("--device", type=str, default="auto", choices=("auto", "cuda", "cpu"))
     p.add_argument("--nvfp4", action="store_true", help="Pack loaded weights into 4-bit NVFP4Linear for low-VRAM evaluation")
     p.add_argument("--memory_dir", type=Path, default=None, help="Optional HashEngramMemory + DeltaNet cartridge directory")
     p.add_argument("--cartridge_bank", type=Path, default=None, help="Optional topic-clustered DeltaNetCartridgeBank directory")
     p.add_argument("--memory_alpha", type=float, default=0.12)
     p.add_argument("--calm_logit_fusion", action="store_true", help="Enable CALM-gated sparse Top-K memory logit fusion at output head")
+    p.add_argument("--nvme_rag", action="store_true", help="Prepend high-cosine NVMe semantic snippets (<memory>) to prompts")
     p.add_argument("--calm_fusion_max_lambda", type=float, default=0.35, help="Max blend weight for CALM memory logit fusion")
     p.add_argument("--gsm8k_max_new_tokens", type=int, default=96)
     p.add_argument("--gsm8k_samples", type=int, default=1, help="Number of traces per GSM8K prompt (>1 uses JEV surprise-guided voting)")
@@ -1543,6 +1570,80 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
 
+    calm_calib_summary: Optional[dict[str, Any]] = None
+    if isinstance(model, JunkieV2Transformer):
+        calib_path = Path(args.calm_calib_json) if args.calm_calib_json is not None else None
+        if calib_path is not None and calib_path.is_file():
+            raw_cal = json.loads(calib_path.read_text(encoding="utf-8"))
+            raw_weights = tuple(float(w) for w in raw_cal.get("weights", (0.5, 0.25, 0.25)))
+            cal_res = CALMJEVCalibrationResult(
+                target_agreement=float(raw_cal["target_agreement"]),
+                certified_agreement=float(raw_cal["certified_agreement"]),
+                calibrated_calm_threshold=float(raw_cal["calibrated_calm_threshold"]),
+                calibrated_delta_threshold=float(raw_cal["calibrated_delta_threshold"]),
+                calibrated_surprise_threshold=float(raw_cal["calibrated_surprise_threshold"]),
+                calibrated_hybrid_threshold=float(raw_cal["calibrated_hybrid_threshold"]),
+                baseline_entropy=float(raw_cal["baseline_entropy"]),
+                avg_loops_used=float(raw_cal["avg_loops_used"]),
+                ref_loops=int(raw_cal["ref_loops"]),
+                avg_loops_saved=float(raw_cal["avg_loops_saved"]),
+                auroc_calm=float(raw_cal["auroc_calm"]),
+                auroc_jev=float(raw_cal["auroc_jev"]),
+                auroc_hybrid=float(raw_cal["auroc_hybrid"]),
+                num_tokens=int(raw_cal["num_tokens"]),
+                weights=(raw_weights[0], raw_weights[1], raw_weights[2]),
+            )
+            model.halting_gate.apply_calibration(cal_res)
+            model.halting_gate.calm_entropy_beta = float(args.calm_entropy_beta)
+            calm_calib_summary = raw_cal
+            print(
+                f"[CALM+JEV Calib] Loaded {calib_path}: hybrid_tau={cal_res.calibrated_hybrid_threshold:.4f} "
+                f"calm_tau={cal_res.calibrated_calm_threshold:.4f} avg_loops_saved={cal_res.avg_loops_saved:.2f}",
+                flush=True,
+            )
+        elif args.auto_calibrate_calm and tasks and any(
+            m in {"adaptive_calm", "calm", "calm_entropy_guard"} for m in modes
+        ):
+            cal_items = _load_task_examples(tasks[0], min(16, max(4, int(args.max_samples))))
+            calib_batches: list[torch.Tensor] = []
+            v_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
+            for item in cal_items[:16]:
+                ctx_txt = str(item.get("context", "")).strip()
+                if not ctx_txt:
+                    continue
+                c_ids = [int(t) % v_lim for t in list(tok.encode(ctx_txt).ids)[:128]]
+                if c_ids:
+                    calib_batches.append(torch.tensor([c_ids], dtype=torch.long))
+            if calib_batches:
+                amp_cal = (
+                    torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                    if device.type == "cuda"
+                    else contextlib.nullcontext()
+                )
+                with amp_cal:
+                    cal_res = ConformalCALMHaltingCalibrator.calibrate(
+                        model,
+                        calib_batches,
+                        ref_loops=4,
+                        alpha=0.05,
+                    )
+                model.halting_gate.apply_calibration(cal_res)
+                model.halting_gate.calm_entropy_beta = float(args.calm_entropy_beta)
+                calm_calib_summary = dataclasses.asdict(cal_res)
+                print(
+                    f"[CALM+JEV Calib] Calibrated on {len(calib_batches)} prompts: "
+                    f"hybrid_tau={cal_res.calibrated_hybrid_threshold:.4f} calm_tau={cal_res.calibrated_calm_threshold:.4f} "
+                    f"auroc_calm={cal_res.auroc_calm:.3f} auroc_jev={cal_res.auroc_jev:.3f} "
+                    f"auroc_hybrid={cal_res.auroc_hybrid:.3f} avg_loops_saved={cal_res.avg_loops_saved:.2f}",
+                    flush=True,
+                )
+                if calib_path is not None:
+                    calib_path.parent.mkdir(parents=True, exist_ok=True)
+                    calib_path.write_text(json.dumps(calm_calib_summary, indent=2) + "\n", encoding="utf-8")
+        elif model.halting_gate.calm_margin_threshold == 0.0 and float(args.calm_tau) > 0.0:
+            model.halting_gate.calm_margin_threshold = float(args.calm_tau)
+            model.halting_gate.calm_entropy_beta = float(args.calm_entropy_beta)
+
     lm_eval_summary: Any = None
     if args.use_lm_eval:
         try:
@@ -1597,11 +1698,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         eval_batch_size=args.eval_batch_size,
         dynamic_tokenizer=dyn_tok,
         compress_mode=str(args.compress_mode),
+        use_nvme_rag=bool(args.nvme_rag),
     )
     payload = {
         "hardware": get_system_telemetry(),
         "checkpoint": ckpt_label,
         "model_meta": model_meta,
+        "calm_jev_calibration": calm_calib_summary,
         "lm_eval": lm_eval_summary,
         **eval_out,
     }

@@ -848,3 +848,65 @@ class DomainCartridgeRouter:
             "domains": {name: bank.stats() for name, bank in self.banks.items()},
             "num_domains": len(self.banks),
         }
+
+
+@torch.no_grad()
+def retrieve_rag_context(
+    model: Any,
+    tokenizer: Any,
+    memory: Any,
+    query_text: str,
+    *,
+    top_k: int = 2,
+    nprobe: int = 8,
+    min_similarity: float = 0.32,
+    max_chars: int = 420,
+) -> str:
+    """Query NVMeDenseSemanticIndex with query text and format unique retrieved snippets in <memory> tags."""
+    sem_idx = getattr(memory, "semantic_index", None) if memory is not None else None
+    basis = getattr(memory, "basis", None) if memory is not None else None
+    if sem_idx is None or basis is None or len(sem_idx) == 0 or not hasattr(model, "token_embed"):
+        return ""
+    q_txt = str(query_text or "").strip()
+    if not q_txt or tokenizer is None:
+        return ""
+    enc = tokenizer.encode(q_txt)
+    ids = [int(x) for x in (enc.ids if hasattr(enc, "ids") else enc)]
+    if not ids:
+        return ""
+
+    emb_w = model.token_embed.weight
+    v_lim = max(1, int(emb_w.size(0)))
+    ids_t = torch.tensor([i % v_lim for i in ids[:128]], dtype=torch.long, device=emb_w.device)
+    pooled = emb_w[ids_t].detach().float().mean(dim=0, keepdim=True)
+    basis_f32 = basis.detach().to(device=emb_w.device, dtype=torch.float32)
+    q_np = torch.matmul(pooled, basis_f32).float().cpu().numpy()
+
+    hits_batch = sem_idx.search(
+        q_np,
+        top_k=max(1, int(top_k)),
+        nprobe=max(1, int(nprobe)),
+        min_similarity=float(min_similarity),
+        fetch_texts=True,
+    )
+    hits = hits_batch[0] if hits_batch else []
+    snippets: list[str] = []
+    seen: set[str] = set()
+    budget = max(80, int(max_chars))
+    used = 0
+    for hit in hits:
+        snip = " ".join(str(hit.get("text") or "").split()).strip()
+        if not snip or snip in seen:
+            continue
+        seen.add(snip)
+        room = budget - used
+        if room <= 24:
+            break
+        if len(snip) > room:
+            snip = snip[:room].rstrip()
+        snippets.append(f"- {snip}")
+        used += len(snip) + 3
+
+    if not snippets:
+        return ""
+    return "<memory>\n" + "\n".join(snippets) + "\n</memory>"

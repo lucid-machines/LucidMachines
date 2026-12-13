@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any, Optional
 
 import torch
@@ -13,6 +14,7 @@ from lucid_machines.data.chat_format import (
     format_conversation,
     strip_stop_sequences,
 )
+from lucid_machines.model.semantic_memory import retrieve_rag_context
 from lucid_machines.trainer.tool_reasoning import execute_closed_tool_tags
 
 
@@ -30,14 +32,18 @@ class JunkieChatSession:
         cartridge: Optional[Any] = None,
         cartridge_bank: Optional[Any] = None,
         memory_alpha: float = 0.12,
-        enable_calm_logit_fusion: bool = False,
+        enable_calm_logit_fusion: Optional[bool] = None,
         calm_fusion_max_lambda: float = 0.35,
         use_tir: bool = True,
         num_loops: int = 4,
-        adaptive_calm: bool = False,
+        adaptive_calm: bool = True,
+        exit_policy: str = "hybrid",
         max_turns: int = 12,
         max_tool_calls: int = 4,
         sandbox_timeout: int = 3,
+        use_nvme_rag: bool = True,
+        rag_top_k: int = 2,
+        rag_min_sim: float = 0.34,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -47,14 +53,18 @@ class JunkieChatSession:
         self.cartridge = cartridge
         self.cartridge_bank = cartridge_bank
         self.memory_alpha = float(memory_alpha)
-        self.enable_calm_logit_fusion = bool(enable_calm_logit_fusion)
+        self.enable_calm_logit_fusion = (memory is not None) if enable_calm_logit_fusion is None else bool(enable_calm_logit_fusion)
         self.calm_fusion_max_lambda = float(calm_fusion_max_lambda)
         self.use_tir = bool(use_tir)
         self.num_loops = max(1, int(num_loops))
         self.adaptive_calm = bool(adaptive_calm)
+        self.exit_policy = str(exit_policy)
         self.max_turns = max(1, int(max_turns))
         self.max_tool_calls = max(0, int(max_tool_calls))
         self.sandbox_timeout = max(1, int(sandbox_timeout))
+        self.use_nvme_rag = bool(use_nvme_rag)
+        self.rag_top_k = max(1, int(rag_top_k))
+        self.rag_min_sim = float(rag_min_sim)
         self.history: list[dict[str, str]] = []
 
     def reset(self) -> None:
@@ -68,36 +78,53 @@ class JunkieChatSession:
     def _decode(self, ids: list[int]) -> str:
         return str(self.tokenizer.decode(ids))
 
-    def _forward_next_logits(self, inp: torch.Tensor) -> tuple[torch.Tensor, float]:
-        try:
-            out = self.model(
-                inp,
-                num_loops=self.num_loops,
-                adaptive_halt=self.adaptive_calm,
-                return_dict=True,
-                memory=self.memory,
-                memory_cartridge=self.cartridge,
-                cartridge_bank=self.cartridge_bank,
-                memory_alpha=self.memory_alpha,
-                enable_calm_logit_fusion=self.enable_calm_logit_fusion,
-                calm_fusion_max_lambda=self.calm_fusion_max_lambda,
-            )
-        except TypeError:
-            out = self.model(inp)
+    def _forward_next_logits(
+        self,
+        inp: torch.Tensor,
+        *,
+        past_key_values: Optional[Any] = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, float, Optional[Any]]:
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if self.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with amp_ctx:
+            try:
+                out = self.model(
+                    inp,
+                    num_loops=self.num_loops,
+                    adaptive_halt=self.adaptive_calm,
+                    exit_policy=self.exit_policy,
+                    return_dict=True,
+                    memory=self.memory,
+                    memory_cartridge=self.cartridge,
+                    cartridge_bank=self.cartridge_bank,
+                    memory_alpha=self.memory_alpha,
+                    enable_calm_logit_fusion=self.enable_calm_logit_fusion,
+                    calm_fusion_max_lambda=self.calm_fusion_max_lambda,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                )
+            except TypeError:
+                out = self.model(inp)
 
         if isinstance(out, tuple):
             logits = out[0]
             state = out[1] if len(out) > 1 and isinstance(out[1], dict) else {}
+            next_kv = state.get("past_key_values")
         else:
             logits = getattr(out, "logits", out)
             state = out if isinstance(out, dict) else {}
+            next_kv = getattr(out, "past_key_values", None)
 
         surp = 0.0
         if isinstance(state, dict) and state.get("mean_surprise") is not None:
             surp = float(state["mean_surprise"])
         elif hasattr(out, "mean_surprise") and out.mean_surprise is not None:
             surp = float(out.mean_surprise)
-        return logits[0, -1].detach().float(), surp
+        return logits[0, -1].detach().float(), surp, next_kv
 
     @staticmethod
     def _sample_with_penalty(
@@ -149,7 +176,19 @@ class JunkieChatSession:
         was_training = bool(getattr(self.model, "training", False))
         self.model.eval()
         try:
-            turn_msgs = [*self.history, {"role": "user", "content": user_txt}]
+            prompt_user_txt = user_txt
+            if self.use_nvme_rag and self.memory is not None:
+                rag_blk = retrieve_rag_context(
+                    self.model,
+                    self.tokenizer,
+                    self.memory,
+                    user_txt,
+                    top_k=self.rag_top_k,
+                    min_similarity=self.rag_min_sim,
+                )
+                if rag_blk:
+                    prompt_user_txt = f"{rag_blk}\n\n{user_txt}"
+            turn_msgs = [*self.history, {"role": "user", "content": prompt_user_txt}]
             prompt_str = format_conversation(
                 turn_msgs,
                 system_prompt=self.system_prompt,
@@ -165,11 +204,22 @@ class JunkieChatSession:
             tool_calls: list[dict[str, Any]] = []
             surp_sum = 0.0
             steps = 0
+            past_kv: Optional[Any] = None
+            pending_ids: list[int] = list(full_ids[-max_seq:])
 
             while len(gen_ids) < int(max_new_tokens):
-                win = full_ids[-max_seq:]
-                inp = torch.tensor(win, dtype=torch.long, device=self.device).unsqueeze(0)
-                next_logits, surp = self._forward_next_logits(inp)
+                if past_kv is not None and len(full_ids) <= max_seq and pending_ids:
+                    inp = torch.tensor(pending_ids, dtype=torch.long, device=self.device).unsqueeze(0)
+                    next_logits, surp, past_kv = self._forward_next_logits(
+                        inp, past_key_values=past_kv, use_cache=True
+                    )
+                else:
+                    past_kv = None
+                    win = full_ids[-max_seq:]
+                    inp = torch.tensor(win, dtype=torch.long, device=self.device).unsqueeze(0)
+                    next_logits, surp, past_kv = self._forward_next_logits(
+                        inp, past_key_values=None, use_cache=True
+                    )
                 tok = self._sample_with_penalty(
                     next_logits,
                     gen_ids,
@@ -179,6 +229,7 @@ class JunkieChatSession:
                 )
                 full_ids.append(tok)
                 gen_ids.append(tok)
+                pending_ids = [tok]
                 surp_sum += surp
                 steps += 1
 
@@ -207,6 +258,7 @@ class JunkieChatSession:
                         slice_ids = inj_ids[:rem]
                         full_ids.extend(slice_ids)
                         gen_ids.extend(slice_ids)
+                        pending_ids.extend(slice_ids)
 
             raw_text = self._decode(gen_ids)
             clean_reply = strip_stop_sequences(raw_text)

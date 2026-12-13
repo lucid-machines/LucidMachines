@@ -53,7 +53,13 @@ def _load_dotenv_hf_token() -> None:
                 break
 
 
-def _iter_shard_passages(shards_dir: Path, *, max_passages: int, window_tokens: int) -> Iterator[tuple[str, np.ndarray, str]]:
+def _iter_shard_passages(
+    shards_dir: Path,
+    *,
+    max_passages: int,
+    window_tokens: int,
+    tok: Any = None,
+) -> Iterator[tuple[str, np.ndarray, str]]:
     shards = sorted(shards_dir.rglob("*.bin"))
     if not shards or max_passages <= 0:
         return
@@ -73,7 +79,14 @@ def _iter_shard_passages(shards_dir: Path, *, max_passages: int, window_tokens: 
                 break
             p0 = w_idx * int(window_tokens)
             p1 = p0 + int(window_tokens)
-            yield "local_shards", np.asarray(mm[p0:p1], dtype=np.int64), ""
+            win_arr = np.asarray(mm[p0:p1], dtype=np.int64)
+            snip = ""
+            if tok is not None:
+                try:
+                    snip = str(tok.decode(win_arr.tolist())).strip()[:240]
+                except Exception:
+                    snip = ""
+            yield "local_shards", win_arr, snip
             taken += 1
             yielded += 1
 
@@ -143,7 +156,7 @@ def _iter_full_original_stack(
     q_stem = max(0, int(target_passages) - q_local - q_wiki - q_edu - q_code)
 
     if shards_dir is not None and shards_dir.exists():
-        yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens)
+        yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens, tok=tok)
 
     yield from _iter_hf_streaming(
         "wikimedia/wikipedia",
@@ -223,6 +236,154 @@ def _iter_full_original_stack(
     )
 
 
+def _iter_mega_original_stack(
+    *,
+    shards_dir: Path | None,
+    tok: Any,
+    target_passages: int,
+    window_tokens: int,
+    min_tokens: int,
+) -> Iterator[tuple[str, np.ndarray, str]]:
+    """Stream 2.5M+ multi-domain passages across 39 GB local shards, Wikipedia, FineWeb-Edu, Code, and STEM QA."""
+    tot = max(1, int(target_passages))
+    q_local = int(round(0.40 * tot)) if shards_dir is not None else 0
+    q_wiki = int(round(0.30 * tot))
+    q_edu = int(round(0.18 * tot))
+    q_code = int(round(0.08 * tot))
+    q_stem = max(0, tot - q_local - q_wiki - q_edu - q_code)
+
+    if shards_dir is not None and shards_dir.exists():
+        yield from _iter_shard_passages(shards_dir, max_passages=q_local, window_tokens=window_tokens, tok=tok)
+
+    yield from _iter_hf_streaming(
+        "wikimedia/wikipedia",
+        "wikimedia/wikipedia",
+        "20231101.en",
+        "train",
+        limit=q_wiki,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"{r.get('title', '')}\n{r.get('text', '')}",
+    )
+
+    yield from _iter_hf_streaming(
+        "HuggingFaceFW/fineweb-edu",
+        "HuggingFaceFW/fineweb-edu",
+        "sample-10BT",
+        "train",
+        limit=q_edu,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: r.get("text", ""),
+    )
+
+    code_yielded = 0
+    for src_item in _iter_hf_streaming(
+        "code-search-net/code_search_net",
+        "code-search-net/code_search_net",
+        "python",
+        "train",
+        limit=q_code,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"{r.get('func_documentation_string', '')}\n{r.get('func_code_string', '')}",
+    ):
+        yield src_item
+        code_yielded += 1
+
+    if code_yielded < q_code // 2:
+        rem_code = q_code - code_yielded
+        yield from _iter_hf_streaming(
+            "bigcode/the-stack-smol",
+            "bigcode/the-stack-smol",
+            "data/python",
+            "train",
+            limit=rem_code,
+            tok=tok,
+            window_tokens=window_tokens,
+            min_tokens=min_tokens,
+            extractor=lambda r: r.get("content", ""),
+        )
+
+    q_part = max(1, q_stem // 5)
+    yield from _iter_hf_streaming(
+        "allenai/sciq",
+        "allenai/sciq",
+        None,
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"{r.get('support', '')}\nQuestion: {r.get('question', '')}\nAnswer: {r.get('correct_answer', '')}",
+    )
+    yield from _iter_hf_streaming(
+        "openai/gsm8k",
+        "openai/gsm8k",
+        "main",
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: f"Question: {r.get('question', '')}\nSolution: {r.get('answer', '')}",
+    )
+    yield from _iter_hf_streaming(
+        "allenai/ai2_arc:ARC-Easy",
+        "allenai/ai2_arc",
+        "ARC-Easy",
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: (
+            f"Question: {r.get('question', '')}\nAnswer: "
+            + next(
+                (t for t, l in zip((r.get("choices") or {}).get("text", []), (r.get("choices") or {}).get("label", [])) if l == r.get("answerKey")),
+                "",
+            )
+        ),
+    )
+    yield from _iter_hf_streaming(
+        "allenai/ai2_arc:ARC-Challenge",
+        "allenai/ai2_arc",
+        "ARC-Challenge",
+        "train",
+        limit=q_part,
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: (
+            f"Question: {r.get('question', '')}\nAnswer: "
+            + next(
+                (t for t, l in zip((r.get("choices") or {}).get("text", []), (r.get("choices") or {}).get("label", [])) if l == r.get("answerKey")),
+                "",
+            )
+        ),
+    )
+    yield from _iter_hf_streaming(
+        "allenai/openbookqa",
+        "allenai/openbookqa",
+        "main",
+        "train",
+        limit=max(0, q_stem - 4 * q_part),
+        tok=tok,
+        window_tokens=window_tokens,
+        min_tokens=min_tokens,
+        extractor=lambda r: (
+            f"Question: {r.get('question_stem', '')}\nAnswer: "
+            + next(
+                (t for t, l in zip((r.get("choices") or {}).get("text", []), (r.get("choices") or {}).get("label", [])) if l == r.get("answerKey")),
+                "",
+            )
+        ),
+    )
+
+
 def main() -> dict[str, Any]:
     parser = argparse.ArgumentParser(
         description="Build GPU-batched NVMeDenseSemanticIndex + VariableSuffixMemory from original corpora."
@@ -230,7 +391,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--memory_dir", type=Path, required=True)
     parser.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
-    parser.add_argument("--preset", type=str, default=None, choices=(None, "full_original_stack"))
+    parser.add_argument("--preset", type=str, default=None, choices=(None, "full_original_stack", "mega_original_stack"))
     parser.add_argument("--shards_dir", type=Path, default=None, help="Directory of uint16 *.bin shards")
     parser.add_argument("--text_jsonl", type=Path, default=None, help="Optional JSONL of original public text passages")
     parser.add_argument("--hf_dataset", type=str, default=None, help="Optional single public HuggingFace dataset name")
@@ -316,19 +477,30 @@ def main() -> dict[str, Any]:
             )
             return
 
+        if args.preset == "mega_original_stack":
+            yield from _iter_mega_original_stack(
+                shards_dir=args.shards_dir,
+                tok=tok,
+                target_passages=target_total,
+                window_tokens=win_tok,
+                min_tokens=min_tok,
+            )
+            return
+
         if args.shards_dir is not None and Path(args.shards_dir).exists():
-            yield from _iter_shard_passages(Path(args.shards_dir), max_passages=target_total, window_tokens=win_tok)
+            yield from _iter_shard_passages(Path(args.shards_dir), max_passages=target_total, window_tokens=win_tok, tok=tok)
 
         if args.text_jsonl is not None and Path(args.text_jsonl).is_file():
-            for line in Path(args.text_jsonl).read_text(encoding="utf-8").splitlines():
-                raw = line.strip()
-                if not raw:
-                    continue
-                obj = json.loads(raw)
-                txt = str(obj.get("text", obj.get("passage", ""))).strip()
-                win = _encode_text_to_window(tok, txt, window_tokens=win_tok, min_tokens=min_tok)
-                if win is not None:
-                    yield "text_jsonl", win, txt[:240]
+            with Path(args.text_jsonl).open(encoding="utf-8") as fp:
+                for line in fp:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    obj = json.loads(raw)
+                    txt = str(obj.get("text", obj.get("passage", ""))).strip()
+                    win = _encode_text_to_window(tok, txt, window_tokens=win_tok, min_tokens=min_tok)
+                    if win is not None:
+                        yield "text_jsonl", win, txt[:240]
 
         if args.hf_dataset is not None:
             yield from _iter_hf_streaming(

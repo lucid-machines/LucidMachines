@@ -34,6 +34,8 @@ class CALMMemoryLogitFuser(nn.Module):
         margin_slope: float = 6.0,
         entropy_slope: float = 4.0,
         gate_bias: float = -0.5,
+        surprise_threshold: float = 0.25,
+        surprise_slope: float = 2.5,
     ) -> None:
         super().__init__()
         self.max_lambda = float(max_lambda)
@@ -42,6 +44,8 @@ class CALMMemoryLogitFuser(nn.Module):
         self.margin_slope = nn.Parameter(torch.tensor(float(margin_slope)))
         self.entropy_slope = nn.Parameter(torch.tensor(float(entropy_slope)))
         self.gate_bias = nn.Parameter(torch.tensor(float(gate_bias)))
+        self.surprise_threshold = nn.Parameter(torch.tensor(float(surprise_threshold)))
+        self.surprise_slope = nn.Parameter(torch.tensor(float(surprise_slope)))
 
     def forward(
         self,
@@ -49,9 +53,12 @@ class CALMMemoryLogitFuser(nn.Module):
         tok_ids: torch.Tensor,
         tok_probs: torch.Tensor,
         mem_conf: torch.Tensor,
+        jev_surprise: Optional[torch.Tensor | float] = None,
+        max_lambda_override: Optional[float] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, V = logits.shape
-        if V <= 1 or self.max_lambda <= 0.0:
+        eff_max_lambda = float(max_lambda_override) if max_lambda_override is not None else float(self.max_lambda)
+        if V <= 1 or eff_max_lambda <= 0.0:
             zeros = torch.zeros((B, T), device=logits.device, dtype=torch.float32)
             return logits, zeros
 
@@ -68,7 +75,19 @@ class CALMMemoryLogitFuser(nn.Module):
             + self.entropy_slope.to(dev) * (entropy - self.entropy_threshold.to(dev))
             + self.gate_bias.to(dev)
         )
-        lam = float(self.max_lambda) * mem_conf.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0) * torch.sigmoid(gate_logit)
+        if jev_surprise is not None:
+            if isinstance(jev_surprise, torch.Tensor):
+                surp_raw = jev_surprise.detach().to(device=dev, dtype=torch.float32)
+                if surp_raw.ndim == 0:
+                    surp_t = surp_raw.expand(B, T)
+                elif surp_raw.ndim == 1:
+                    surp_t = surp_raw.view(-1, 1).expand(B, T)
+                else:
+                    surp_t = surp_raw.expand(B, T)
+            else:
+                surp_t = torch.full((B, T), float(jev_surprise), device=dev, dtype=torch.float32)
+            gate_logit = gate_logit + self.surprise_slope.to(dev) * (surp_t - self.surprise_threshold.to(dev))
+        lam = eff_max_lambda * mem_conf.to(device=dev, dtype=torch.float32).clamp(0.0, 1.0) * torch.sigmoid(gate_logit)
 
         # Avoid modifying tokens that have zero memory contribution
         if not bool((lam > 1e-6).any().item()):

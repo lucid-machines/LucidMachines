@@ -156,9 +156,12 @@ def _extract_math_answer(text: str) -> str | None:
     boxed = re.findall(r"\\boxed\{([^{}]+)\}", text)
     if boxed:
         return boxed[-1].strip()
-    final_m = re.search(r"FINAL:\s*([-+]?\d+(?:\.\d+)?)", text, flags=re.IGNORECASE)
+    final_m = re.search(r"FINAL:\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)", text, flags=re.IGNORECASE)
     if final_m:
-        return final_m.group(1).strip()
+        return final_m.group(1).replace(",", "").strip()
+    hash_m = re.findall(r"####\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)", text)
+    if hash_m:
+        return hash_m[-1].replace(",", "").strip()
     return None
 
 
@@ -188,13 +191,42 @@ def verify_rollout(task: VerifiableTask, completion: str, *, sandbox_timeout: in
         tool_credit = 0.0
         has_eq, eq_score = safe_verify_math_trace(completion)
         if has_eq and eq_score >= 0.99:
-            tool_credit = 0.1
+            tool_credit = 0.15
         elif "</calc>" in completion or "</python>" in completion:
             t_info, _ = execute_closed_tool_tags(completion, sandbox_timeout=sandbox_timeout)
             if t_info is not None and t_info.get("success"):
-                tool_credit = 0.1
-        reward = min(1.0, (0.2 if fmt_ok else 0.0) + (0.8 if corr_ok else 0.0) + (0.0 if corr_ok else tool_credit))
-        return reward, {"format_ok": fmt_ok, "correct": corr_ok, "extracted": ans, "tool_credit": tool_credit}
+                tool_credit = 0.15
+
+        interm_credit = 0.0
+        if not corr_ok and task.expected is not None:
+            for r_raw in re.findall(r"<result>(.*?)</result>", completion, flags=re.DOTALL | re.IGNORECASE):
+                r_txt = r_raw.strip()
+                if r_txt and not r_txt.startswith("ERROR") and _nums_equal(r_txt, task.expected):
+                    interm_credit = 0.25
+                    break
+
+        close_credit = 0.0
+        if not corr_ok and ans is not None and task.expected is not None:
+            try:
+                p_f = float(ans.replace(",", "").strip())
+                e_f = float(str(task.expected).replace(",", "").strip())
+                if abs(e_f) > 1e-6 and abs(p_f - e_f) / abs(e_f) <= 0.10:
+                    close_credit = 0.15
+            except ValueError:
+                pass
+
+        if corr_ok:
+            reward = min(1.0, (0.2 if fmt_ok else 0.0) + 0.8)
+        else:
+            reward = min(0.65, (0.2 if fmt_ok else 0.0) + tool_credit + interm_credit + close_credit)
+        return reward, {
+            "format_ok": fmt_ok,
+            "correct": corr_ok,
+            "extracted": ans,
+            "tool_credit": tool_credit,
+            "interm_credit": interm_credit,
+            "close_credit": close_credit,
+        }
 
     if cat == "python":
         has_fence = "```" in completion
@@ -205,7 +237,16 @@ def verify_rollout(task: VerifiableTask, completion: str, *, sandbox_timeout: in
         combined = f"{code}\n\n{task.test_code}"
         res = sb.execute_code(combined)
         corr_ok = bool(res.get("success", False))
-        reward = (0.2 if has_fence else 0.0) + (0.8 if corr_ok else 0.0)
+        syntax_credit = 0.0
+        if not has_fence and not corr_ok and "def " in code:
+            import ast
+
+            try:
+                ast.parse(code)
+                syntax_credit = 0.10
+            except SyntaxError:
+                syntax_credit = 0.0
+        reward = (0.2 if has_fence else syntax_credit) + (0.8 if corr_ok else 0.0)
         return reward, {"format_ok": has_fence, "correct": corr_ok, "error": res.get("error")}
 
     if cat == "tool_harness":
