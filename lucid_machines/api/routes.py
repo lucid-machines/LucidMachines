@@ -3902,6 +3902,7 @@ if HAS_FASTAPI:
         if req.enable_tools:
             from lucid_machines.agents import AgentHarness
             from lucid_machines.agents.loops import run_agent_loop
+
             from .workspace_routes import workspace_manager
 
             assert ws_root is not None
@@ -9130,6 +9131,12 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
     @router.post("/v1/models/distill")
     async def distill_native_triune_endpoint(req: ModelDistillRequest) -> Dict[str, Any]:
         """Run on-device KL teacher-student distillation to align surgical native Triune models."""
+        raw_teacher = str(req.teacher_source).strip() if req.teacher_source else ""
+        if raw_teacher and _has_traversal_syntax(raw_teacher):
+            raise HTTPException(
+                status_code=403,
+                detail="Security restriction: path traversal or UNC paths are not permitted in teacher_source.",
+            )
         if not HAS_TORCH:
             return {"status": "error", "message": "PyTorch not available in current environment."}
         if pytorch_state.is_training:
@@ -9143,17 +9150,11 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         teacher = getattr(pytorch_state, "distill_teacher", None)
         loaded_temp_teacher = False
         if teacher is None:
-            if not req.teacher_source:
+            if not raw_teacher:
                 return {
                     "status": "error",
                     "message": "No teacher model retained in session; provide teacher_source (HF repo/directory) to distill against.",
                 }
-            raw_teacher = str(req.teacher_source).strip()
-            if _has_traversal_syntax(raw_teacher):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Security restriction: path traversal or UNC paths are not permitted in teacher_source.",
-                )
             from lucid_machines.inference import load_model_for_inference
 
             teacher, _, _, _, _, _ = await asyncio.to_thread(
