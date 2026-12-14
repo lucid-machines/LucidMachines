@@ -20,6 +20,23 @@ from benchmark_optimizer_lr_sweep import (  # noqa: E402
 
 
 class TestOptimizerLRSweep(unittest.TestCase):
+    def test_diverged_run_does_not_count_unprocessed_tokens(self):
+        from unittest.mock import patch
+        import benchmark_optimizer_lr_sweep as sweep
+
+        batch = torch.zeros((2, 16), dtype=torch.long)
+        with patch.object(sweep, "_triune_loss", return_value=torch.tensor(float("nan"))):
+            row = sweep._train_single_run(
+                "adamw", scale="tiny", vocab_size=128, lr=0.001, rank=4,
+                weight_precision="fp32", train_batches=[(batch, batch)] * 2,
+                val_batches=[(batch, batch)], device=torch.device("cpu"), seed=42,
+            )
+        self.assertTrue(row["diverged"])
+        self.assertIsNone(row["init_val_loss"])
+        self.assertIsNone(row["final_val_loss"])
+        self.assertEqual(row["tokens_trained"], 0)
+        self.assertEqual(row["tok_per_s"], 0)
+
     def test_lr_sweep_and_uniform_memory_accounting_on_cpu(self) -> None:
         tiny_grids = {
             "adamw": [1e-3, 3e-3],
@@ -47,6 +64,8 @@ class TestOptimizerLRSweep(unittest.TestCase):
             self.assertIn(name, res["best_lrs"])
             self.assertIn(name, res["grid_boundary_warnings"])
             self.assertEqual(len(res["lr_sweep"][name]), 2)
+            for trial in res["lr_sweep"][name]:
+                self.assertEqual(trial["tokens_trained"], 2 * 2 * 16)
             ms = res["multi_seed"][name]
             self.assertEqual(len(ms["per_seed_val_loss"]), 2)
             self.assertGreater(ms["val_loss_mean"], 0.0)
@@ -72,6 +91,7 @@ class TestOptimizerLRSweep(unittest.TestCase):
         for base in ("adamw", "muon_adamw", "lion", "adafactor", "galore_r16"):
             self.assertIn(base, res["paired_vs_centroid_steer"])
             self.assertEqual(res["paired_vs_centroid_steer"][base]["n_seeds"], 2)
+            self.assertEqual(res["paired_vs_centroid_steer"][base]["paired_seeds"], [42, 1337])
             self.assertIn("ci95_low", res["paired_vs_centroid_steer"][base])
             self.assertIn("ci95_high", res["paired_vs_centroid_steer"][base])
 

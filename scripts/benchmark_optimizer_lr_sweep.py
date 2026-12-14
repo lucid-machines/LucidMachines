@@ -759,11 +759,12 @@ def _eval_triune(
             with amp_ctx():
                 loss = _triune_loss(model, xb.to(device), yb.to(device))
             v = float(loss.detach().item())
-            if math.isfinite(v):
-                vals.append(v)
+            if not math.isfinite(v):
+                return float("inf")
+            vals.append(v)
     finally:
         model.train(was_train)
-    return sum(vals) / max(1, len(vals))
+    return sum(vals) / len(vals) if vals else float("inf")
 
 
 def _cosine_lr(step_idx: int, total_steps: int, peak_lr: float, warmup_frac: float = 0.10, min_ratio: float = 0.10) -> float:
@@ -819,6 +820,10 @@ def _train_single_run(
     t0 = time.perf_counter()
     model.train()
     diverged = False
+    tokens = 0
+    # Balance is model behavior, not a privilege of a specific optimizer.
+    # step_bias consumes and clears pending counts; a second flush is a no-op.
+    routers = [mod for mod in model.modules() if hasattr(mod, "step_bias")]
     n_steps = max(1, len(train_batches))
     for step_idx, (xb, yb) in enumerate(train_batches, start=1):
         cur_lr = _cosine_lr(step_idx, n_steps, peak_lr=float(lr))
@@ -832,27 +837,34 @@ def _train_single_run(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        for router in routers:
+            router.step_bias()
+        tokens += xb.numel()
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     elapsed_s = max(1e-6, time.perf_counter() - t0)
     final_val = float("inf") if diverged else _eval_triune(model, val_batches, device, amp_ctx)
+    diverged = diverged or not math.isfinite(final_val)
     mem_stats = measure_optimizer_state_bytes(opt, model)
     peak_vram_mb = (
         round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0), 1)
         if device.type == "cuda"
         else 0.0
     )
-    tokens = sum(int(xb.numel()) for xb, _ in train_batches)
     res = {
         "optimizer": opt_name,
         "seed": int(seed),
         "lr": float(lr),
-        "init_val_loss": round(float(init_val), 5),
+        "init_val_loss": round(float(init_val), 5) if math.isfinite(init_val) else None,
         "final_val_loss": (round(float(final_val), 5) if math.isfinite(final_val) else None),
         "diverged": bool(diverged),
+        "tokens_trained": tokens,
         "tok_per_s": round(float(tokens) / elapsed_s, 1),
         "elapsed_s": round(float(elapsed_s), 3),
         "peak_vram_mb": peak_vram_mb,
         "memory": mem_stats,
     }
+    routers.clear()
     del opt, model
     gc.collect()
     if device.type == "cuda":
@@ -995,6 +1007,7 @@ def run_optimizer_lr_sweep(
                     "lr": float(lr),
                     "final_val_loss": row["final_val_loss"],
                     "diverged": row["diverged"],
+                    "tokens_trained": row["tokens_trained"],
                 }
             )
             if row["final_val_loss"] is not None and float(row["final_val_loss"]) < best_val:
@@ -1030,7 +1043,14 @@ def run_optimizer_lr_sweep(
             if run is not None:
                 seed_runs.append(run)
         valid_vals = [float(r["final_val_loss"]) for r in seed_runs if r["final_val_loss"] is not None]
-        mean_val = sum(valid_vals) / max(1, len(valid_vals))
+        if not valid_vals:
+            report["multi_seed"][opt_name] = {
+                "best_lr": float(best_lr), "val_loss_mean": None, "val_loss_std": None,
+                "per_seed_val_loss": [], "runs": seed_runs, "status": "no_valid_runs",
+            }
+            print(f"[OptSweep {opt_name}] no valid evaluation runs", flush=True)
+            continue
+        mean_val = sum(valid_vals) / len(valid_vals)
         std_val = statistics.stdev(valid_vals) if len(valid_vals) >= 2 else 0.0
         mem_ref = seed_runs[0]["memory"] if seed_runs else {}
         report["multi_seed"][opt_name] = {
@@ -1052,13 +1072,18 @@ def run_optimizer_lr_sweep(
 
     # Paired comparison of CentroidSteer vs every baseline
     if "centroid_steer" in report["multi_seed"]:
-        cs_vals = report["multi_seed"]["centroid_steer"]["per_seed_val_loss"]
+        cs_vals = {r["seed"]: r["final_val_loss"] for r in report["multi_seed"]["centroid_steer"]["runs"]
+                   if r["final_val_loss"] is not None}
         for opt_name, entry in report["multi_seed"].items():
             if opt_name == "centroid_steer":
                 continue
-            b_vals = entry["per_seed_val_loss"]
-            if len(cs_vals) == len(b_vals) and cs_vals:
-                report["paired_vs_centroid_steer"][opt_name] = paired_t_stat(cs_vals, b_vals)
+            b_vals = {r["seed"]: r["final_val_loss"] for r in entry["runs"] if r["final_val_loss"] is not None}
+            common = sorted(cs_vals.keys() & b_vals.keys())
+            if common:
+                report["paired_vs_centroid_steer"][opt_name] = {
+                    **paired_t_stat([cs_vals[s] for s in common], [b_vals[s] for s in common]),
+                    "paired_seeds": common,
+                }
 
     return report
 
