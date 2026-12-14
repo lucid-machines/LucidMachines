@@ -733,6 +733,102 @@ class MoE_FFN(nn.Module):
         for p in self.parameters():
             p.requires_grad_(True)
 
+    def enable_grouped_expert_lora(
+        self,
+        rank: int = 8,
+        alpha: float = 16.0,
+        *,
+        dtype: torch.dtype | None = None,
+    ) -> int:
+        """Attach stacked 3D low-rank QLoRA adapters across all SwiGLU experts (step-0 identity)."""
+        r = max(1, int(rank))
+        if not self.experts or not all(isinstance(e, SwiGLUFFN) for e in self.experts):
+            raise ValueError("enable_grouped_expert_lora requires SwiGLUFFN experts.")
+        e0 = self.experts[0]
+        ref_mod = e0.gate_proj
+        dev = (
+            ref_mod.packed_weight.device
+            if hasattr(ref_mod, "packed_weight")
+            else ref_mod.weight.device
+        )
+        dt = dtype if dtype is not None else (torch.bfloat16 if dev.type == "cuda" else torch.float32)
+        E = int(self.num_experts)
+        D = int(self.dim)
+        H = int(self.hidden_dim)
+
+        def _make_pair(in_d: int, out_d: int) -> tuple[nn.Parameter, nn.Parameter]:
+            a = torch.empty((E, r, in_d), device=dev, dtype=dt)
+            nn.init.normal_(a, mean=0.0, std=1.0 / math.sqrt(float(max(1, in_d))))
+            b = torch.zeros((E, out_d, r), device=dev, dtype=dt)
+            return nn.Parameter(a), nn.Parameter(b)
+
+        self.expert_lora_gate_A, self.expert_lora_gate_B = _make_pair(D, H)
+        self.expert_lora_up_A, self.expert_lora_up_B = _make_pair(D, H)
+        self.expert_lora_down_A, self.expert_lora_down_B = _make_pair(H, D)
+        self.expert_lora_rank = r
+        self.expert_lora_scale = float(alpha) / float(r)
+        return sum(p.numel() for p in self.grouped_expert_lora_parameters())
+
+    def grouped_expert_lora_parameters(self) -> list[nn.Parameter]:
+        if int(getattr(self, "expert_lora_rank", 0)) <= 0:
+            return []
+        out: list[nn.Parameter] = []
+        for attr in (
+            "expert_lora_gate_A",
+            "expert_lora_gate_B",
+            "expert_lora_up_A",
+            "expert_lora_up_B",
+            "expert_lora_down_A",
+            "expert_lora_down_B",
+        ):
+            p = getattr(self, attr, None)
+            if isinstance(p, nn.Parameter):
+                out.append(p)
+        return out
+
+    def _apply_grouped_lora_delta(
+        self,
+        x_g: torch.Tensor,
+        lora_A: nn.Parameter,
+        lora_B: nn.Parameter,
+        offs: torch.Tensor,
+        kept_counts: torch.Tensor,
+        drop_mask_col: torch.Tensor | None,
+        use_gmm: bool,
+    ) -> torch.Tensor:
+        """Compute grouped low-rank delta (x_g @ A_e^T) @ B_e^T * scale without materializing 3D gathers."""
+        scale = float(getattr(self, "expert_lora_scale", 1.0))
+        dt = x_g.dtype
+        r = int(lora_A.size(1))
+        if use_gmm and (r % 16 == 0) and hasattr(torch, "_grouped_mm") and x_g.is_cuda:
+            a_t = lora_A.to(dt).transpose(1, 2)
+            b_t = lora_B.to(dt).transpose(1, 2)
+            mid = torch._grouped_mm(x_g.contiguous(), a_t, offs=offs)
+            delta = torch._grouped_mm(mid.contiguous(), b_t, offs=offs) * scale
+            if drop_mask_col is not None:
+                delta = delta.masked_fill(drop_mask_col, 0.0)
+            return delta
+
+        c_list = kept_counts.tolist()
+        total_kept = int(sum(c_list))
+        out_dim = int(lora_B.size(1))
+        chunks: list[torch.Tensor] = []
+        pos = 0
+        for e_i, cnt in enumerate(c_list):
+            if cnt > 0:
+                x_e = x_g[pos : pos + cnt]
+                mid_e = torch.mm(x_e, lora_A[e_i].to(dt).t())
+                chunks.append(torch.mm(mid_e, lora_B[e_i].to(dt).t()) * scale)
+                pos += cnt
+        if chunks:
+            delta_kept = torch.cat(chunks, dim=0)
+        else:
+            delta_kept = x_g.new_zeros((0, out_dim))
+        rem = int(x_g.size(0)) - total_kept
+        if rem > 0:
+            delta_kept = torch.cat([delta_kept, x_g.new_zeros((rem, out_dim))], dim=0)
+        return delta_kept
+
     def plasticity_stats(self) -> dict[str, Any]:
         counts = self.last_counts.tolist() if self.last_counts is not None else [0] * self.num_experts
         logic_toks = sum(counts[: self.num_logic_experts])
@@ -1406,8 +1502,16 @@ class MoE_FFN(nn.Module):
             and (D % 16 == 0)
             and (sw_h_dim % 16 == 0)
         )
+        has_exp_lora = int(getattr(self, "expert_lora_rank", 0)) > 0
         g_pre = _NVFP4GroupedLinearFn.apply(x_g, pg, sg, wg_bf16, offs, drop_mask_col, had_g, use_gmm)
         u_pre = _NVFP4GroupedLinearFn.apply(x_g, pu, su, wu_bf16, offs, drop_mask_col, had_u, use_gmm)
+        if has_exp_lora:
+            g_pre = g_pre + self._apply_grouped_lora_delta(
+                x_g, self.expert_lora_gate_A, self.expert_lora_gate_B, offs, kept_counts, drop_mask_col, use_gmm
+            )
+            u_pre = u_pre + self._apply_grouped_lora_delta(
+                x_g, self.expert_lora_up_A, self.expert_lora_up_B, offs, kept_counts, drop_mask_col, use_gmm
+            )
         if bg_2d is not None:
             g_pre = g_pre + bg_2d[exp_k]
         if bu_2d is not None:
@@ -1428,6 +1532,10 @@ class MoE_FFN(nn.Module):
                         pos += cnt
 
         y = _NVFP4GroupedLinearFn.apply(h_sw, pd, sd, wd_bf16, offs, drop_mask_col, had_d, use_gmm)
+        if has_exp_lora:
+            y = y + self._apply_grouped_lora_delta(
+                h_sw, self.expert_lora_down_A, self.expert_lora_down_B, offs, kept_counts, drop_mask_col, use_gmm
+            )
         if bd_2d is not None:
             y = y + bd_2d[exp_k]
         w_k = torch.where(kept_mask, flat_w[perm_k], flat_w.new_zeros(()))
@@ -1745,6 +1853,7 @@ class MoE_FFN(nn.Module):
             not self.training
             and not is_capturing
             and getattr(self, "use_sparse_eval", True)
+            and int(getattr(self, "expert_lora_rank", 0)) == 0
             and (x.shape[0] * x.shape[1] > 1)
         ):
             return self.sparse_forward(x, loop_context=loop_context, surprise_bonus=surprise_bonus)
@@ -2346,8 +2455,16 @@ class MoE_FFN(nn.Module):
                                         batch_in_oja[e_i].add_(torch.mm(x_e.t(), torch.mm(x_e, Q_in_cur[e_i])))
                                         pos += cnt
 
+                        has_exp_lora_sw = int(getattr(self, "expert_lora_rank", 0)) > 0
                         g_pre = _GroupedLinearFn.apply(x_g, Wg_stack, offs, drop_mask_col)
                         u_pre = _GroupedLinearFn.apply(x_g, Wu_stack, offs, drop_mask_col)
+                        if has_exp_lora_sw:
+                            g_pre = g_pre + self._apply_grouped_lora_delta(
+                                x_g, self.expert_lora_gate_A, self.expert_lora_gate_B, offs, kept_counts, drop_mask_col, True
+                            )
+                            u_pre = u_pre + self._apply_grouped_lora_delta(
+                                x_g, self.expert_lora_up_A, self.expert_lora_up_B, offs, kept_counts, drop_mask_col, True
+                            )
                         if bg_2d is not None:
                             g_pre = g_pre + bg_2d[exp_k]
                         if bu_2d is not None:
@@ -2367,6 +2484,10 @@ class MoE_FFN(nn.Module):
                                         pos += cnt
 
                         y = _GroupedLinearFn.apply(h_sw, Wd_stack, offs, drop_mask_col)
+                        if has_exp_lora_sw:
+                            y = y + self._apply_grouped_lora_delta(
+                                h_sw, self.expert_lora_down_A, self.expert_lora_down_B, offs, kept_counts, drop_mask_col, True
+                            )
                         if bd_2d is not None:
                             y = y + bd_2d[exp_k]
                         w_k = torch.where(kept_mask, val_k[perm_k], val_k.new_zeros(()))
@@ -2413,8 +2534,20 @@ class MoE_FFN(nn.Module):
 
                     if pad_m > 0:
                         gathered_x = F.pad(gathered_x, (0, 0, 0, pad_m))
+                    has_exp_lora_bmm = int(getattr(self, "expert_lora_rank", 0)) > 0
                     g_pre = torch.bmm(gathered_x, Wg_stack.transpose(1, 2))
                     u_pre = torch.bmm(gathered_x, Wu_stack.transpose(1, 2))
+                    if has_exp_lora_bmm:
+                        s_lora = float(getattr(self, "expert_lora_scale", 1.0))
+                        gx_dt = gathered_x.dtype
+                        g_pre = g_pre + torch.bmm(
+                            torch.bmm(gathered_x, self.expert_lora_gate_A.to(gx_dt).transpose(1, 2)),
+                            self.expert_lora_gate_B.to(gx_dt).transpose(1, 2),
+                        ) * s_lora
+                        u_pre = u_pre + torch.bmm(
+                            torch.bmm(gathered_x, self.expert_lora_up_A.to(gx_dt).transpose(1, 2)),
+                            self.expert_lora_up_B.to(gx_dt).transpose(1, 2),
+                        ) * s_lora
                     if bg_stack is not None:
                         g_pre = g_pre + bg_stack
                     if bu_stack is not None:
@@ -2429,6 +2562,13 @@ class MoE_FFN(nn.Module):
                             z_hid = torch.bmm(h_m, Q_hid_cur)
                             batch_hid_oja.add_(torch.bmm(h_m.transpose(1, 2), z_hid))
                     y = torch.bmm(h_sw, Wd_stack.transpose(1, 2))
+                    if has_exp_lora_bmm:
+                        s_lora = float(getattr(self, "expert_lora_scale", 1.0))
+                        hs_dt = h_sw.dtype
+                        y = y + torch.bmm(
+                            torch.bmm(h_sw, self.expert_lora_down_A.to(hs_dt).transpose(1, 2)),
+                            self.expert_lora_down_B.to(hs_dt).transpose(1, 2),
+                        ) * s_lora
                     if bd_stack is not None:
                         y = y + bd_stack
                     if pad_m > 0:

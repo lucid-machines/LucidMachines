@@ -112,18 +112,36 @@ def _pack_logic_experts_nvfp4(
 
 @torch.no_grad()
 def _export_standard_state_dict(model: JunkieV2Transformer) -> dict[str, torch.Tensor]:
-    """Export a CPU BF16 state_dict, dequantizing NVFP4Linear experts back to .weight."""
+    """Export a CPU BF16 state_dict, dequantizing NVFP4Linear experts and merging grouped expert QLoRA."""
     nv_modules = {name: mod for name, mod in model.named_modules() if isinstance(mod, NVFP4Linear)}
     skip_prefixes = tuple(f"{name}." for name in nv_modules)
     out: dict[str, torch.Tensor] = {}
     for k, v in model.state_dict().items():
         if skip_prefixes and k.startswith(skip_prefixes):
             continue
+        if ".expert_lora_" in k:
+            continue
         out[k] = v.detach().cpu() if torch.is_tensor(v) else v
     for name, mod in nv_modules.items():
         out[f"{name}.weight"] = mod.weight.detach().to(dtype=torch.bfloat16, device="cpu")
         if mod.bias is not None:
             out[f"{name}.bias"] = mod.bias.detach().to(dtype=torch.bfloat16, device="cpu")
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, MoE_FFN) and int(getattr(mod, "expert_lora_rank", 0)) > 0:
+            scale = float(getattr(mod, "expert_lora_scale", 1.0))
+            for proj, a_attr, b_attr in (
+                ("gate_proj", "expert_lora_gate_A", "expert_lora_gate_B"),
+                ("up_proj", "expert_lora_up_A", "expert_lora_up_B"),
+                ("down_proj", "expert_lora_down_A", "expert_lora_down_B"),
+            ):
+                lora_a = getattr(mod, a_attr).detach().float().cpu()
+                lora_b = getattr(mod, b_attr).detach().float().cpu()
+                for e_idx in range(int(mod.num_experts)):
+                    w_key = f"{mod_name}.experts.{e_idx}.{proj}.weight"
+                    if w_key in out:
+                        base_w = out[w_key].float()
+                        delta = scale * (lora_b[e_idx] @ lora_a[e_idx])
+                        out[w_key] = (base_w + delta).to(dtype=out[w_key].dtype)
     return out
 
 

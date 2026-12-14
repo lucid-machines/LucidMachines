@@ -1238,6 +1238,30 @@ class JunkieV2Transformer(nn.Module):
                 updated += 1
         return updated
 
+    def enable_expert_qlora(
+        self,
+        rank: int = 8,
+        alpha: float = 16.0,
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> int:
+        """Attach stacked batched QLoRA adapters across all routed SwiGLU experts in loop_core."""
+        total = 0
+        for blk in self.loop_core:
+            ffn = getattr(blk, "ffn", None)
+            if isinstance(ffn, MoE_FFN):
+                total += ffn.enable_grouped_expert_lora(rank=int(rank), alpha=float(alpha), dtype=dtype)
+        return total
+
+    def expert_qlora_parameters(self) -> list[nn.Parameter]:
+        """Return all grouped expert QLoRA parameters across loop_core."""
+        params: list[nn.Parameter] = []
+        for blk in self.loop_core:
+            ffn = getattr(blk, "ffn", None)
+            if isinstance(ffn, MoE_FFN):
+                params.extend(ffn.grouped_expert_lora_parameters())
+        return params
+
     def set_routed_expert_scale(self, scale: float = 1.0) -> int:
         """Scale routed MoE residual contribution relative to the shared dense core."""
         updated = 0

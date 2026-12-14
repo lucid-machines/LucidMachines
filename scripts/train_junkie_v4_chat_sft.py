@@ -39,6 +39,7 @@ from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.jev import compute_prompt_response_cross_view_jev  # noqa: E402
 from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank  # noqa: E402
+from lucid_machines.model.semantic_memory import retrieve_rag_context  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
 from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
@@ -322,6 +323,9 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "pointer_copy_aux_weight",
         "pointer_copy_gate_weight",
         "pointer_copy_lr_mult",
+        "expert_qlora_rank",
+        "expert_qlora_alpha",
+        "retrieval_in_context_prob",
         "seed",
     )
     config = {
@@ -421,6 +425,41 @@ def _restore_resume_state(
     )
 
 
+def _inject_retrieval_context_into_messages(
+    msgs: list[dict[str, str]],
+    *,
+    model: Any,
+    tok: Any,
+    memory: Any,
+) -> list[dict[str, str]]:
+    """Prepend retrieved NVMe semantic <memory> snippets to the last user turn for RETRO-style copy training."""
+    last_user_idx = -1
+    for i in range(len(msgs) - 1, -1, -1):
+        if str(msgs[i].get("role", "")).strip().lower() == "user":
+            last_user_idx = i
+            break
+    if last_user_idx < 0:
+        return msgs
+    query_txt = str(msgs[last_user_idx].get("content", "")).strip()
+    if not query_txt or "<memory>" in query_txt:
+        return msgs
+    rag_block = retrieve_rag_context(
+        model,
+        tok,
+        memory,
+        query_txt,
+        top_k=2,
+        nprobe=4,
+        min_similarity=0.28,
+        max_chars=360,
+    )
+    if not rag_block:
+        return msgs
+    out_msgs = [dict(m) for m in msgs]
+    out_msgs[last_user_idx]["content"] = f"{rag_block}\n{query_txt}"
+    return out_msgs
+
+
 def _prepare_batch(
     tok: Any,
     pool: Any,
@@ -429,6 +468,9 @@ def _prepare_batch(
     seq_len: int,
     vocab_lim: int,
     device: torch.device,
+    rag_model: Optional[Any] = None,
+    rag_memory: Optional[Any] = None,
+    retrieval_in_context_prob: float = 0.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     seqs_in: list[list[int]] = []
     seqs_tgt: list[list[int]] = []
@@ -439,6 +481,14 @@ def _prepare_batch(
             msgs = pool.sample()
         else:
             msgs = random.choice(pool)
+        if (
+            float(retrieval_in_context_prob) > 0.0
+            and rag_model is not None
+            and rag_memory is not None
+            and random.random() < float(retrieval_in_context_prob)
+        ):
+            with torch.no_grad():
+                msgs = _inject_retrieval_context_into_messages(msgs, model=rag_model, tok=tok, memory=rag_memory)
         inp_ids, tgt_ids = build_assistant_only_loss_example(tok, msgs, max_seq_len=seq_len)
         if not inp_ids or not tgt_ids:
             continue
@@ -609,6 +659,19 @@ def main() -> dict[str, Any]:
         type=float,
         default=10.0,
         help="Learning rate multiplier for dedicated FP32 AdamW optimizer on PointerCopyHead",
+    )
+    parser.add_argument(
+        "--expert_qlora_rank",
+        type=int,
+        default=0,
+        help="Attach batched rank-r QLoRA across all routed SwiGLU experts (0 disables)",
+    )
+    parser.add_argument("--expert_qlora_alpha", type=float, default=16.0)
+    parser.add_argument(
+        "--retrieval_in_context_prob",
+        type=float,
+        default=0.0,
+        help="Probability of prepending retrieved NVMe semantic <memory> chunks into user prompts during SFT",
     )
     parser.add_argument(
         "--memory_infonce_weight",
@@ -812,6 +875,22 @@ def main() -> dict[str, Any]:
             max_plastic_experts=int(args.max_trainable_plastic_experts),
             freeze_embeddings=bool(args.freeze_embeddings),
         )
+    param_roles: dict[str, str] = {}
+    if int(args.expert_qlora_rank) > 0 and not dense_core:
+        n_qlora = model.enable_expert_qlora(
+            rank=int(args.expert_qlora_rank),
+            alpha=float(args.expert_qlora_alpha),
+            dtype=load_dtype,
+        )
+        for name, param in model.named_parameters():
+            if ".expert_lora_" in name:
+                param.requires_grad_(True)
+                param_roles[name] = "base"
+        print(
+            f"[ChatSFT] Enabled batched Expert QLoRA (rank={args.expert_qlora_rank}, "
+            f"params={n_qlora / 1e6:.2f}M, dtype={load_dtype})",
+            flush=True,
+        )
     optimizer = CentroidSteerOptimizer(
         model,
         lr=float(args.lr),
@@ -822,6 +901,7 @@ def main() -> dict[str, Any]:
         surprise_orth_blend=True,
         transport_drift_clip=1.0,
         use_8bit_base=bool(args.use_8bit_base),
+        param_roles=(param_roles or None),
     )
     if ptr_head is not None:
         for p in ptr_head.parameters():
@@ -919,7 +999,27 @@ def main() -> dict[str, Any]:
                 pool = reasoning_pool
             else:
                 pool = train_chat_pool
-            x, y = _prepare_batch(tok, pool, batch_size=int(args.batch_size), seq_len=int(args.seq_len), vocab_lim=vocab_lim, device=device)
+            if float(args.retrieval_in_context_prob) > 0.0 and saved_sem is not None and engram_mem is not None:
+                engram_mem.semantic_index = saved_sem
+                try:
+                    x, y = _prepare_batch(
+                        tok,
+                        pool,
+                        batch_size=int(args.batch_size),
+                        seq_len=int(args.seq_len),
+                        vocab_lim=vocab_lim,
+                        device=device,
+                        rag_model=model,
+                        rag_memory=engram_mem,
+                        retrieval_in_context_prob=float(args.retrieval_in_context_prob),
+                    )
+                finally:
+                    if args.disable_nvme_sync_in_train:
+                        engram_mem.semantic_index = None
+            else:
+                x, y = _prepare_batch(
+                    tok, pool, batch_size=int(args.batch_size), seq_len=int(args.seq_len), vocab_lim=vocab_lim, device=device
+                )
             t_loops = random.choice(loop_choices)
             ep_lat = None
             ep_msk = None

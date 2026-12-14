@@ -122,6 +122,9 @@ if [ ! -f "$DENSE_CPT_CKPT" ]; then
         --jev_loss_weight 0.05 \
         --jev_lambda_sphere 0.10 \
         --jev_loop_foresight_weight 0.50 \
+        --selective_token_keep_ratio 0.55 \
+        --mtp_horizons 4 \
+        --mtp_weight 0.20 \
         --grad_ckpt_mode half \
         --eval_every 1000 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
@@ -155,6 +158,11 @@ if [ ! -f "$MOE_CPT_CKPT" ]; then
         --jev_loss_weight 0.05 \
         --jev_lambda_sphere 0.10 \
         --jev_loop_foresight_weight 0.50 \
+        --expert_qlora_rank 8 \
+        --expert_qlora_alpha 16.0 \
+        --selective_token_keep_ratio 0.55 \
+        --mtp_horizons 4 \
+        --mtp_weight 0.20 \
         --grad_ckpt_mode full \
         --eval_every 150 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
@@ -190,6 +198,9 @@ if [ ! -f "$SFT_FINAL" ]; then
         --pointer_copy_aux_weight 0.50 \
         --pointer_copy_gate_weight 0.50 \
         --pointer_copy_lr_mult 10.0 \
+        --expert_qlora_rank 8 \
+        --expert_qlora_alpha 16.0 \
+        --retrieval_in_context_prob 0.35 \
         --nvfp4_frozen_logic_experts \
         --max_trainable_plastic_experts 0 \
         --no-freeze_embeddings \

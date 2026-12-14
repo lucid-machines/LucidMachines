@@ -34,11 +34,15 @@ from lucid_machines.data import load_tokenizer  # noqa: E402
 from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer  # noqa: E402
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
-from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden  # noqa: E402
+from lucid_machines.kernels.fast_cross_entropy import (  # noqa: E402
+    chunked_cross_entropy_from_hidden,
+    selective_chunked_cross_entropy_from_hidden,
+)
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.fp4 import convert_to_nvfp4  # noqa: E402
 from lucid_machines.model.junkie_v2 import JunkieV2Transformer  # noqa: E402
 from lucid_machines.model.moe import MoE_FFN  # noqa: E402
+from lucid_machines.model.mtp import MultiTokenPredictionHead  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
 from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E402
@@ -438,6 +442,11 @@ def main() -> None:
     parser.add_argument("--jev_loss_weight", type=float, default=0.05, help="Auxiliary JEV latent loss weight during CPT")
     parser.add_argument("--jev_lambda_sphere", type=float, default=0.0, help="Hyperspherical sliced dispersion weight in JEVObjective")
     parser.add_argument("--jev_loop_foresight_weight", type=float, default=0.0, help="Loop-foresight JEV weight (Loop 1 -> final loop)")
+    parser.add_argument("--expert_qlora_rank", type=int, default=0, help="Attach batched rank-r QLoRA across ALL routed experts (0 disables)")
+    parser.add_argument("--expert_qlora_alpha", type=float, default=16.0, help="Scaling alpha for batched all-expert QLoRA")
+    parser.add_argument("--selective_token_keep_ratio", type=float, default=1.0, help="Fraction of highest-learnability tokens to train on (<1.0 enables Lucid Selective-Token Loss)")
+    parser.add_argument("--mtp_horizons", type=int, default=1, help="Multi-Token Prediction horizons K (e.g. 4 predicts t+1..t+4; 1 disables)")
+    parser.add_argument("--mtp_weight", type=float, default=0.20, help="Loss weight for K-step chunked MultiTokenPredictionHead")
     parser.add_argument("--layer_streaming", action="store_true")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the training forward module")
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
@@ -549,6 +558,21 @@ def main() -> None:
             print("[Junkie v2.1] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
     param_roles: dict[str, str] = {}
+    if int(args.expert_qlora_rank) > 0 and not dense_core:
+        n_qlora = model.enable_expert_qlora(
+            rank=int(args.expert_qlora_rank),
+            alpha=float(args.expert_qlora_alpha),
+            dtype=load_dtype,
+        )
+        for name, param in model.named_parameters():
+            if ".expert_lora_" in name:
+                param.requires_grad_(True)
+                param_roles[name] = "base"
+        print(
+            f"[Expert QLoRA] Attached rank={args.expert_qlora_rank} adapters across all routed experts "
+            f"({n_qlora / 1e6:.2f}M trainable params, dtype={load_dtype})",
+            flush=True,
+        )
     if args.train_memory_gate:
         gate = model.enable_memory_gate().to(device=device, dtype=load_dtype)
         for p in gate.parameters():
@@ -568,6 +592,19 @@ def main() -> None:
         with torch.no_grad():
             lookahead_proj.weight.zero_()
         lookahead_opt = torch.optim.AdamW(lookahead_proj.parameters(), lr=args.lr, weight_decay=0.01)
+
+    mtp_head: Optional[MultiTokenPredictionHead] = None
+    mtp_opt: Optional[torch.optim.Optimizer] = None
+    if int(args.mtp_horizons) >= 2 and float(args.mtp_weight) > 0.0:
+        mtp_head = MultiTokenPredictionHead(model.hidden_dim, num_horizons=int(args.mtp_horizons)).to(
+            device=device, dtype=load_dtype
+        )
+        mtp_opt = torch.optim.AdamW(mtp_head.parameters(), lr=args.lr, weight_decay=0.01)
+        print(
+            f"[MTP] Enabled {args.mtp_horizons}-horizon chunked MultiTokenPredictionHead "
+            f"(weight={args.mtp_weight:.2f}, params={sum(p.numel() for p in mtp_head.parameters()) / 1e6:.2f}M)",
+            flush=True,
+        )
 
     optimizer = CentroidSteerOptimizer(
         model,
@@ -686,10 +723,15 @@ def main() -> None:
         if lookahead_opt is not None:
             for pg in lookahead_opt.param_groups:
                 pg["lr"] = cur_lr
+        if mtp_opt is not None:
+            for pg in mtp_opt.param_groups:
+                pg["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
         if lookahead_opt is not None:
             lookahead_opt.zero_grad(set_to_none=True)
+        if mtp_opt is not None:
+            mtp_opt.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
         for _ in range(max(1, args.grad_accum)):
             if tokenizer is not None and float(args.sft_ratio) > 0.0 and sft_rng.random() < float(args.sft_ratio):
@@ -701,6 +743,8 @@ def main() -> None:
             t_loops = loop_rng.choice(loop_choices)
             want_loop_aux = (t_loops > 2 and float(args.loop_aux_weight) > 0.0)
             want_la = (lookahead_proj is not None and float(args.lookahead_weight) > 0.0 and tgt.size(1) > 2)
+            want_mtp = (mtp_head is not None and float(args.mtp_weight) > 0.0 and tgt.size(1) > 2)
+            want_sel = float(args.selective_token_keep_ratio) < 0.999
             want_jev = float(args.jev_loss_weight) > 0.0
             with amp_ctx():
                 out = fwd_model(
@@ -710,7 +754,7 @@ def main() -> None:
                     return_dict=True,
                     update_stats=True,
                     compute_jev_loss=want_jev,
-                    collect_loop_hiddens=want_loop_aux,
+                    collect_loop_hiddens=(want_loop_aux or want_sel),
                     targets=tgt,
                     use_chunked_ce=True,
                     ce_chunk_size=1024,
@@ -718,10 +762,30 @@ def main() -> None:
                     memory_alpha=args.memory_alpha,
                     dynamic_tokenizer=dyn_tok,
                     compress_mode=args.compress_mode,
-                    return_coda_hidden=want_la,
+                    return_coda_hidden=(want_la or want_mtp or want_sel),
                     skip_halt_metrics=(dense_core and engram_mem is None),
                 )
-                micro_loss = out.lm_loss + (
+                if want_sel and out.coda_hidden is not None:
+                    shallow_h = None
+                    if out.loop_hiddens and len(out.loop_hiddens) >= 2:
+                        with torch.no_grad():
+                            shallow_h = model._run_coda_norm(out.loop_hiddens[0], update_stats=False)
+                    elif out.prelude_hidden is not None:
+                        with torch.no_grad():
+                            shallow_h = model.final_norm(out.prelude_hidden)
+                    primary_lm, _ = selective_chunked_cross_entropy_from_hidden(
+                        out.coda_hidden,
+                        model.final_head,
+                        tgt,
+                        shallow_hidden=shallow_h,
+                        keep_ratio=float(args.selective_token_keep_ratio),
+                        mode=("loop_gain" if shallow_h is not None else "top_loss"),
+                        chunk_size=1024,
+                        ignore_index=-100,
+                    )
+                else:
+                    primary_lm = out.lm_loss
+                micro_loss = primary_lm + (
                     float(args.jev_loss_weight) * out.jev_loss if (want_jev and out.jev_loss is not None) else 0.0
                 )
                 if want_loop_aux and len(out.loop_hiddens) >= 2:
@@ -730,6 +794,16 @@ def main() -> None:
                         h_mid_norm, model.final_head, tgt, chunk_size=1024, ignore_index=-100, force_chunked=True
                     )
                     micro_loss = micro_loss + float(args.loop_aux_weight) * aux_loss
+                if want_mtp and out.coda_hidden is not None and mtp_head is not None:
+                    mtp_loss = mtp_head.compute_loss(
+                        out.coda_hidden,
+                        model.final_head,
+                        tgt,
+                        model.final_norm,
+                        chunk_size=1024,
+                        ignore_index=-100,
+                    )
+                    micro_loss = micro_loss + float(args.mtp_weight) * mtp_loss
                 if want_la and out.coda_hidden is not None:
                     tgt_la = tgt[:, 1:].clone()
                     tgt_la[tgt[:, :-1] == -100] = -100
@@ -752,12 +826,17 @@ def main() -> None:
             if lookahead_opt is not None and lookahead_proj is not None:
                 torch.nn.utils.clip_grad_norm_(lookahead_proj.parameters(), 1.0)
                 lookahead_opt.step()
+            if mtp_opt is not None and mtp_head is not None:
+                torch.nn.utils.clip_grad_norm_(mtp_head.parameters(), 1.0)
+                mtp_opt.step()
             if avg_loss < best_loss:
                 best_loss = avg_loss
         else:
             optimizer.zero_grad(set_to_none=True)
             if lookahead_opt is not None:
                 lookahead_opt.zero_grad(set_to_none=True)
+            if mtp_opt is not None:
+                mtp_opt.zero_grad(set_to_none=True)
 
         val_l: Optional[float] = None
         val_l2: Optional[float] = None

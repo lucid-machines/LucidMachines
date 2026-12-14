@@ -445,3 +445,130 @@ class FastChunkedCrossEntropyLoss(nn.Module):
                 logits_or_hidden, lm_head, targets, chunk_size=self.chunk_size, ignore_index=self.ignore_index
             )
         return fast_cross_entropy(logits_or_hidden, targets, chunk_size=self.chunk_size, ignore_index=self.ignore_index)
+
+
+@torch.no_grad()
+def compute_per_token_nll_from_hidden(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Linear | torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Compute exact per-token NLL [B, T] without materializing full [B, T, V] logits."""
+    weight = lm_head.weight if isinstance(lm_head, nn.Linear) else lm_head
+    bias = lm_head.bias if isinstance(lm_head, nn.Linear) else None
+    flat_h = hidden_states.detach().reshape(-1, hidden_states.size(-1))
+    flat_y = targets.reshape(-1)
+    n_tok = int(flat_h.size(0))
+    eff_chunk = max(32, int(chunk_size))
+    out = torch.zeros(n_tok, device=hidden_states.device, dtype=torch.float32)
+    for s0 in range(0, n_tok, eff_chunk):
+        s1 = min(n_tok, s0 + eff_chunk)
+        h_c = flat_h[s0:s1]
+        if h_c.dtype != weight.dtype:
+            h_c = h_c.to(weight.dtype)
+        logits_c = F.linear(h_c, weight, bias).float()
+        y_c = flat_y[s0:s1]
+        nll_c = F.cross_entropy(logits_c, y_c, ignore_index=int(ignore_index), reduction="none")
+        out[s0:s1] = nll_c
+    return out.reshape(targets.shape)
+
+
+@torch.no_grad()
+def build_selective_token_targets(
+    targets: torch.Tensor,
+    deep_nll: torch.Tensor,
+    ref_nll: torch.Tensor | None = None,
+    *,
+    keep_ratio: float = 0.55,
+    mode: str = "loop_gain",
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Mask low-information filler tokens to ignore_index (Lucid Rho-style selective token loss).
+
+    Modes:
+    - ``loop_gain`` (default with shallow Loop-1/prelude ``ref_nll``): prioritizes informative non-outlier
+      tokens where deeper recurrent loops actively reduced uncertainty (``ref_nll - deep_nll > 0``).
+    - ``rho_excess`` (with stronger reference/EMA ``ref_nll``): scores by ``deep_nll - ref_nll``.
+    - ``top_loss`` (no ``ref_nll``): selects top-``keep_ratio`` informative tokens with 95th-pct outlier cap.
+    """
+    kr = float(keep_ratio)
+    if kr >= 0.999:
+        return targets
+    kr = max(0.05, min(1.0, kr))
+
+    flat_y = targets.reshape(-1)
+    flat_deep = deep_nll.detach().float().reshape(-1)
+    valid_idx = (flat_y != int(ignore_index)).nonzero(as_tuple=True)[0]
+    n_valid = int(valid_idx.numel())
+    if n_valid <= 1:
+        return targets
+
+    k_keep = max(1, min(n_valid, int(round(n_valid * kr))))
+    d_val = flat_deep[valid_idx]
+    if ref_nll is not None and mode == "rho_excess":
+        r_val = ref_nll.detach().float().reshape(-1)[valid_idx]
+        scores = d_val - r_val
+    else:
+        # Cap top-5% extreme unlearnable noise outliers so garbage/UUID tokens don't dominate
+        cap = torch.quantile(d_val, 0.95) if n_valid >= 20 else d_val.max()
+        d_capped = torch.minimum(d_val, cap)
+        if ref_nll is not None and mode == "loop_gain":
+            r_val = ref_nll.detach().float().reshape(-1)[valid_idx]
+            gain = (r_val - d_val).clamp_min(0.0)
+            scores = d_capped + 0.5 * gain
+        else:
+            scores = d_capped
+
+    _, top_local = torch.topk(scores, k_keep, largest=True, sorted=False)
+    keep_global = valid_idx[top_local]
+    masked = torch.full_like(flat_y, int(ignore_index))
+    masked[keep_global] = flat_y[keep_global]
+    return masked.reshape(targets.shape)
+
+
+def selective_chunked_cross_entropy_from_hidden(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Linear | torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    shallow_hidden: torch.Tensor | None = None,
+    keep_ratio: float = 0.55,
+    mode: str = "loop_gain",
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> tuple[torch.Tensor, float]:
+    """Compute Lucid Selective-Token chunked CE loss and return (loss, active_token_fraction)."""
+    if float(keep_ratio) >= 0.999:
+        loss = chunked_cross_entropy_from_hidden(
+            hidden_states, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
+        )
+        return loss, 1.0
+
+    deep_nll = compute_per_token_nll_from_hidden(
+        hidden_states, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index
+    )
+    ref_nll = (
+        compute_per_token_nll_from_hidden(
+            shallow_hidden, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index
+        )
+        if shallow_hidden is not None
+        else None
+    )
+    sel_targets = build_selective_token_targets(
+        targets,
+        deep_nll,
+        ref_nll,
+        keep_ratio=keep_ratio,
+        mode=mode,
+        ignore_index=ignore_index,
+    )
+    n_tot = int((targets != int(ignore_index)).sum().item())
+    n_kept = int((sel_targets != int(ignore_index)).sum().item())
+    kept_frac = float(n_kept) / float(max(1, n_tot))
+    loss = chunked_cross_entropy_from_hidden(
+        hidden_states, lm_head, sel_targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
+    )
+    return loss, kept_frac
