@@ -1557,6 +1557,7 @@ def adapt_state_dict_for_model(
     compat_scalar_defaults = {
         "calm_logit_fuser.surprise_threshold": 0.25,
         "calm_logit_fuser.surprise_slope": 2.5,
+        "pointer_copy_head.surprise_gate_scale": 0.0,
     }
     for target_k, default_val in compat_scalar_defaults.items():
         if target_k in target_sd and target_k not in adapted:
