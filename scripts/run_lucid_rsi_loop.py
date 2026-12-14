@@ -98,6 +98,30 @@ def select_next_difficulty(
     return d
 
 
+def compute_flip_counts(before: list[bool], after: list[bool]) -> dict[str, int]:
+    """Count per-item behavioral flips between before/after evaluation passes."""
+    wrong_to_right = 0
+    right_to_wrong = 0
+    unchanged_right = 0
+    unchanged_wrong = 0
+    for b_ok, a_ok in zip(before, after):
+        if not b_ok and a_ok:
+            wrong_to_right += 1
+        elif b_ok and not a_ok:
+            right_to_wrong += 1
+        elif b_ok and a_ok:
+            unchanged_right += 1
+        else:
+            unchanged_wrong += 1
+    return {
+        "wrong_to_right": int(wrong_to_right),
+        "right_to_wrong": int(right_to_wrong),
+        "net_flips": int(wrong_to_right - right_to_wrong),
+        "unchanged_right": int(unchanged_right),
+        "unchanged_wrong": int(unchanged_wrong),
+    }
+
+
 def evaluate_rsi_gate(
     anchor_before: float,
     anchor_after: float,
@@ -292,15 +316,17 @@ def evaluate_frontier_tasks(
     cartridge_bank: Optional[Any] = None,
     memory_alpha: float = 0.12,
     enable_calm_logit_fusion: bool = False,
-) -> float:
+    return_per_task: bool = False,
+) -> float | tuple[float, list[bool]]:
     """Measure greedy verifiable pass rate on a deterministic held-out frontier suite."""
     if not tasks:
-        return 0.0
+        return (0.0, []) if return_per_task else 0.0
     was_training = model.training
     model.eval()
     vocab_lim = _get_vocab_limit(model)
     eos_id = getattr(tokenizer, "eos_token_id", None)
     passed = 0
+    per_task_passed: list[bool] = []
     try:
         tir_engine = (
             ToolIntegratedReasoningEngine(
@@ -349,11 +375,14 @@ def evaluate_frontier_tasks(
                 reply = _decode_token_ids(tokenizer, gen_ids)
 
             reward, _ = verify_rollout(task, reply, sandbox_timeout=4.0)
-            if float(reward) >= 0.99:
+            ok = float(reward) >= 0.99
+            per_task_passed.append(ok)
+            if ok:
                 passed += 1
     finally:
         model.train(was_training)
-    return float(passed) / float(len(tasks))
+    rate = float(passed) / float(len(tasks))
+    return (rate, per_task_passed) if return_per_task else rate
 
 
 def _build_replay_encode_fn(tokenizer: Any, vocab_lim: int, *, max_len: int = 256):
@@ -591,7 +620,7 @@ def run_rsi_generations(
         )
 
         anchor_before = evaluate_anchor_loss(model, tokenizer, anchor_texts, device)
-        frontier_before = evaluate_frontier_tasks(
+        frontier_res_before = evaluate_frontier_tasks(
             model,
             tokenizer,
             eval_tasks,
@@ -602,7 +631,10 @@ def run_rsi_generations(
             cartridge_bank=cartridge_bank,
             memory_alpha=float(memory_alpha),
             enable_calm_logit_fusion=bool(enable_calm_logit_fusion),
+            return_per_task=True,
         )
+        assert isinstance(frontier_res_before, tuple)
+        frontier_before, passed_before = frontier_res_before
         verified_before = int(len(trainer.verified_traces))
         snapshot = snapshot_trainable_cpu(model)
 
@@ -635,7 +667,7 @@ def run_rsi_generations(
             recycle_summary["skipped"] = False
 
         anchor_after = evaluate_anchor_loss(model, tokenizer, anchor_texts, device)
-        frontier_after = evaluate_frontier_tasks(
+        frontier_res_after = evaluate_frontier_tasks(
             model,
             tokenizer,
             eval_tasks,
@@ -646,7 +678,11 @@ def run_rsi_generations(
             cartridge_bank=cartridge_bank,
             memory_alpha=float(memory_alpha),
             enable_calm_logit_fusion=bool(enable_calm_logit_fusion),
+            return_per_task=True,
         )
+        assert isinstance(frontier_res_after, tuple)
+        frontier_after, passed_after = frontier_res_after
+        flips = compute_flip_counts(passed_before, passed_after)
 
         accepted, reason = evaluate_rsi_gate(
             anchor_before,
@@ -678,6 +714,7 @@ def run_rsi_generations(
             "anchor_after": float(anchor_after),
             "frontier_before": float(frontier_before),
             "frontier_after": float(frontier_after),
+            "flips": flips,
             "verified_gained": int(verified_gained),
             "verified_total": int(verified_after),
             "mean_rlvr_reward": float(rlvr_summary.get("final_mean_reward", 0.0)),

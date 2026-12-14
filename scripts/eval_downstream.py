@@ -272,6 +272,249 @@ def _encode_pair(
     return ctx_ids + cont_ids, len(ctx_ids)
 
 
+def _compute_choice_norm_score(ll: float, cont_text: str, task_name: str) -> float:
+    """Length-normalize continuation log-likelihood using exact scored continuation UTF-8 bytes.
+
+    BoolQ is intentionally unnormalized (matching EleutherAI lm-eval-harness) so 3-byte "Yes"
+    does not receive a systematic 50% advantage over 2-byte "No" under negative log-likelihood.
+    """
+    if str(task_name).strip().lower() == "boolq":
+        return float(ll)
+    return float(ll) / float(max(1, len(cont_text.encode("utf-8"))))
+
+
+def _encode_text_ids_generic(tokenizer: Any, text: str) -> list[int]:
+    if hasattr(tokenizer, "encode"):
+        out = tokenizer.encode(text)
+        if hasattr(out, "ids"):
+            return [int(x) for x in out.ids]
+        if isinstance(out, dict):
+            return [int(x) for x in out.get("input_ids", [])]
+        return [int(x) for x in out]
+    return [int(b) for b in text.encode("utf-8", errors="ignore")]
+
+
+@torch.no_grad()
+def evaluate_heldout_bpb(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    texts: list[str],
+    device: torch.device,
+    *,
+    max_seq_len: int = 512,
+    num_loops: int = 2,
+) -> dict[str, float]:
+    """Compute tokenizer-independent Bits-Per-Byte (BPB) on unseen held-out texts."""
+    was_training = model.training
+    model.eval()
+    vocab_lim = int(getattr(model, "vocab_size", 0) or 0)
+    if vocab_lim <= 0 and hasattr(model, "config"):
+        vocab_lim = int(getattr(model.config, "vocab_size", 0) or 0)
+    total_nll_nats = 0.0
+    total_tokens = 0
+    total_bytes = 0
+    num_docs = 0
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if device.type == "cuda"
+        else contextlib.nullcontext()
+    )
+    try:
+        for text in texts:
+            clean = str(text)
+            if not clean.strip():
+                continue
+            raw_ids = _encode_text_ids_generic(tokenizer, clean)
+            if vocab_lim > 0:
+                raw_ids = [int(t) % vocab_lim for t in raw_ids]
+            ids = raw_ids[: max(4, int(max_seq_len))]
+            if len(ids) < 2:
+                continue
+            # Measure UTF-8 bytes of the exact scored prefix when truncated
+            if len(raw_ids) > len(ids) and hasattr(tokenizer, "decode"):
+                try:
+                    scored_text = str(tokenizer.decode(ids[1:]))
+                except Exception:
+                    scored_text = clean
+            else:
+                scored_text = clean
+            doc_bytes = max(1, len(scored_text.encode("utf-8")))
+            inp = torch.tensor([ids[:-1]], dtype=torch.long, device=device)
+            tgt = torch.tensor([ids[1:]], dtype=torch.long, device=device)
+            with amp_ctx:
+                if isinstance(model, JunkieV2Transformer):
+                    out = model(
+                        inp,
+                        targets=tgt,
+                        num_loops=int(num_loops),
+                        return_dict=True,
+                        update_stats=False,
+                        compute_jev_loss=False,
+                        use_chunked_ce=True,
+                        ce_chunk_size=512,
+                    )
+                    mean_nll = float(out.lm_loss.detach().item())
+                elif hasattr(model, "lm_head") and hasattr(model, "embed") and hasattr(model, "layers"):
+                    hidden, _ = model(inp, return_hidden=True)
+                    logits = model.lm_head(hidden).float()
+                    mean_nll = float(F.cross_entropy(logits.reshape(-1, logits.size(-1)), tgt.reshape(-1)).item())
+                else:
+                    out = model(inp)
+                    logits = out.logits if hasattr(out, "logits") else (out[0] if isinstance(out, tuple) else out)
+                    mean_nll = float(
+                        F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), tgt.reshape(-1)).item()
+                    )
+            if math.isfinite(mean_nll):
+                n_tok = int(tgt.numel())
+                total_nll_nats += mean_nll * n_tok
+                total_tokens += n_tok
+                total_bytes += doc_bytes
+                num_docs += 1
+    finally:
+        model.train(was_training)
+    mean_nll_all = total_nll_nats / max(1, total_tokens)
+    bpb = total_nll_nats / (math.log(2.0) * max(1, total_bytes))
+    ppl = math.exp(min(20.0, mean_nll_all)) if total_tokens > 0 else float("inf")
+    return {
+        "bpb": round(float(bpb), 6),
+        "mean_nll": round(float(mean_nll_all), 6),
+        "ppl": round(float(ppl), 4),
+        "total_bytes": int(total_bytes),
+        "total_tokens": int(total_tokens),
+        "num_docs": int(num_docs),
+    }
+
+
+def _load_bpb_texts(path: Path, *, max_docs: int = 64) -> list[str]:
+    texts: list[str] = []
+    if path.suffix.lower() == ".jsonl":
+        with path.open(encoding="utf-8") as fp:
+            for line in fp:
+                raw = line.strip()
+                if not raw:
+                    continue
+                obj = json.loads(raw)
+                txt = str(obj.get("text") or obj.get("content") or obj.get("prompt") or "").strip()
+                if txt:
+                    texts.append(txt)
+                if len(texts) >= max(1, int(max_docs)):
+                    break
+    else:
+        raw_all = path.read_text(encoding="utf-8")
+        chunks = [c.strip() for c in raw_all.split("\n\n") if c.strip()]
+        if not chunks and raw_all.strip():
+            chunks = [raw_all.strip()]
+        texts = chunks[: max(1, int(max_docs))]
+    return texts
+
+
+@torch.no_grad()
+def collect_moe_health_stats(
+    model: torch.nn.Module,
+    sample_ids: torch.Tensor,
+    *,
+    num_loops: int = 2,
+) -> dict[str, Any]:
+    """Audit MoE expert utilization, dead experts, and router entropy via temporary forward hooks."""
+    from lucid_machines.model.moe import MoE_FFN
+
+    was_training = model.training
+    model.eval()
+    moe_layers: list[tuple[str, MoE_FFN]] = [
+        (name, mod) for name, mod in model.named_modules() if isinstance(mod, MoE_FFN)
+    ]
+    if not moe_layers:
+        model.train(was_training)
+        return {
+            "num_layers_moe": 0,
+            "num_experts_total": 0,
+            "active_experts": 0,
+            "dead_experts": 0,
+            "dead_expert_pct": 0.0,
+            "mean_router_entropy": 0.0,
+            "normalized_router_entropy": 0.0,
+            "max_to_mean_load_ratio": 0.0,
+        }
+
+    layer_counts: dict[str, torch.Tensor] = {}
+    layer_ent_sums: dict[str, float] = {}
+    layer_tok_sums: dict[str, int] = {}
+    hooks: list[Any] = []
+
+    def _make_hook(layer_name: str, top_k: int, n_exp: int):
+        def _hook(_mod: torch.nn.Module, _inp: Any, out: torch.Tensor) -> None:
+            logits = out.detach().float().reshape(-1, int(n_exp))
+            probs = F.softmax(logits, dim=-1)
+            ent = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)
+            layer_ent_sums[layer_name] = layer_ent_sums.get(layer_name, 0.0) + float(ent.sum().item())
+            layer_tok_sums[layer_name] = layer_tok_sums.get(layer_name, 0) + int(logits.size(0))
+            k_eff = min(max(1, int(top_k)), int(n_exp))
+            _, top_idx = torch.topk(logits, k_eff, dim=-1)
+            cnt = torch.bincount(top_idx.reshape(-1).cpu(), minlength=int(n_exp)).to(torch.float64)
+            if layer_name not in layer_counts:
+                layer_counts[layer_name] = cnt
+            else:
+                layer_counts[layer_name] += cnt
+
+        return _hook
+
+    try:
+        for name, mod in moe_layers:
+            if hasattr(mod, "router") and isinstance(mod.router, torch.nn.Module):
+                hooks.append(mod.router.register_forward_hook(_make_hook(name, int(mod.top_k), int(mod.num_experts))))
+        dev = sample_ids.device
+        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else contextlib.nullcontext()
+        with amp_ctx:
+            if isinstance(model, JunkieV2Transformer):
+                model(sample_ids, num_loops=int(num_loops), return_dict=True, update_stats=False)
+            else:
+                model(sample_ids)
+    finally:
+        for h in hooks:
+            h.remove()
+        model.train(was_training)
+
+    total_experts = 0
+    dead_experts = 0
+    ent_vals: list[float] = []
+    norm_ent_vals: list[float] = []
+    max_ratios: list[float] = []
+    per_layer: dict[str, dict[str, float | int]] = {}
+    for name, mod in moe_layers:
+        n_exp = int(mod.num_experts)
+        total_experts += n_exp
+        cnt = layer_counts.get(name, torch.zeros(n_exp, dtype=torch.float64))
+        tot_routes = float(cnt.sum().item())
+        load_frac = (cnt / max(1.0, tot_routes)) if tot_routes > 0 else cnt
+        n_dead = int((load_frac < 1e-4).sum().item())
+        dead_experts += n_dead
+        mean_l = float(load_frac.mean().item()) if n_exp > 0 else 0.0
+        max_ratio = float(load_frac.max().item()) / max(1e-9, mean_l) if mean_l > 0 else 0.0
+        max_ratios.append(max_ratio)
+        mean_ent = layer_ent_sums.get(name, 0.0) / max(1, layer_tok_sums.get(name, 0))
+        norm_ent = mean_ent / math.log(max(2, n_exp))
+        ent_vals.append(mean_ent)
+        norm_ent_vals.append(norm_ent)
+        per_layer[name] = {
+            "num_experts": n_exp,
+            "dead_experts": n_dead,
+            "normalized_entropy": round(norm_ent, 4),
+            "max_to_mean_load_ratio": round(max_ratio, 3),
+        }
+
+    return {
+        "num_layers_moe": len(moe_layers),
+        "num_experts_total": int(total_experts),
+        "active_experts": int(total_experts - dead_experts),
+        "dead_experts": int(dead_experts),
+        "dead_expert_pct": round(100.0 * dead_experts / max(1, total_experts), 2),
+        "mean_router_entropy": round(sum(ent_vals) / max(1, len(ent_vals)), 4),
+        "normalized_router_entropy": round(sum(norm_ent_vals) / max(1, len(norm_ent_vals)), 4),
+        "max_to_mean_load_ratio": round(sum(max_ratios) / max(1, len(max_ratios)), 3),
+        "per_layer": per_layer,
+    }
+
+
 def _forward_with_mode(
     model: torch.nn.Module,
     input_ids: torch.Tensor,
@@ -1052,6 +1295,11 @@ def evaluate_model_on_tasks(
         for task_name, items in task_datasets.items():
             correct = 0
             correct_norm = 0
+            boolq_tp = 0
+            boolq_tn = 0
+            boolq_fp = 0
+            boolq_fn = 0
+            is_boolq = task_name.strip().lower() == "boolq"
             is_generative = bool(items and items[0].get("kind") == "generative")
             if is_generative:
                 eff_gen_bs = int(eval_batch_size) if int(eval_batch_size) > 0 else (8 if dev.type == "cuda" else 1)
@@ -1171,6 +1419,7 @@ def evaluate_model_on_tasks(
                     raw_scores = []
                     norm_scores = []
                     for choice in item["choices"]:
+                        cont_text = " " + choice.lstrip()
                         ids, ctx_len = _encode_pair(
                             tokenizer,
                             item["context"],
@@ -1202,7 +1451,7 @@ def evaluate_model_on_tasks(
                         tok_lp = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
                         ll = float(tok_lp.sum().item())
                         raw_scores.append(ll)
-                        norm_scores.append(ll / max(1, len(choice.encode("utf-8"))))
+                        norm_scores.append(_compute_choice_norm_score(ll, cont_text, task_name))
                         for k in range(3):
                             mode_exit_counts[k] += st["exit_counts"][k]
                         if st.get("loops_used"):
@@ -1214,17 +1463,42 @@ def evaluate_model_on_tasks(
 
                     pred_raw = max(range(len(raw_scores)), key=lambda idx: raw_scores[idx])
                     pred_norm = max(range(len(norm_scores)), key=lambda idx: norm_scores[idx])
-                    if pred_raw == int(item["label"]):
+                    gold_lbl = int(item["label"])
+                    if pred_raw == gold_lbl:
                         correct += 1
-                    if pred_norm == int(item["label"]):
+                    if pred_norm == gold_lbl:
                         correct_norm += 1
+                    if is_boolq:
+                        # BoolQ convention: label 0 == "Yes", label 1 == "No"
+                        if pred_raw == 0 and gold_lbl == 0:
+                            boolq_tp += 1
+                        elif pred_raw == 1 and gold_lbl == 1:
+                            boolq_tn += 1
+                        elif pred_raw == 0 and gold_lbl == 1:
+                            boolq_fp += 1
+                        else:
+                            boolq_fn += 1
 
             n_i = max(1, len(items))
+            extra_task_meta: dict[str, Any] = {}
+            if is_generative:
+                extra_task_meta["task_type"] = "generative"
+            if is_boolq and items:
+                denom_f1 = 2 * boolq_tp + boolq_fp + boolq_fn
+                extra_task_meta["class_balance"] = {
+                    "pred_yes_rate": round((boolq_tp + boolq_fp) / n_i, 4),
+                    "gold_yes_rate": round((boolq_tp + boolq_fn) / n_i, 4),
+                    "tp": boolq_tp,
+                    "tn": boolq_tn,
+                    "fp": boolq_fp,
+                    "fn": boolq_fn,
+                    "f1": round((2 * boolq_tp) / denom_f1, 4) if denom_f1 > 0 else 0.0,
+                }
             mode_tasks[task_name] = {
                 "samples": len(items),
                 "acc": round(correct / n_i, 4),
                 "acc_norm": round(correct_norm / n_i, 4),
-                **({"task_type": "generative"} if is_generative else {}),
+                **extra_task_meta,
             }
             print(
                 f"[Eval {mode}] {task_name}: acc={mode_tasks[task_name]['acc']:.4f} "
@@ -1447,6 +1721,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hf_revision", type=str, default=None, help="Optional HuggingFace revision/step tag (e.g. step64)")
     p.add_argument("--allow_untrained_fallback", action="store_true")
     p.add_argument("--use_lm_eval", action="store_true")
+    p.add_argument("--bpb_file", type=Path, default=None, help="Optional unseen text/JSONL file for tokenizer-independent Bits-Per-Byte eval")
+    p.add_argument("--bpb_max_docs", type=int, default=64)
+    p.add_argument("--log_moe_health", action="store_true", help="Log MoE dead-expert count, load balance, and normalized router entropy")
     return p
 
 
@@ -1713,12 +1990,39 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         compress_mode=str(args.compress_mode),
         use_nvme_rag=bool(args.nvme_rag),
     )
+    heldout_bpb: Optional[dict[str, float]] = None
+    if args.bpb_file is not None and Path(args.bpb_file).is_file():
+        bpb_texts = _load_bpb_texts(Path(args.bpb_file), max_docs=int(args.bpb_max_docs))
+        if bpb_texts:
+            heldout_bpb = evaluate_heldout_bpb(model, tok, bpb_texts, device, max_seq_len=512, num_loops=2)
+            print(
+                f"[Held-Out BPB] bpb={heldout_bpb['bpb']:.4f} ppl={heldout_bpb['ppl']:.2f} "
+                f"docs={heldout_bpb['num_docs']} bytes={heldout_bpb['total_bytes']}",
+                flush=True,
+            )
+
+    moe_health: Optional[dict[str, Any]] = None
+    if bool(args.log_moe_health):
+        v_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
+        g_cpu = torch.Generator().manual_seed(1337)
+        probe_ids = torch.randint(1, max(2, v_lim), (2, 128), generator=g_cpu, dtype=torch.long).to(device)
+        moe_health = collect_moe_health_stats(model, probe_ids, num_loops=2)
+        print(
+            f"[MoE Health] experts={moe_health['active_experts']}/{moe_health['num_experts_total']} active "
+            f"dead={moe_health['dead_experts']} ({moe_health['dead_expert_pct']:.1f}%) "
+            f"norm_entropy={moe_health['normalized_router_entropy']:.3f} "
+            f"max/mean_load={moe_health['max_to_mean_load_ratio']:.2f}x",
+            flush=True,
+        )
+
     payload = {
         "hardware": get_system_telemetry(),
         "checkpoint": ckpt_label,
         "model_meta": model_meta,
         "calm_jev_calibration": calm_calib_summary,
         "lm_eval": lm_eval_summary,
+        "heldout_bpb": heldout_bpb,
+        "moe_health": moe_health,
         **eval_out,
     }
     out_path = Path(args.output_json)

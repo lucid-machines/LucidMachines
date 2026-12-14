@@ -16,6 +16,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from run_lucid_rsi_loop import (  # noqa: E402
     build_frontier_tasks,
+    compute_flip_counts,
     evaluate_rsi_gate,
     restore_trainable_cpu,
     run_rsi_generations,
@@ -88,6 +89,14 @@ class TestLucidRSILoop(unittest.TestCase):
         self.assertFalse(bad_stag)
         self.assertIn("no_frontier_gain", r_stag)
 
+    def test_compute_flip_counts(self) -> None:
+        flips = compute_flip_counts([False, True, True, False], [True, False, True, False])
+        self.assertEqual(flips["wrong_to_right"], 1)
+        self.assertEqual(flips["right_to_wrong"], 1)
+        self.assertEqual(flips["net_flips"], 0)
+        self.assertEqual(flips["unchanged_right"], 1)
+        self.assertEqual(flips["unchanged_wrong"], 1)
+
     def test_snapshot_and_restore_trainable_cpu_rollback(self) -> None:
         model = _tiny_rsi_model()
         snap = snapshot_trainable_cpu(model)
@@ -139,6 +148,9 @@ class TestLucidRSILoop(unittest.TestCase):
             for row in summary["history"]:
                 self.assertFalse(row["accepted"])
                 self.assertTrue(row["rolled_back"])
+                self.assertIn("flips", row)
+                self.assertIn("wrong_to_right", row["flips"])
+                self.assertIn("right_to_wrong", row["flips"])
             self.assertLess(summary["history"][0]["lr"], 1.0e-4)
             self.assertTrue((out_dir / "rsi_generations.json").is_file())
             self.assertTrue((out_dir / "rsi_best.pt").is_file())

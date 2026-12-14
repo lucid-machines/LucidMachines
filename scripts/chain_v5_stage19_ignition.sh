@@ -274,6 +274,7 @@ if [ ! -f "benchmarks/junkie_v5_stage19_track1_mc.json" ]; then
         --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu" \
         --modes "loops_2,adaptive_calm" \
         --max_samples 150 \
+        --log_moe_health \
         --output_json benchmarks/junkie_v5_stage19_track1_mc.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
@@ -296,6 +297,7 @@ if [ ! -f "benchmarks/junkie_v5_stage19_track2_mc.json" ]; then
         --tasks "arc_easy,arc_challenge,piqa,hellaswag,boolq,winogrande,mmlu" \
         --modes "loops_2,loops_4,adaptive_calm" \
         --max_samples 150 \
+        --log_moe_health \
         --output_json benchmarks/junkie_v5_stage19_track2_mc.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
