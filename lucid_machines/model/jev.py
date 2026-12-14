@@ -95,11 +95,31 @@ class JEVObjective(nn.Module):
         self.lambda_sphere = float(lambda_sphere)
         self.sphere_num_slices = max(8, int(sphere_num_slices))
 
-        self.last_sim_loss: Optional[float] = None
-        self.last_stp_loss: Optional[float] = None
-        self.last_cov_loss: Optional[float] = None
-        self.last_sphere_loss: Optional[float] = None
-        self.last_total_loss: Optional[float] = None
+        self._last_losses: Optional[tuple[torch.Tensor, ...]] = None
+
+    def _metric(self, index: int) -> Optional[float]:
+        values = self._last_losses
+        return None if values is None else float(values[index].item())
+
+    @property
+    def last_sim_loss(self):
+        return self._metric(0)
+
+    @property
+    def last_stp_loss(self):
+        return self._metric(1)
+
+    @property
+    def last_cov_loss(self):
+        return self._metric(2)
+
+    @property
+    def last_sphere_loss(self):
+        return self._metric(3)
+
+    @property
+    def last_total_loss(self):
+        return self._metric(4)
 
     def compute_sim_loss(self, z_pred: torch.Tensor, z_target: torch.Tensor) -> torch.Tensor:
         target_sg = z_target.detach().float()
@@ -167,12 +187,15 @@ class JEVObjective(nn.Module):
         raw_weights = [math.exp(-0.5 * (t * t)) for t in t_vals]
         w_sum = sum(raw_weights)
         loss = torch.zeros((), device=z.device, dtype=torch.float32)
-        for t, raw_w in zip(t_vals, raw_weights):
+        # Batch the four trigonometric reductions, keeping the same sampled
+        # directions, frequency weights and order of scalar accumulation.
+        angles = torch.stack([proj * t for t in t_vals])
+        cos_means = angles.cos().mean(dim=1).unbind()
+        sin_means = angles.sin().mean(dim=1).unbind()
+        for cos_mean, err_sin, raw_w in zip(cos_means, sin_means, raw_weights):
             w_t = raw_w / w_sum
             phi_target = raw_w
-            ang = proj * t
-            err_cos = torch.cos(ang).mean(dim=0) - phi_target
-            err_sin = torch.sin(ang).mean(dim=0)
+            err_cos = cos_mean - phi_target
             loss = loss + w_t * (err_cos.square() + err_sin.square()).mean()
         return loss
 
@@ -217,11 +240,8 @@ class JEVObjective(nn.Module):
         total_loss = l_sim + (self.lambda_stp * l_stp) + (self.lambda_cov * l_cov) + (self.lambda_sphere * l_sphere)
 
         if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
-            self.last_sim_loss = float(l_sim.detach().item())
-            self.last_stp_loss = float(l_stp.detach().item())
-            self.last_cov_loss = float(l_cov.detach().item())
-            self.last_sphere_loss = float(l_sphere.detach().item())
-            self.last_total_loss = float(total_loss.detach().item())
+            # Logging is optional. Don't synchronize the GPU on every loop.
+            self._last_losses = tuple(t.detach() for t in (l_sim, l_stp, l_cov, l_sphere, total_loss))
 
         if return_dict:
             return total_loss, {
@@ -349,9 +369,10 @@ class EMALatentTargetEncoder(nn.Module):
         if src_w.shape == self.proj.weight.shape:
             target_w = src_w.detach().to(device=self.proj.weight.device, dtype=self.proj.weight.dtype)
         elif src_w.ndim == 1 and src_w.numel() == self.dim:
-            target_w = torch.diag(
-                src_w.detach().to(device=self.proj.weight.device, dtype=self.proj.weight.dtype)
-            )
+            # Decay off-diagonal entries as before without allocating D x D.
+            target_diag = src_w.detach().to(self.proj.weight)
+            self.proj.weight.mul_(m).diagonal().add_(target_diag, alpha=1.0 - m)
+            return
         else:
             return
         self.proj.weight.mul_(m).add_(target_w, alpha=1.0 - m)

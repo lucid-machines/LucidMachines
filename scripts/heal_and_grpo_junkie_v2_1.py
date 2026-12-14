@@ -797,6 +797,7 @@ def main() -> None:
                     dynamic_tokenizer=dyn_tok,
                     compress_mode=args.compress_mode,
                     return_coda_hidden=(want_la or want_mtp or want_sel),
+                    defer_lm_loss=want_sel and model.pointer_copy_head is None,
                     skip_halt_metrics=(dense_core and engram_mem is None),
                 )
                 if want_sel and out.coda_hidden is not None:

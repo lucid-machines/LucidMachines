@@ -224,6 +224,7 @@ def _forward_loss(
             compute_jev_loss=use_jev,
             collect_loop_hiddens=want_sel,
             return_coda_hidden=(want_sel or want_mtp),
+            defer_lm_loss=want_sel and model.pointer_copy_head is None,
             use_chunked_ce=True,
             ce_chunk_size=512,
             skip_halt_metrics=True,
@@ -380,6 +381,9 @@ def run_matched_ablation(
         eq_tok_val = init_val
         eq_tok_bpb: dict[str, Any] = {}
         eq_tok_elapsed = 0.0
+        evaluation_s = 0.0
+        first_step_s = 0.0
+        train_params = [p for p in model.parameters() if p.requires_grad]
         for step_idx in range(1, model_total_steps + 1):
             xb, yb = train_batches[step_idx - 1]
             x = xb.to(device)
@@ -388,16 +392,26 @@ def run_matched_ablation(
             with amp_ctx():
                 loss = _forward_loss(model, x, y, use_jev=isinstance(model, JunkieV2Transformer))
             loss.backward()
-            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+            torch.nn.utils.clip_grad_norm_(train_params, 1.0)
             opt.step()
-            last_train_loss = float(loss.detach().item())
+            if step_idx in (1, int(steps), model_total_steps):
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                last_train_loss = float(loss.detach().item())
+            if step_idx == 1:
+                first_step_s = time.perf_counter() - t0
             if step_idx == int(steps):
-                eq_tok_elapsed = max(1e-6, time.perf_counter() - t0)
+                eval_start = time.perf_counter()
+                eq_tok_elapsed = max(1e-6, eval_start - t0)
                 eq_tok_val = _eval_batches(model, val_batches, device, amp_ctx)
                 eq_tok_bpb = evaluate_heldout_bpb(
                     model, tokenizer, list(heldout_texts), device, max_seq_len=int(seq_len), num_loops=2
                 )
-        elapsed_s = max(1e-6, time.perf_counter() - t0)
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                evaluation_s = time.perf_counter() - eval_start
+        wall_s = time.perf_counter() - t0
+        elapsed_s = max(1e-6, wall_s - evaluation_s)
         eq_flops_tokens = int(model_total_steps) * int(batch_size) * int(seq_len)
         tok_per_s = float(eq_flops_tokens) / elapsed_s
         if model_total_steps == int(steps):
@@ -432,6 +446,11 @@ def run_matched_ablation(
             "tok_per_s": round(float(tok_per_s), 1),
             "elapsed_s": round(float(elapsed_s), 3),
             "equal_tokens_elapsed_s": round(float(eq_tok_elapsed), 3),
+            "first_step_s": round(first_step_s, 4),
+            "steady_tok_per_s": (round((model_total_steps - 1) * batch_size * seq_len /
+                                       max(1e-6, elapsed_s - first_step_s), 1) if model_total_steps > 1 else None),
+            "equal_tokens_eval_s": round(evaluation_s, 3),
+            "elapsed_with_mid_eval_s": round(wall_s, 3),
             "peak_vram_mb": peak_vram_mb,
         }
         print(
@@ -441,7 +460,7 @@ def run_matched_ablation(
             f"tok/s={tok_per_s:.1f} vram={peak_vram_mb:.1f}MB",
             flush=True,
         )
-        del opt, model
+        del train_params, opt, model
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return results
@@ -521,6 +540,8 @@ def run_component_ablation(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         elapsed_s = max(1e-6, time.perf_counter() - t0)
         final_val = _eval_batches(model, val_batches, device, amp_ctx)
         bpb_res = evaluate_heldout_bpb(

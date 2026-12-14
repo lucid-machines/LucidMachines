@@ -32,9 +32,11 @@ class StepConditionedRMSNorm(nn.Module):
         nn.init.zeros_(self.step_mlp[-1].weight)
         nn.init.zeros_(self.step_mlp[-1].bias)
 
-    def forward(self, x: torch.Tensor, t_norm: float = 0.0, inv_T: float = 1.0) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, t_norm: float = 0.0, inv_T: float = 1.0,
+                *, step_feat: torch.Tensor | None = None) -> torch.Tensor:
         normed = self.base_norm(x)
-        step_feat = torch.tensor([float(t_norm), float(inv_T)], device=x.device, dtype=x.dtype)
+        if step_feat is None:
+            step_feat = x.new_tensor([float(t_norm), float(inv_T)])
         mod = self.step_mlp(step_feat)
         delta_scale, delta_shift = mod.chunk(2, dim=-1)
         view_shape = (*([1] * (normed.ndim - 1)), -1)

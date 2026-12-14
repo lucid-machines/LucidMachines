@@ -104,6 +104,30 @@ class TestEvalRigorAndDenseBaseline(unittest.TestCase):
         sym = paired_mcnemar_test([True] * 5 + [False] * 5, [False] * 5 + [True] * 5)
         self.assertAlmostEqual(sym["p_value"], 1.0, places=7)
 
+    def test_deferred_head_preserves_selective_loss_and_gradients(self):
+        from copy import deepcopy
+        from lucid_machines.kernels.fast_cross_entropy import selective_chunked_cross_entropy_with_metrics
+
+        torch.manual_seed(7)
+        baseline = build_matched_models("tiny", 256)["junkie_looped"]
+        x = torch.randint(0, 256, (2, 32))
+        y = x.roll(-1, 1)
+
+        def run(defer):
+            model = deepcopy(baseline)
+            torch.manual_seed(42)
+            out = model(x, targets=y, num_loops=2, compute_jev_loss=True, return_dict=True,
+                        use_chunked_ce=True, return_coda_hidden=True, skip_halt_metrics=True,
+                        defer_lm_loss=defer)
+            self.assertEqual(out.lm_loss is None, defer)
+            loss, _, _ = selective_chunked_cross_entropy_with_metrics(
+                out.coda_hidden, model.final_head, y, keep_ratio=0.55, mode="top_loss")
+            total = loss + 0.05 * out.jev_loss
+            total.backward()
+            return total.detach(), {k: p.grad for k, p in model.named_parameters() if p.grad is not None}
+
+        torch.testing.assert_close(run(True), run(False))
+
     def test_matched_dense_gla_junkie_ablation_smoke_on_cpu(self) -> None:
         models = build_matched_models("tiny", vocab_size=256)
         self.assertEqual(set(models.keys()), {"dense_sdpa", "dense_gla", "junkie_looped"})
@@ -126,6 +150,9 @@ class TestEvalRigorAndDenseBaseline(unittest.TestCase):
         self.assertGreater(f_junkie, f_dense)
         for name in ("dense_sdpa", "dense_gla", "junkie_looped"):
             m_res = res["models"][name]
+            self.assertGreater(m_res["steady_tok_per_s"], 0)
+            self.assertAlmostEqual(m_res["elapsed_s"] + m_res["equal_tokens_eval_s"],
+                                   m_res["elapsed_with_mid_eval_s"], delta=0.002)
             self.assertGreater(m_res["active_params"], 0)
             self.assertGreater(m_res["total_params"], 0)
             self.assertGreater(m_res["estimated_flops_per_token"], 0.0)

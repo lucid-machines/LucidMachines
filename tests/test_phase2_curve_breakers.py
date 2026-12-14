@@ -25,6 +25,7 @@ from train_junkie_v4_chat_sft import _inject_retrieval_context_into_messages  # 
 from lucid_machines.kernels.fast_cross_entropy import (  # noqa: E402
     build_selective_token_targets,
     chunked_cross_entropy_from_hidden,
+    compute_per_token_nll_from_hidden,
     selective_chunked_cross_entropy_from_hidden,
     selective_chunked_cross_entropy_with_metrics,
 )
@@ -156,6 +157,22 @@ class TestPhase2CurveBreakers(unittest.TestCase):
         self.assertIsNotNone(h.grad)
         self.assertIsNotNone(lm_head.weight.grad)
         self.assertTrue(bool(torch.isfinite(h.grad).all().item()))
+
+        selected = build_selective_token_targets(
+            targets, compute_per_token_nll_from_hidden(h, lm_head, targets, chunk_size=8),
+            compute_per_token_nll_from_hidden(h_shallow, lm_head, targets, chunk_size=8),
+            keep_ratio=0.5, mode="loop_gain",
+        )
+        reference = nn.functional.cross_entropy(lm_head(h).flatten(0, 1), selected.flatten())
+        torch.testing.assert_close(loss, reference)
+        dh, dw = torch.autograd.grad(reference, (h, lm_head.weight))
+        torch.testing.assert_close(h.grad, dh)
+        torch.testing.assert_close(lm_head.weight.grad, dw)
+
+        empty, fraction = selective_chunked_cross_entropy_from_hidden(h, lm_head, torch.full_like(targets, -100))
+        self.assertEqual((empty.item(), fraction), (0.0, 0.0))
+        for grad in torch.autograd.grad(empty, (h, lm_head.weight)):
+            self.assertEqual(grad.count_nonzero().item(), 0)
 
         # Hybrid mode retains BOTH high-loop-gain tokens AND hard learnable tokens (gain==0, high loss)
         hard_deep = torch.full((2, 10), 0.1)

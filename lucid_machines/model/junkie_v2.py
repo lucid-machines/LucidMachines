@@ -527,8 +527,9 @@ class JunkieV2Transformer(nn.Module):
             h = h + inj.to(h.dtype) * h_prelude
 
         loop_ctx = (t_norm, min(2.0, max(0.0, float(prev_delta))))
+        step_feat = h.new_tensor([t_norm, inv_T])
         for idx, (blk, step_norm) in enumerate(zip(self.loop_core, self.loop_step_norms)):
-            h_in = step_norm(h, t_norm=t_norm, inv_T=inv_T)
+            h_in = step_norm(h, step_feat=step_feat)
             blk_cache = {"state": loop_states[idx], "offset": int(cache_offset)} if loop_states is not None else None
             h_blk, _, new_cache = blk(
                 h_in,
@@ -671,6 +672,7 @@ class JunkieV2Transformer(nn.Module):
         external_episodic_latents: Optional[torch.Tensor] = None,
         external_episodic_mask: Optional[torch.Tensor] = None,
         skip_halt_metrics: bool = False,
+        defer_lm_loss: bool = False,
     ) -> JunkieV2Output | tuple[torch.Tensor, None]:
         T_loops = max(1, min(int(self.config.max_loops), int(num_loops or self.config.default_loops)))
         policy = str(exit_policy or "jev").lower()
@@ -1020,7 +1022,7 @@ class JunkieV2Transformer(nn.Module):
         jev_surprise_for_copy: Optional[torch.Tensor | float] = None
         if surprise_scores:
             jev_surprise_for_copy = mean_surp
-        elif last_z_pred is not None:
+        elif self.pointer_copy_head is not None and last_z_pred is not None:
             jev_surprise_for_copy = (
                 1.0 - F.cosine_similarity(last_z_pred.detach().float(), h.detach().float(), dim=-1)
             ).clamp(0.0, 2.0)
@@ -1028,6 +1030,11 @@ class JunkieV2Transformer(nn.Module):
         lm_loss_val: Optional[torch.Tensor] = None
         coda_hidden_val: Optional[torch.Tensor] = None
         calm_fusion_lambda_mean = 0.0
+        if defer_lm_loss and not (
+            return_dict and return_coda_hidden and targets is not None and use_chunked_ce
+            and precomputed_logits is None and self.pointer_copy_head is None
+        ):
+            raise ValueError("Deferred loss requires chunked training with returned coda hidden states and no copy head")
         if targets is not None and use_chunked_ce and precomputed_logits is None:
             coda_capture: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             h_norm = self._run_coda_norm(
@@ -1044,7 +1051,10 @@ class JunkieV2Transformer(nn.Module):
                 coda_hidden_val = h_norm
             if caching and coda_capture is not None:
                 new_coda_states = coda_capture
-            if self.pointer_copy_head is not None:
+            if defer_lm_loss:
+                # The selective objective computes both its gradient and full-token NLL.
+                lm_loss_val = None
+            elif self.pointer_copy_head is not None:
                 lm_loss_val = self.pointer_copy_head.compute_chunked_loss(
                     h_norm,
                     self.final_head,

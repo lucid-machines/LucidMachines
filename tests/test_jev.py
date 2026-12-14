@@ -155,6 +155,8 @@ class TestJEVObjective(unittest.TestCase):
         self.assertIsNotNone(self.objective.last_stp_loss)
         self.assertIsNotNone(self.objective.last_cov_loss)
         self.assertIsNotNone(self.objective.last_total_loss)
+        self.assertEqual(self.objective.last_total_loss, loss.item())
+        self.assertTrue(all(not t.requires_grad for t in self.objective._last_losses))
 
         loss.backward()
         self.assertIsNotNone(z_pred.grad)

@@ -586,8 +586,13 @@ def selective_chunked_cross_entropy_with_metrics(
         mode=mode,
         ignore_index=ignore_index,
     )
-    n_kept = int((sel_targets != int(ignore_index)).sum().item())
-    kept_frac = float(n_kept) / float(max(1, n_tot))
+    # Only scoring needs every row. Projecting masked rows again for backward
+    # wastes a vocabulary-sized matmul and produces identically zero gradients.
+    rows = sel_targets.reshape(-1).ne(ignore_index).nonzero(as_tuple=True)[0]
+    kept_frac = rows.numel() / max(1, n_tot)
+    if rows.numel() < targets.numel():
+        hidden_states = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(0, rows)
+        sel_targets = sel_targets.reshape(-1).index_select(0, rows)
     loss = chunked_cross_entropy_from_hidden(
         hidden_states, lm_head, sel_targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
     )
