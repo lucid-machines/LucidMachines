@@ -104,6 +104,7 @@ class JunkieV2Output:
     episodic_slots_used: int = 0
     calm_fusion_lambda_mean: float = 0.0
     pointer_copy_prob_mean: float = 0.0
+    copy_surprise: Optional[torch.Tensor | float] = None
     cartridge_routes: list[dict[str, Any]] = field(default_factory=list)
     past_key_values: Optional[dict[str, Any]] = None
 
@@ -1032,9 +1033,9 @@ class JunkieV2Transformer(nn.Module):
         calm_fusion_lambda_mean = 0.0
         if defer_lm_loss and not (
             return_dict and return_coda_hidden and targets is not None and use_chunked_ce
-            and precomputed_logits is None and self.pointer_copy_head is None
+            and precomputed_logits is None
         ):
-            raise ValueError("Deferred loss requires chunked training with returned coda hidden states and no copy head")
+            raise ValueError("Deferred loss requires chunked training with returned coda hidden states")
         if targets is not None and use_chunked_ce and precomputed_logits is None:
             coda_capture: Optional[list[Optional[torch.Tensor]]] = [] if caching else None
             h_norm = self._run_coda_norm(
@@ -1220,6 +1221,7 @@ class JunkieV2Transformer(nn.Module):
             episodic_slots_used=int(episodic_slots_used),
             calm_fusion_lambda_mean=calm_fusion_lambda_mean,
             pointer_copy_prob_mean=copy_prob_mean,
+            copy_surprise=jev_surprise_for_copy if defer_lm_loss else None,
             cartridge_routes=cartridge_routes,
             past_key_values=out_cache,
         )

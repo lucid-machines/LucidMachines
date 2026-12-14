@@ -699,6 +699,9 @@ class MoE_FFN(nn.Module):
         else:
             _, top_idx = torch.topk(biased_logits, self.top_k, dim=-1)
         weights = torch.gather(gate_weights, dim=-1, index=top_idx)
+        observer = getattr(self, "_route_observer", None)
+        if observer is not None:
+            observer(top_idx.detach(), gate_weights.detach())
         if self.top_k > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         return top_idx, weights

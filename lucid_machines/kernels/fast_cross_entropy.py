@@ -7,6 +7,8 @@ ultra-fast fused Triton kernel acceleration on CUDA GPUs.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -557,9 +559,10 @@ def selective_chunked_cross_entropy_with_metrics(
     mode: str = "hybrid_loop_loss",
     chunk_size: int = 1024,
     ignore_index: int = -100,
+    masked_objective: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, float, float]:
     """Compute Lucid Selective-Token chunked CE and return (selected_loss, kept_frac, full_token_nll)."""
-    if float(keep_ratio) >= 0.999:
+    if float(keep_ratio) >= 0.999 and masked_objective is None:
         loss = chunked_cross_entropy_from_hidden(
             hidden_states, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
         )
@@ -590,6 +593,9 @@ def selective_chunked_cross_entropy_with_metrics(
     # wastes a vocabulary-sized matmul and produces identically zero gradients.
     rows = sel_targets.reshape(-1).ne(ignore_index).nonzero(as_tuple=True)[0]
     kept_frac = rows.numel() / max(1, n_tot)
+    if masked_objective is not None:
+        # Copy attention needs the original sequence and context, not compacted rows.
+        return masked_objective(sel_targets), kept_frac, full_token_nll
     if rows.numel() < targets.numel():
         hidden_states = hidden_states.reshape(-1, hidden_states.size(-1)).index_select(0, rows)
         sel_targets = sel_targets.reshape(-1).index_select(0, rows)

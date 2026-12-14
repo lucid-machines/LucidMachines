@@ -197,6 +197,9 @@ class JunkieChatSession:
             prompt_ids = self._encode(prompt_str) or [1]
             max_seq = int(getattr(self.model, "max_seq_len", 1024) or 1024)
             eos_id = getattr(self.tokenizer, "eos_token_id", None)
+            # Extended checkpoints can include merged tokens absent from this decoder.
+            decoder_size = (int(self.tokenizer.get_vocab_size())
+                            if hasattr(self.tokenizer, "get_vocab_size") else None)
 
             full_ids = list(prompt_ids[-max(16, max_seq - 16) :])
             gen_ids: list[int] = []
@@ -221,7 +224,7 @@ class JunkieChatSession:
                         inp, past_key_values=None, use_cache=True
                     )
                 tok = self._sample_with_penalty(
-                    next_logits,
+                    next_logits[:decoder_size],
                     gen_ids,
                     temperature=temperature,
                     top_p=top_p,
@@ -233,7 +236,7 @@ class JunkieChatSession:
                 surp_sum += surp
                 steps += 1
 
-                if tok == 3 or (eos_id is not None and tok == int(eos_id)):
+                if tok == (3 if eos_id is None else int(eos_id)):
                     break
 
                 gen_text = self._decode(gen_ids)

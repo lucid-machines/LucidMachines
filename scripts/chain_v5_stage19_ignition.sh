@@ -22,6 +22,8 @@ INIT_CKPT="checkpoints/junkie_v5_usable_rlvr/junkie_v4_best.pt"
 FALLBACK_CKPT="checkpoints/junkie_v5_usable_cpt/healed_best.pt"
 
 COG_JSONL="${COG_JSONL:-data/junkie_v5_cognitive/stage19_tinygsm_train.jsonl}"
+# Full supervision is the measured baseline. Opt into selective ablations explicitly.
+KEEP_RATIO="${STAGE19_KEEP_RATIO:-1.0}"
 TIR_JSONL="data/junkie_v5_tir/original_tir_sft_train.jsonl"
 SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
 
@@ -102,7 +104,7 @@ fi
 
 # Stage 19a-1: Compiled Dense-Core Base CPT with Hyperspherical Dispersion + Loop-Foresight JEV
 CURRENT_STAGE="stage_19a1_compiled_dense_cpt"
-if [ ! -f "$DENSE_CPT_CKPT" ]; then
+if [ ! -f "$DENSE_CPT_CKPT" ] || [ ! -s "$DENSE_CPT_DIR/heal_telemetry.json" ]; then
     CPT_STEPS="${CPT_STEPS:-12000}"
     log "Stage 19a-1: Running ${CPT_STEPS}-step Compiled Dense-Core CPT (Hyperspherical + Loop-Foresight JEV) -> ${DENSE_CPT_DIR}"
     write_status "$CURRENT_STAGE" "running" "Compiled Dense-Core CPT (${CPT_STEPS} steps, bs=8x4, Hyperspherical + Loop-Foresight JEV)"
@@ -129,7 +131,7 @@ if [ ! -f "$DENSE_CPT_CKPT" ]; then
         --jev_loss_weight 0.05 \
         --jev_lambda_sphere 0.10 \
         --jev_loop_foresight_weight 0.50 \
-        --selective_token_keep_ratio 0.55 \
+        --selective_token_keep_ratio "$KEEP_RATIO" \
         --selective_token_mode hybrid_loop_loss \
         --mtp_horizons 2 \
         --mtp_weight 0.20 \
@@ -140,7 +142,7 @@ fi
 
 # Stage 19a-2: Full-2.35B Resident NVFP4 MoE Co-Adaptation CPT (Wakes All 640 Experts + Rank-16 QLoRA)
 CURRENT_STAGE="stage_19a2_full_moe_nvfp4_cpt"
-if [ ! -f "$MOE_CPT_CKPT" ]; then
+if [ ! -f "$MOE_CPT_CKPT" ] || [ ! -s "$MOE_CPT_DIR/heal_telemetry.json" ]; then
     MOE_CPT_STEPS="${MOE_CPT_STEPS:-600}"
     log "Stage 19a-2: Running ${MOE_CPT_STEPS}-step Full-2.35B Resident NVFP4 MoE Co-Adaptation -> ${MOE_CPT_DIR}"
     write_status "$CURRENT_STAGE" "running" "Full-2.35B Resident NVFP4 MoE Co-Adaptation (${MOE_CPT_STEPS} steps, bs=8x2)"
@@ -168,7 +170,7 @@ if [ ! -f "$MOE_CPT_CKPT" ]; then
         --jev_loop_foresight_weight 0.50 \
         --expert_qlora_rank 16 \
         --expert_qlora_alpha 32.0 \
-        --selective_token_keep_ratio 0.55 \
+        --selective_token_keep_ratio "$KEEP_RATIO" \
         --selective_token_mode hybrid_loop_loss \
         --mtp_horizons 2 \
         --mtp_weight 0.20 \
@@ -295,6 +297,7 @@ if [ ! -f "benchmarks/junkie_v5_stage19_track1_mc.json" ]; then
         --modes "loops_2,adaptive_calm" \
         --max_samples 150 \
         --log_moe_health \
+        --moe_probe_file data/fineweb_edu_real.jsonl \
         --output_json benchmarks/junkie_v5_stage19_track1_mc.json 2>&1 | tee -a "$LOG_FILE"
 fi
 
@@ -318,6 +321,7 @@ if [ ! -f "benchmarks/junkie_v5_stage19_track2_mc.json" ]; then
         --modes "loops_2,loops_4,adaptive_calm" \
         --max_samples 150 \
         --log_moe_health \
+        --moe_probe_file data/fineweb_edu_real.jsonl \
         --output_json benchmarks/junkie_v5_stage19_track2_mc.json 2>&1 | tee -a "$LOG_FILE"
 fi
 

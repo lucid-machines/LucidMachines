@@ -251,6 +251,16 @@ class TestJunkieV4Chat(unittest.TestCase):
             self.assertEqual(r["messages"][0]["role"], "user")
             self.assertEqual(r["messages"][-1]["role"], "assistant")
 
+    def test_chat_excludes_undecodable_extension_ids(self):
+        from unittest.mock import patch
+        tok = _ByteTokenizer()
+        tok.get_vocab_size = lambda: 256
+        session = JunkieChatSession(_ScriptedChatModel(tok, ["A"]), tok, device=torch.device("cpu"))
+        logits = torch.zeros(257)
+        logits[256], logits[65] = 100, 50
+        with patch.object(session, "_forward_next_logits", return_value=(logits, 0., None)):
+            self.assertEqual(session.reply("test", max_new_tokens=1, temperature=0.)["reply"], "A")
+
     def test_chat_session_multiturn_stop_and_tir(self) -> None:
         tok = _ByteTokenizer()
         model = _ScriptedChatModel(

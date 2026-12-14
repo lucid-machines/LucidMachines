@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import contextlib
 import gc
 import json
@@ -358,8 +359,9 @@ def _evaluate_val_loss(
                     dynamic_tokenizer=dynamic_tokenizer,
                     compress_mode=compress_mode,
                 )
-            if out.lm_loss is not None and math.isfinite(float(out.lm_loss.item())):
-                losses.append(float(out.lm_loss.item()))
+            if out.lm_loss is None or not math.isfinite(float(out.lm_loss.item())):
+                return float("inf")
+            losses.append(float(out.lm_loss.item()))
             del out, inp, tgt
     finally:
         model.train(was_training)
@@ -466,6 +468,8 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if not 0 < args.selective_token_keep_ratio <= 1:
+        parser.error("--selective_token_keep_ratio must be in (0, 1]")
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -667,7 +671,7 @@ def main() -> None:
     task_gen = ProgrammaticTaskGenerator(seed=args.seed + 101)
     sft_rng = random.Random(args.seed + 202)
     loop_rng = random.Random(args.seed + 303)
-    save_path = out_dir / "healed_best.pt"
+    save_path = out_dir / "healed_best.inprogress.pt"
     eval_depth4 = max(loop_choices) >= 4
 
     def _run_val() -> tuple[float, float, Optional[float]]:
@@ -701,6 +705,7 @@ def main() -> None:
         return val_score, v2, v4
 
     best_loss = float("inf")
+    model.set_coda_sdpa_alpha(args.start_coda_alpha)
     best_val_loss, init_v2, init_v4 = _run_val()
     v4_str = f" val_l4={init_v4:.4f}" if init_v4 is not None else ""
     print(f"[Heal 0/{args.heal_steps}] init_val={best_val_loss:.4f} val_l2={init_v2:.4f}{v4_str} coda_alpha={args.start_coda_alpha:.3f}", flush=True)
@@ -725,6 +730,10 @@ def main() -> None:
             torch.cuda.empty_cache()
         model.set_coda_sdpa_alpha(prev_alpha)
 
+    if not math.isfinite(best_val_loss):
+        raise RuntimeError("Cannot start healing with invalid baseline validation loss")
+    # Preserve the evaluated baseline when no training step improves it.
+    _save_best(args.start_coda_alpha, best_val_loss)
     fwd_model: nn.Module = model
     if bool(args.compile) and device.type == "cuda" and hasattr(torch, "compile"):
         print("[Junkie v2.1] Enabling torch.compile(mode='default') for training forward passes", flush=True)
@@ -797,7 +806,7 @@ def main() -> None:
                     dynamic_tokenizer=dyn_tok,
                     compress_mode=args.compress_mode,
                     return_coda_hidden=(want_la or want_mtp or want_sel),
-                    defer_lm_loss=want_sel and model.pointer_copy_head is None,
+                    defer_lm_loss=want_sel,
                     skip_halt_metrics=(dense_core and engram_mem is None),
                 )
                 if want_sel and out.coda_hidden is not None:
@@ -809,6 +818,15 @@ def main() -> None:
                         with torch.no_grad():
                             shallow_h = model.final_norm(out.prelude_hidden)
                     sel_mode = str(args.selective_token_mode) if shallow_h is not None else "top_loss"
+                    copy_objective = None
+                    if model.pointer_copy_head is not None:
+                        copy_objective = partial(
+                            model.pointer_copy_head.compute_chunked_loss, out.coda_hidden, model.final_head, inp,
+                            chunk_size=256, jev_surprise=out.copy_surprise,
+                            copy_supervision_weight=float(model.config.pointer_copy_aux_weight),
+                            copy_gate_target_weight=float(model.config.pointer_copy_gate_weight),
+                        )
+
                     primary_lm, kept_frac, full_nll = selective_chunked_cross_entropy_with_metrics(
                         out.coda_hidden,
                         model.final_head,
@@ -816,9 +834,11 @@ def main() -> None:
                         shallow_hidden=shallow_h,
                         keep_ratio=float(args.selective_token_keep_ratio),
                         mode=sel_mode,
+                        masked_objective=copy_objective,
                         chunk_size=1024,
                         ignore_index=-100,
                     )
+                    del copy_objective
                 else:
                     primary_lm = out.lm_loss
                     kept_frac = 1.0
@@ -884,7 +904,7 @@ def main() -> None:
         val_l: Optional[float] = None
         val_l2: Optional[float] = None
         val_l4: Optional[float] = None
-        if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.heal_steps):
+        if step == args.heal_steps or (args.eval_every > 0 and step % args.eval_every == 0):
             val_l, val_l2, val_l4 = _run_val()
             if val_l < best_val_loss:
                 best_val_loss = val_l
@@ -969,12 +989,13 @@ def main() -> None:
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    post_grpo_val = _run_val()[0] if grpo_log else best_val_loss
-    if (not save_path.is_file()) or (not math.isfinite(best_val_loss)) or (post_grpo_val <= best_val_loss + 0.05):
-        best_val_loss = min(best_val_loss, post_grpo_val) if math.isfinite(post_grpo_val) else best_val_loss
-        _save_best(args.end_coda_alpha, best_val_loss, len(grpo_log))
+    post_grpo_val = _run_val()[0] if grpo_log else float("nan")
+    if grpo_log and math.isfinite(post_grpo_val) and post_grpo_val <= best_val_loss + 0.05:
+        # Keep the GRPO acceptance tolerance but record the actual selected score.
+        best_val_loss = post_grpo_val
+        _save_best(model.config.coda_sdpa_alpha, best_val_loss, len(grpo_log))
         print(f"Saved healed Junkie v2.1 checkpoint to: {save_path} (val_loss={best_val_loss:.4f})", flush=True)
-    else:
+    elif grpo_log:
         print(
             f"[GRPO guard] Kept pre-GRPO best checkpoint at {save_path} "
             f"(post_grpo_val={post_grpo_val:.4f} > best_val+0.05={best_val_loss + 0.05:.4f})",
@@ -990,6 +1011,7 @@ def main() -> None:
         },
         out_dir / "heal_telemetry.json",
     )
+    save_path.replace(out_dir / "healed_best.pt")
 
 
 if __name__ == "__main__":

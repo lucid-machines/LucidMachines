@@ -325,17 +325,14 @@ def evaluate_heldout_bpb(
             if not clean.strip():
                 continue
             raw_ids = _encode_text_ids_generic(tokenizer, clean)
-            if vocab_lim > 0:
-                raw_ids = [int(t) % vocab_lim for t in raw_ids]
             ids = raw_ids[: max(4, int(max_seq_len))]
+            if vocab_lim > 0 and any(not 0 <= t < vocab_lim for t in ids):
+                raise ValueError(f"Evaluation tokenizer produced an ID outside model vocabulary ({vocab_lim})")
             if len(ids) < 2:
                 continue
-            # Measure UTF-8 bytes of the exact scored prefix when truncated
-            if len(raw_ids) > len(ids) and hasattr(tokenizer, "decode"):
-                try:
-                    scored_text = str(tokenizer.decode(ids[1:]))
-                except Exception:
-                    scored_text = clean
+            # The first token is context, never a scored target, even for short documents.
+            if hasattr(tokenizer, "decode"):
+                scored_text = str(tokenizer.decode(ids[1:]))
             else:
                 scored_text = clean
             doc_bytes = max(1, len(scored_text.encode("utf-8")))
@@ -415,7 +412,7 @@ def collect_moe_health_stats(
     *,
     num_loops: int = 2,
 ) -> dict[str, Any]:
-    """Audit MoE expert utilization, dead experts, and router entropy via temporary forward hooks."""
+    """Count actual top-k requests before capacity limits, not raw router rankings."""
     from lucid_machines.model.moe import MoE_FFN
 
     was_training = model.training
@@ -439,17 +436,14 @@ def collect_moe_health_stats(
     layer_counts: dict[str, torch.Tensor] = {}
     layer_ent_sums: dict[str, float] = {}
     layer_tok_sums: dict[str, int] = {}
-    hooks: list[Any] = []
+    observers = {}
 
-    def _make_hook(layer_name: str, top_k: int, n_exp: int):
-        def _hook(_mod: torch.nn.Module, _inp: Any, out: torch.Tensor) -> None:
-            logits = out.detach().float().reshape(-1, int(n_exp))
-            probs = F.softmax(logits, dim=-1)
+    def _make_hook(layer_name: str, n_exp: int):
+        def _hook(top_idx: torch.Tensor, gate_weights: torch.Tensor) -> None:
+            probs = gate_weights.float().reshape(-1, n_exp)
             ent = -(probs * torch.log(probs.clamp_min(1e-12))).sum(dim=-1)
             layer_ent_sums[layer_name] = layer_ent_sums.get(layer_name, 0.0) + float(ent.sum().item())
-            layer_tok_sums[layer_name] = layer_tok_sums.get(layer_name, 0) + int(logits.size(0))
-            k_eff = min(max(1, int(top_k)), int(n_exp))
-            _, top_idx = torch.topk(logits, k_eff, dim=-1)
+            layer_tok_sums[layer_name] = layer_tok_sums.get(layer_name, 0) + int(probs.size(0))
             cnt = torch.bincount(top_idx.reshape(-1).cpu(), minlength=int(n_exp)).to(torch.float64)
             if layer_name not in layer_counts:
                 layer_counts[layer_name] = cnt
@@ -460,18 +454,22 @@ def collect_moe_health_stats(
 
     try:
         for name, mod in moe_layers:
-            if hasattr(mod, "router") and isinstance(mod.router, torch.nn.Module):
-                hooks.append(mod.router.register_forward_hook(_make_hook(name, int(mod.top_k), int(mod.num_experts))))
+            observers[mod] = getattr(mod, "_route_observer", None)
+            mod._route_observer = _make_hook(name, int(mod.num_experts))
         dev = sample_ids.device
         amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if dev.type == "cuda" else contextlib.nullcontext()
         with amp_ctx:
-            if isinstance(model, JunkieV2Transformer):
-                model(sample_ids, num_loops=int(num_loops), return_dict=True, update_stats=False)
-            else:
-                model(sample_ids)
+            for batch in sample_ids.split(2):
+                if isinstance(model, JunkieV2Transformer):
+                    model(batch, num_loops=int(num_loops), return_dict=True, update_stats=False)
+                else:
+                    model(batch)
     finally:
-        for h in hooks:
-            h.remove()
+        for mod, previous in observers.items():
+            if previous is None:
+                del mod._route_observer
+            else:
+                mod._route_observer = previous
         model.train(was_training)
 
     total_experts = 0
@@ -479,14 +477,17 @@ def collect_moe_health_stats(
     ent_vals: list[float] = []
     norm_ent_vals: list[float] = []
     max_ratios: list[float] = []
-    per_layer: dict[str, dict[str, float | int]] = {}
+    per_layer: dict[str, dict[str, Any]] = {}
     for name, mod in moe_layers:
         n_exp = int(mod.num_experts)
+        if name not in layer_counts:
+            per_layer[name] = {"num_experts": n_exp, "routes": 0}
+            continue
         total_experts += n_exp
-        cnt = layer_counts.get(name, torch.zeros(n_exp, dtype=torch.float64))
+        cnt = layer_counts[name]
         tot_routes = float(cnt.sum().item())
         load_frac = (cnt / max(1.0, tot_routes)) if tot_routes > 0 else cnt
-        n_dead = int((load_frac < 1e-4).sum().item())
+        n_dead = int((cnt == 0).sum().item())
         dead_experts += n_dead
         mean_l = float(load_frac.mean().item()) if n_exp > 0 else 0.0
         max_ratio = float(load_frac.max().item()) / max(1e-9, mean_l) if mean_l > 0 else 0.0
@@ -497,6 +498,8 @@ def collect_moe_health_stats(
         norm_ent_vals.append(norm_ent)
         per_layer[name] = {
             "num_experts": n_exp,
+            "routes": int(tot_routes),
+            "requested_counts": cnt.long().tolist(),
             "dead_experts": n_dead,
             "normalized_entropy": round(norm_ent, 4),
             "max_to_mean_load_ratio": round(max_ratio, 3),
@@ -504,13 +507,17 @@ def collect_moe_health_stats(
 
     return {
         "num_layers_moe": len(moe_layers),
+        "observed_layers": len(layer_counts),
+        "probe_tokens": sample_ids.numel(),
+        "metric": "top_k_requests_before_capacity",
+        "unobserved_experts": sum(int(m.num_experts) for n, m in moe_layers if n not in layer_counts),
         "num_experts_total": int(total_experts),
         "active_experts": int(total_experts - dead_experts),
         "dead_experts": int(dead_experts),
         "dead_expert_pct": round(100.0 * dead_experts / max(1, total_experts), 2),
         "mean_router_entropy": round(sum(ent_vals) / max(1, len(ent_vals)), 4),
         "normalized_router_entropy": round(sum(norm_ent_vals) / max(1, len(norm_ent_vals)), 4),
-        "max_to_mean_load_ratio": round(sum(max_ratios) / max(1, len(max_ratios)), 3),
+        "max_to_mean_load_ratio": round(max(max_ratios, default=0.0), 3),
         "per_layer": per_layer,
     }
 
@@ -1761,7 +1768,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--use_lm_eval", action="store_true")
     p.add_argument("--bpb_file", type=Path, default=None, help="Optional unseen text/JSONL file for tokenizer-independent Bits-Per-Byte eval")
     p.add_argument("--bpb_max_docs", type=int, default=64)
-    p.add_argument("--log_moe_health", action="store_true", help="Log MoE dead-expert count, load balance, and normalized router entropy")
+    p.add_argument("--log_moe_health", action="store_true", help="Log observed top-k selections, load balance, and router entropy")
+    p.add_argument("--moe_probe_file", type=Path, help="Text or JSONL probe for expert routing (defaults to --bpb_file)")
     return p
 
 
@@ -2041,13 +2049,23 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     moe_health: Optional[dict[str, Any]] = None
     if bool(args.log_moe_health):
-        v_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
-        g_cpu = torch.Generator().manual_seed(1337)
-        probe_ids = torch.randint(1, max(2, v_lim), (2, 128), generator=g_cpu, dtype=torch.long).to(device)
+        probe_file = args.moe_probe_file or args.bpb_file
+        if probe_file:
+            texts = _load_bpb_texts(Path(probe_file), max_docs=64)
+            ids = [i for t in texts for i in _encode_text_ids_generic(tok, t)[:128]][:4096]
+            if not ids:
+                raise ValueError(f"No tokenizable probe text in {probe_file}")
+            width = min(128, len(ids))
+            probe_ids = torch.tensor(ids[:len(ids) // width * width], device=device).view(-1, width)
+        else:
+            v_lim = int(getattr(model, "vocab_size", tok.get_vocab_size() if hasattr(tok, "get_vocab_size") else 32000))
+            g_cpu = torch.Generator().manual_seed(1337)
+            probe_ids = torch.randint(1, max(2, v_lim), (2, 128), generator=g_cpu, dtype=torch.long).to(device)
         moe_health = collect_moe_health_stats(model, probe_ids, num_loops=2)
+        moe_health["probe_source"] = str(probe_file) if probe_file else "synthetic_random_ids"
         print(
             f"[MoE Health] experts={moe_health['active_experts']}/{moe_health['num_experts_total']} active "
-            f"dead={moe_health['dead_experts']} ({moe_health['dead_expert_pct']:.1f}%) "
+            f"unused_on_probe={moe_health['dead_experts']} ({moe_health['dead_expert_pct']:.1f}%) "
             f"norm_entropy={moe_health['normalized_router_entropy']:.3f} "
             f"max/mean_load={moe_health['max_to_mean_load_ratio']:.2f}x",
             flush=True,

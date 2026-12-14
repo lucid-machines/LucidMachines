@@ -492,8 +492,12 @@ def _prepare_batch(
         inp_ids, tgt_ids = build_assistant_only_loss_example(tok, msgs, max_seq_len=seq_len)
         if not inp_ids or not tgt_ids:
             continue
-        seqs_in.append([int(x) % vocab_lim for x in inp_ids])
-        seqs_tgt.append([int(y) % vocab_lim if y != -100 else -100 for y in tgt_ids])
+        if any(not 0 <= x < vocab_lim for x in inp_ids) or any(
+            y != -100 and not 0 <= y < vocab_lim for y in tgt_ids
+        ):
+            raise ValueError(f"Chat tokenizer produced an ID outside model vocabulary ({vocab_lim})")
+        seqs_in.append(inp_ids)
+        seqs_tgt.append(tgt_ids)
 
     if not seqs_in:
         raise RuntimeError("Failed to build valid assistant-masked batch from corpus")
