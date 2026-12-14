@@ -366,6 +366,17 @@ class JunkieV2Transformer(nn.Module):
             blk.attn.use_sdpa = clamped > 0.0
             blk.attn.sdpa_blend_alpha = clamped
 
+    @torch.no_grad()
+    def apply_moe_bias_updates(self) -> int:
+        """Flush auxiliary-loss-free load-balancing expert_bias updates across all MoE blocks."""
+        updated = 0
+        for mod in self.modules():
+            if hasattr(mod, "step_bias"):
+                if getattr(mod, "_pending_bias_update", None) is not None:
+                    updated += 1
+                mod.step_bias()
+        return updated
+
     def embed_compressed(
         self,
         input_ids: torch.Tensor,

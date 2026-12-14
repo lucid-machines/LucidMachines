@@ -410,6 +410,12 @@ def main() -> None:
     parser.add_argument("--sft_ratio", type=float, default=0.15, help="Fraction of microbatches drawn from structured QA/CoT SFT mix")
     parser.add_argument("--sft_jsonl", type=Path, default=None, help="Optional train-split-only math/reasoning SFT JSONL corpus")
     parser.add_argument("--elastic_loops", type=str, default="2", help="Comma-separated loop depths sampled during healing (e.g. '2,3,4')")
+    parser.add_argument(
+        "--loop_probs",
+        type=str,
+        default="",
+        help="Optional comma-separated sampling weights matching --elastic_loops (e.g. '0.75,0.25' Huginn progressive schedule)",
+    )
     parser.add_argument("--loop_aux_weight", type=float, default=0.0, help="Intermediate depth-2 hidden supervision weight when sampled loops > 2")
     parser.add_argument("--lookahead_weight", type=float, default=0.0, help="Training-only 2-step lookahead auxiliary loss weight (0 inference params)")
     parser.add_argument("--train_memory_gate", action="store_true", help="Enable & co-train Junkie MemoryResidualGate over Tier 1/3 memory")
@@ -595,6 +601,14 @@ def main() -> None:
             param_roles[f"engram_gate.{n}"] = "base"
 
     loop_choices = _parse_loop_choices(args.elastic_loops)
+    loop_weights: Optional[list[float]] = None
+    if str(args.loop_probs).strip():
+        raw_w = [float(x.strip()) for x in args.loop_probs.split(",")]
+        if (len(raw_w) != len(loop_choices) or any(w < 0 for w in raw_w)
+                or not math.isfinite(sum(raw_w)) or sum(raw_w) <= 0):
+            parser.error("--loop_probs needs one finite nonnegative weight per loop depth and a positive total")
+        loop_weights = raw_w
+        print(f"[Huginn Loop Schedule] loops={loop_choices} weights={loop_weights}", flush=True)
     sft_rows = _load_sft_jsonl(args.sft_jsonl) if (args.sft_jsonl is not None and args.sft_jsonl.is_file()) else []
     if sft_rows:
         print(f"[SFT Mix] loaded {len(sft_rows):,} train-split rows from {args.sft_jsonl}", flush=True)
@@ -756,7 +770,11 @@ def main() -> None:
                 )
             else:
                 inp, tgt = sampler.sample_batch(args.batch_size, device=device)
-            t_loops = loop_rng.choice(loop_choices)
+            t_loops = (
+                loop_rng.choices(loop_choices, weights=loop_weights, k=1)[0]
+                if loop_weights is not None
+                else loop_rng.choice(loop_choices)
+            )
             want_loop_aux = (t_loops > 2 and float(args.loop_aux_weight) > 0.0)
             want_la = (lookahead_proj is not None and float(args.lookahead_weight) > 0.0 and tgt.size(1) > 2)
             want_mtp = (mtp_head is not None and float(args.mtp_weight) > 0.0 and tgt.size(1) > 2)
@@ -846,6 +864,7 @@ def main() -> None:
         if math.isfinite(avg_loss):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
+            model.apply_moe_bias_updates()
             if lookahead_opt is not None and lookahead_proj is not None:
                 torch.nn.utils.clip_grad_norm_(lookahead_proj.parameters(), 1.0)
                 lookahead_opt.step()

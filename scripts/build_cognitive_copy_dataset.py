@@ -116,17 +116,22 @@ def main() -> None:
     )
     parser.add_argument("--chat_jsonl", type=Path, default=Path("data/junkie_v4_chat/human_chat_sft_train.jsonl"))
     parser.add_argument("--tir_jsonl", type=Path, default=Path("data/junkie_v5_tir/original_tir_sft_train.jsonl"))
-    parser.add_argument("--num_programmatic", type=int, default=10_000)
-    parser.add_argument("--max_squad", type=int, default=8_000)
-    parser.add_argument("--max_chat", type=int, default=4_000)
-    parser.add_argument("--max_tir", type=int, default=3_000)
+    parser.add_argument("--num_programmatic", type=int, default=60_000)
+    parser.add_argument("--num_workers", type=int, default=0, help="Worker processes (0 = use all CPU cores/threads)")
+    parser.add_argument("--max_squad", type=int, default=12_000)
+    parser.add_argument("--max_chat", type=int, default=6_000)
+    parser.add_argument("--max_tir", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=2026)
     args = parser.parse_args()
 
     out_path = Path(args.output_jsonl)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    prog_rows = generate_cognitive_copy_examples(int(args.num_programmatic), seed=int(args.seed))
+    prog_rows = generate_cognitive_copy_examples(
+        int(args.num_programmatic),
+        seed=int(args.seed),
+        num_workers=int(args.num_workers),
+    )
     squad_rows, chat_rows = _reservoir_load_chat_subsets(
         Path(args.chat_jsonl),
         max_squad=int(args.max_squad),

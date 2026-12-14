@@ -373,28 +373,213 @@ def _make_multiturn_memory(rng: random.Random) -> dict[str, Any]:
     }
 
 
-def generate_cognitive_copy_examples(n_examples: int = 10_000, *, seed: int = 2026) -> list[dict[str, Any]]:
-    """Generate deterministic high-SNR copy, multi-hop, abstention, TIR, and multi-turn examples."""
-    rng = random.Random(int(seed))
+def _make_tinygsm_python_solver(rng: random.Random) -> dict[str, Any]:
+    """TinyGSM-style multi-step word & algebra solver emitting verified <python>def solve()...</python>."""
+    scenario = rng.choice(["inventory_flow", "tiered_billing", "ratio_budget", "compound_yield", "linear_pair"])
+    item = rng.choice(_ITEMS)
+    org = rng.choice(_ORGS)
+    name = rng.choice(_NAMES)
+
+    if scenario == "inventory_flow":
+        init_qty = rng.randint(40, 250)
+        crates = rng.randint(3, 14)
+        per_crate = rng.randint(12, 36)
+        defective = rng.randint(4, 25)
+        shipped = rng.randint(15, init_qty)
+        ans_val = init_qty + crates * per_crate - defective - shipped
+        prompt = (
+            f"{org} starts the morning with {init_qty} {item}. They receive {crates} crates containing "
+            f"{per_crate} {item} each, set aside {defective} defective units, and ship {shipped} units to a client. "
+            f"How many usable {item} remain in stock? Solve with Python and put the final value in \\boxed{{...}}."
+        )
+        code = (
+            "def solve():\n"
+            f"    initial = {init_qty}\n"
+            f"    received = {crates} * {per_crate}\n"
+            f"    remaining = initial + received - {defective} - {shipped}\n"
+            "    return remaining\n"
+            "print(solve())"
+        )
+    elif scenario == "tiered_billing":
+        base_hrs = rng.randint(20, 40)
+        ot_hrs = rng.randint(4, 18)
+        rate = rng.randint(18, 65)
+        bonus = rng.randint(25, 150)
+        tot_hrs = base_hrs + ot_hrs
+        ans_val = base_hrs * rate + ot_hrs * (rate * 2) + bonus
+        prompt = (
+            f"{name} worked {tot_hrs} hours this week. The first {base_hrs} hours pay ${rate}/hour, "
+            f"overtime hours pay double (${rate * 2}/hour), plus a flat ${bonus} completion bonus. "
+            "Compute total pay using Python and return \\boxed{...}."
+        )
+        code = (
+            "def solve():\n"
+            f"    regular = {base_hrs} * {rate}\n"
+            f"    overtime = ({tot_hrs} - {base_hrs}) * ({rate} * 2)\n"
+            f"    return regular + overtime + {bonus}\n"
+            "print(solve())"
+        )
+    elif scenario == "ratio_budget":
+        unit_share = rng.randint(15, 85)
+        r_a, r_b, r_c = rng.sample([2, 3, 4, 5, 7], 3)
+        total_budget = unit_share * (r_a + r_b + r_c)
+        ans_val = unit_share * (r_b + r_c)
+        prompt = (
+            f"A compute cluster grant of ${total_budget} is split among storage, GPU nodes, and networking "
+            f"in the ratio {r_a}:{r_b}:{r_c}. How many dollars go to GPU nodes (the middle share) plus networking combined? "
+            "Use Python and give \\boxed{...}."
+        )
+        code = (
+            "def solve():\n"
+            f"    total = {total_budget}\n"
+            f"    parts = {r_a} + {r_b} + {r_c}\n"
+            f"    per_part = total // parts\n"
+            f"    return per_part * ({r_b} + {r_c})\n"
+            "print(solve())"
+        )
+    elif scenario == "compound_yield":
+        batches = rng.randint(4, 12)
+        raw_per_batch = rng.randint(50, 160)
+        pass_pct = rng.choice([75, 80, 85, 90, 95])
+        pack_sz = rng.choice([4, 5, 8, 10])
+        ans_val = ((batches * raw_per_batch * pass_pct) // 100) // pack_sz
+        prompt = (
+            f"A wafer line processes {batches} batches of {raw_per_batch} chips each. Exactly {pass_pct}% pass QA, "
+            f"and passing chips are packed into boxes of {pack_sz}. How many full boxes are filled? "
+            "Solve in Python and output \\boxed{...}."
+        )
+        code = (
+            "def solve():\n"
+            f"    total_raw = {batches} * {raw_per_batch}\n"
+            f"    passed = (total_raw * {pass_pct}) // 100\n"
+            f"    return passed // {pack_sz}\n"
+            "print(solve())"
+        )
+    else:
+        x_val = rng.randint(4, 28)
+        y_val = rng.randint(3, 24)
+        a1, b1 = rng.randint(2, 5), rng.randint(1, 4)
+        c1 = a1 * x_val + b1 * y_val
+        diff = x_val - y_val
+        ans_val = 2 * x_val + y_val
+        prompt = (
+            f"Suppose {a1}*x + {b1}*y = {c1} and x - y = {diff}. "
+            "Find the value of 2*x + y using Python and report \\boxed{...}."
+        )
+        code = (
+            "def solve():\n"
+            f"    # Substitute x = y + ({diff}) into {a1}*x + {b1}*y = {c1}\n"
+            f"    y = ({c1} - {a1} * ({diff})) // ({a1} + {b1})\n"
+            f"    x = y + ({diff})\n"
+            "    return 2 * x + y\n"
+            "print(solve())"
+        )
+
+    val_str = str(ans_val)
+    ans = f"<python>\n{code}\n</python><result>{val_str}</result>\nTherefore, the answer is \\boxed{{{val_str}}}."
+    return {
+        "source": "lucid_python_copy_tir",
+        "messages": [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": ans},
+        ],
+    }
+
+
+def _make_structured_data_python_tir(rng: random.Random) -> dict[str, Any]:
+    """Real developer workflow: filter/aggregate JSON records or logs using verified Python execution."""
+    import json
+
+    cities = rng.sample(_CITIES, 4)
+    rows = [
+        {
+            "node": f"{rng.choice(_STATIONS)}-{10 + i}",
+            "region": cities[i],
+            "latency_ms": rng.randint(8, 95),
+            "active": bool(i % 2 == 0 or rng.random() < 0.6),
+        }
+        for i in range(4)
+    ]
+    rows[0]["active"] = True
+    thr = rng.randint(35, 75)
+    payload = json.dumps(rows)
+    prompt = (
+        f"Given this JSON telemetry list:\n{payload}\n"
+        f"Compute the sum of `latency_ms` across all records where `active` is true and `latency_ms` <= {thr}. "
+        "Verify with Python and return \\boxed{...}."
+    )
+    code = (
+        f"records = {rows!r}\n"
+        f"total = sum(r['latency_ms'] for r in records if r['active'] and r['latency_ms'] <= {thr})\n"
+        "print(total)"
+    )
+    ans_val = sum(int(r["latency_ms"]) for r in rows if r["active"] and int(r["latency_ms"]) <= thr)
+    val_str = str(ans_val)
+    ans = f"<python>\n{code}\n</python><result>{val_str}</result>\nThe filtered latency sum is \\boxed{{{val_str}}}."
+    return {
+        "source": "lucid_python_copy_tir",
+        "messages": [
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": ans},
+        ],
+    }
+
+
+def _generate_chunk_worker(args: tuple[int, int]) -> list[dict[str, Any]]:
+    count, worker_seed = args
+    rng = random.Random(int(worker_seed))
     makers = [
-        (_make_copy_distractor, 0.25),
-        (_make_copy_multihop, 0.15),
-        (_make_copy_abstain, 0.15),
-        (_make_calc_copy_tir, 0.20),
-        (_make_python_copy_tir, 0.15),
-        (_make_multiturn_memory, 0.10),
+        (_make_copy_distractor, 0.20),
+        (_make_copy_multihop, 0.14),
+        (_make_copy_abstain, 0.08),
+        (_make_calc_copy_tir, 0.14),
+        (_make_python_copy_tir, 0.12),
+        (_make_tinygsm_python_solver, 0.16),
+        (_make_structured_data_python_tir, 0.08),
+        (_make_multiturn_memory, 0.08),
     ]
     fns = [m[0] for m in makers]
     weights = [m[1] for m in makers]
-    # Keep deterministic coverage proportional to weights and shuffled
-    n = max(1, int(n_examples))
-    rows: list[dict[str, Any]] = []
-    # Seed fixed core sanity patterns near the distribution without touching held-out prompts verbatim except general capability
-    for idx in range(n):
+    out: list[dict[str, Any]] = []
+    for _ in range(max(1, int(count))):
         fn = rng.choices(fns, weights=weights, k=1)[0]
-        item = fn(rng)
-        rows.append(item)
-    rng.shuffle(rows)
+        out.append(fn(rng))
+    return out
+
+
+def generate_cognitive_copy_examples(
+    n_examples: int = 10_000,
+    *,
+    seed: int = 2026,
+    num_workers: int = 1,
+) -> list[dict[str, Any]]:
+    """Generate deterministic high-SNR copy, multi-hop, abstention, TinyGSM Python TIR, and multi-turn examples.
+
+    Pass ``num_workers=0`` (auto ``os.cpu_count()``) or ``num_workers > 1`` to parallelize sandbox verification
+    across all CPU cores/threads.
+    """
+    import concurrent.futures
+    import os
+
+    n = max(1, int(n_examples))
+    eff_workers = (os.cpu_count() or 1) if int(num_workers) == 0 else max(1, int(num_workers))
+    if eff_workers <= 1 or n < 512:
+        rows = _generate_chunk_worker((n, int(seed)))
+        random.Random(int(seed) + 1).shuffle(rows)
+        return rows
+
+    eff_workers = min(eff_workers, max(1, n // 256))
+    base_chunk = n // eff_workers
+    rem = n % eff_workers
+    tasks = [
+        (base_chunk + (1 if w_i < rem else 0), int(seed) + w_i * 10007)
+        for w_i in range(eff_workers)
+    ]
+    rows = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=eff_workers) as pool:
+        for part in pool.map(_generate_chunk_worker, tasks):
+            rows.extend(part)
+    random.Random(int(seed) + 1).shuffle(rows)
     return rows
 
 

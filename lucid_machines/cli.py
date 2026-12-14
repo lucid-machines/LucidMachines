@@ -477,6 +477,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Model checkpoint path (auto-resolves active/latest checkpoint when omitted)",
     )
     infer_parser.add_argument("--tokenizer", default="triune_tokenizer.json", help="Tokenizer path")
+    infer_parser.add_argument("--cartridge", help="Seed local Junkie inference with a kcx learn file")
     infer_parser.add_argument("--adapter", default=None, help="LoRA adapter directory or safetensors path (optional)")
     infer_parser.add_argument(
         "--max-tokens",
@@ -1038,6 +1039,30 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     auth_test.add_argument("provider", nargs="?", default=None, help="Optional specific provider")
     auth_test.add_argument("--json", action="store_true", help="Emit JSON test result")
 
+    # 26. Self-Study Neural Cartridge command (`kcx learn ./repo --out repo.cartridge`)
+    learn_parser = subparsers.add_parser(
+        "learn",
+        aliases=["absorb", "cartridge"],
+        help="Compile a local codebase or docs folder into an O(1) Self-Study Neural Cartridge (.cartridge)",
+    )
+    learn_parser.add_argument("source", help="Directory, source file, or JSONL corpus to absorb")
+    learn_parser.add_argument("--out", required=True, help="Output .cartridge file path")
+    learn_parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Frozen Junkie checkpoint (defaults to active checkpoint)",
+    )
+    learn_parser.add_argument("--tokenizer", default="triune_tokenizer.json", help="Tokenizer path")
+    learn_parser.add_argument("--steps", type=int, default=50, help="Self-study gradient steps (default: 50)")
+    learn_parser.add_argument("--batch-size", type=int, default=4)
+    learn_parser.add_argument("--seq-len", type=int, default=192)
+    learn_parser.add_argument("--num-loops", type=int, default=2)
+    learn_parser.add_argument("--nvfp4", action=argparse.BooleanOptionalAction, default=True)
+    learn_parser.add_argument("--lr", type=float, default=5.0e-2, help="Cartridge state learning rate")
+    learn_parser.add_argument("--compress-rank", type=int, default=24, help="Low-rank SVD factor rank (0 disables)")
+    learn_parser.add_argument("--device", default="auto", help="Execution device (auto, cuda, cpu)")
+    learn_parser.add_argument("--json", action="store_true", help="Emit JSON compilation telemetry")
+
     return parser
 
 
@@ -1444,6 +1469,8 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             _cli_fail(str(exc), code=1, use_json=use_json, command="infer")
 
+        if args.cartridge and (args.model or use_tools):
+            _cli_fail("--cartridge requires direct local Junkie --checkpoint inference", code=2, use_json=use_json, command="infer")
         if use_tools or _is_byok_or_api_model_name(getattr(args, "model", None)):
             ws_ctx_block, matched_slugs, root_hash = _assemble_cli_workspace_context(
                 ws_dir,
@@ -1758,10 +1785,15 @@ def main() -> None:
 
         try:
             with _quiet_json_stdout(use_json):
+                cartridge = None
+                if args.cartridge:
+                    from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge
+                    cartridge = DeltaNetMemoryCartridge.load(args.cartridge)
                 res = generate_response(
                     model,
                     tokenizer,
                     prompt,
+                    memory_cartridge=cartridge,
                     device=device,
                     pad_token_id=pad_id,
                     eos_token_id=eos_id,
@@ -4593,6 +4625,29 @@ def main() -> None:
         else:
             _get_subparser(parser, "auth").print_help()
             raise SystemExit(2)
+
+    elif args.command in ("learn", "absorb", "cartridge"):
+        use_json = args.json
+        try:
+            checkpoint = resolve_default_checkpoint(args.checkpoint)
+            with _quiet_json_stdout(use_json):
+                from scripts.compile_self_study_cartridge import run_cartridge_cli
+                stats = run_cartridge_cli(
+                    source=Path(args.source), out_path=Path(args.out), checkpoint=checkpoint,
+                    tokenizer_path=Path(args.tokenizer), steps=args.steps, lr=args.lr,
+                    batch_size=args.batch_size, seq_len=args.seq_len, num_loops=args.num_loops,
+                    compress_rank=args.compress_rank, nvfp4=args.nvfp4, device_str=args.device,
+                )
+        except Exception as exc:
+            _cli_fail(str(exc), code=1, use_json=use_json, command="learn")
+        if use_json:
+            _emit_json({"status": "ok", **stats})
+        else:
+            render_notice(
+                f"Compiled Self-Study Cartridge -> {stats['cartridge_path']} ({stats['cartridge_kb']} KiB, "
+                f"loss {stats['no_cartridge_loss']:.4f} -> {stats['compiled_cartridge_loss']:.4f})",
+                level="success",
+            )
 
     else:
         render_help_overview(prog=prog)

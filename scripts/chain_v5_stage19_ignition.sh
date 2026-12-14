@@ -4,7 +4,11 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-source /home/yasho4867/venvs/triune/bin/activate
+if [[ -n "${TRIUNE_VENV:-}" ]]; then
+    source "$TRIUNE_VENV/bin/activate"
+elif [[ -z "${VIRTUAL_ENV:-}" && -f "$HOME/venvs/triune/bin/activate" ]]; then
+    source "$HOME/venvs/triune/bin/activate"
+fi
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$(nproc)}"
 export TOKENIZERS_PARALLELISM=false
@@ -17,7 +21,7 @@ V3_BANK="checkpoints/junkie_v3_memory_cpu/cartridge_bank_v3"
 INIT_CKPT="checkpoints/junkie_v5_usable_rlvr/junkie_v4_best.pt"
 FALLBACK_CKPT="checkpoints/junkie_v5_usable_cpt/healed_best.pt"
 
-COG_JSONL="data/junkie_v5_cognitive/cognitive_copy_reading_train.jsonl"
+COG_JSONL="${COG_JSONL:-data/junkie_v5_cognitive/stage19_tinygsm_train.jsonl}"
 TIR_JSONL="data/junkie_v5_tir/original_tir_sft_train.jsonl"
 SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
 
@@ -83,15 +87,17 @@ if [ ! -f "$INIT_CKPT" ]; then
     exit 1
 fi
 
-if [ ! -f "$COG_JSONL" ]; then
-    log "Stage 19a-0: Building cognitive copy/reading/TIR corpus -> ${COG_JSONL}"
-    write_status "stage_19a0_build_cognitive_dataset" "running" "Building cognitive copy/reading/TIR dataset"
+CURRENT_STAGE="stage_19a0_build_cognitive_dataset"
+if [ ! -s "$COG_JSONL" ]; then
+    log "Stage 19a-0: Building 88K multi-core cognitive copy/reading/TinyGSM-Python-TIR corpus -> ${COG_JSONL}"
+    write_status "stage_19a0_build_cognitive_dataset" "running" "Building 88K multi-core cognitive copy/reading/TinyGSM-Python-TIR dataset"
     python3 -u scripts/build_cognitive_copy_dataset.py \
         --output_jsonl "$COG_JSONL" \
-        --num_programmatic 10000 \
-        --max_squad 8000 \
-        --max_chat 4000 \
-        --max_tir 3000 2>&1 | tee -a "$LOG_FILE"
+        --num_workers "${COG_WORKERS:-0}" \
+        --num_programmatic 60000 \
+        --max_squad 12000 \
+        --max_chat 6000 \
+        --max_tir 10000 2>&1 | tee -a "$LOG_FILE"
 fi
 
 # Stage 19a-1: Compiled Dense-Core Base CPT with Hyperspherical Dispersion + Loop-Foresight JEV
@@ -104,7 +110,7 @@ if [ ! -f "$DENSE_CPT_CKPT" ]; then
         --checkpoint "$INIT_CKPT" \
         --output_dir "$DENSE_CPT_DIR" \
         --tokenizer_path triune_tokenizer.json \
-        --shard_dirs "data/junkie_v2_shards/junkie_stage1:0.45,data/junkie_v2_shards/junkie_knowledge_2026:0.25,data/junkie_v2_shards/junkie_reasoning_2026:0.30" \
+        --shard_dirs "data/junkie_v2_shards/junkie_reasoning_2026:0.45,data/junkie_v2_shards/junkie_knowledge_2026:0.30,data/junkie_v2_shards/junkie_stage1:0.25" \
         --sft_ratio 0.0 \
         --disable_nvme_sync_in_train \
         --compile \
@@ -117,6 +123,7 @@ if [ ! -f "$DENSE_CPT_CKPT" ]; then
         --seq_len 512 \
         --lr 2.0e-4 \
         --elastic_loops "1,2" \
+        --loop_probs "0.75,0.25" \
         --start_coda_alpha 1.0 \
         --end_coda_alpha 1.0 \
         --jev_loss_weight 0.05 \
@@ -131,10 +138,10 @@ if [ ! -f "$DENSE_CPT_CKPT" ]; then
         --device cuda 2>&1 | tee -a "$LOG_FILE"
 fi
 
-# Stage 19a-2: Full-2.35B Resident NVFP4 MoE Co-Adaptation CPT
+# Stage 19a-2: Full-2.35B Resident NVFP4 MoE Co-Adaptation CPT (Wakes All 640 Experts + Rank-16 QLoRA)
 CURRENT_STAGE="stage_19a2_full_moe_nvfp4_cpt"
 if [ ! -f "$MOE_CPT_CKPT" ]; then
-    MOE_CPT_STEPS="${MOE_CPT_STEPS:-300}"
+    MOE_CPT_STEPS="${MOE_CPT_STEPS:-600}"
     log "Stage 19a-2: Running ${MOE_CPT_STEPS}-step Full-2.35B Resident NVFP4 MoE Co-Adaptation -> ${MOE_CPT_DIR}"
     write_status "$CURRENT_STAGE" "running" "Full-2.35B Resident NVFP4 MoE Co-Adaptation (${MOE_CPT_STEPS} steps, bs=8x2)"
     python3 -u scripts/heal_and_grpo_junkie_v2_1.py \

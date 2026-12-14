@@ -116,3 +116,299 @@ def interference_blend_states(
         acc = acc + float(wi) * si_eff
 
     return acc
+
+
+# ---------------------------------------------------------------------------
+# Gradient-Compiled Self-Study Neural Cartridges (Stanford Cartridges + DeltaNet)
+# ---------------------------------------------------------------------------
+
+
+def build_self_study_examples(
+    documents: Sequence[str],
+    *,
+    max_examples: int = 256,
+    seed: int = 42,
+) -> list[tuple[str, str]]:
+    """Generate programmatic Self-Study (prompt, target) pairs from raw code/docs (zero external LLM)."""
+    import random
+    import re
+
+    rng = random.Random(int(seed))
+    examples: list[tuple[str, str]] = []
+    code_def_re = re.compile(r"(?m)^([ \t]*(?:async\s+def|def|class|fn|function)\s+[^\n:]+:?)\n((?:[ \t]+[^\n]+\n?){1,18})")
+    md_sec_re = re.compile(r"(?m)^(#{1,3}\s+[^\n]+)\n+([^\n#][^\n]*(?:\n[^\n#][^\n]*){0,10})")
+    ident_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{4,32})\b")
+
+    for raw_doc in documents:
+        doc = str(raw_doc or "").strip()
+        if len(doc) < 32:
+            continue
+
+        # Short continuations provide supervision before the recurrent gates
+        # have attenuated the initial state across a long masked prompt.
+        examples.append((doc[:1], doc[1:]))
+
+        # 1. Code signature -> body study
+        for m in code_def_re.finditer(doc):
+            sig = m.group(1).strip()
+            body = m.group(2).rstrip()
+            if len(body) >= 16:
+                examples.append((f"Complete the exact implementation from the studied workspace:\n{sig}\n", body))
+
+        # 2. Markdown / doc heading -> section content study
+        for m in md_sec_re.finditer(doc):
+            hdr = m.group(1).strip().lstrip("#").strip()
+            sec = m.group(2).strip()
+            if hdr and len(sec) >= 24:
+                examples.append((f"Question: What does the studied documentation state under '{hdr}'?\nAnswer: ", sec))
+
+        # 3. High-information identifier / fact cloze reconstruction
+        lines = [ln.strip() for ln in doc.splitlines() if len(ln.strip()) >= 24]
+        for idx, ln in enumerate(lines[:24]):
+            cands = [tok for tok in ident_re.findall(ln) if tok.lower() not in {"return", "import", "class", "where", "which", "their", "about", "there"}]
+            if not cands:
+                continue
+            target_term = rng.choice(cands)
+            masked = ln.replace(target_term, "[BLANK]", 1)
+            follow = f"\n{lines[idx + 1]}" if (idx + 1) < len(lines) else ""
+            examples.append(
+                (
+                    f"Fill in [BLANK] from the studied corpus and continue:\n{masked}\nAnswer: ",
+                    f"{target_term}{follow}",
+                )
+            )
+
+        # 4. Chunked prefix -> continuation study
+        words = doc.split()
+        step = 64
+        for w0 in range(0, max(1, len(words) - 24), step):
+            seg = words[w0 : w0 + 96]
+            if len(seg) < 16:
+                continue
+            split_at = max(6, len(seg) // 3)
+            p_txt = " ".join(seg[:split_at])
+            t_txt = " " + " ".join(seg[split_at:])
+            examples.append((f"Continue verbatim from the studied document:\n{p_txt}", t_txt))
+
+    if not examples:
+        for raw_doc in documents:
+            txt = str(raw_doc or "").strip()
+            if txt:
+                mid = max(1, len(txt) // 3)
+                examples.append((txt[:mid], txt[mid:]))
+
+    rng.shuffle(examples)
+    return examples[: max(1, int(max_examples))]
+
+
+def _encode_ids(tokenizer: Any, text: str, vocab_limit: int) -> list[int]:
+    if hasattr(tokenizer, "encode"):
+        enc = tokenizer.encode(text)
+        raw = list(enc.ids) if hasattr(enc, "ids") else (list(enc["input_ids"]) if isinstance(enc, dict) else list(enc))
+    else:
+        raw = [int(b) for b in text.encode("utf-8", errors="ignore")]
+    if vocab_limit > 0 and any(not 0 <= int(t) < vocab_limit for t in raw):
+        raise ValueError("Tokenizer IDs exceed the Junkie checkpoint vocabulary")
+    return [int(t) for t in raw]
+
+
+def compile_self_study_cartridge(
+    model: torch.nn.Module,
+    tokenizer: Any,
+    documents: Sequence[str],
+    *,
+    steps: int = 40,
+    lr: float = 5.0e-2,
+    batch_size: int = 4,
+    seq_len: int = 192,
+    num_loops: int = 2,
+    compress_rank: int = 24,
+    preset: str = "self_study",
+    sources: Sequence[str] | None = None,
+    device: torch.device | str | None = None,
+    seed: int = 42,
+) -> tuple[Any, dict[str, Any]]:
+    """Compile documents into a gradient-optimized `DeltaNetMemoryCartridge` with 100% frozen model weights.
+
+    Optimizes ONLY the compact `[1, H, D_k, D_v]` recurrent DeltaNet state tensors across Prelude,
+    Loop Core, and Coda using programmatic Self-Study QA/cloze/continuation tasks and chunked CE,
+    achieving zero base-weight forgetting and O(1) inference memory.
+    """
+    import math
+    import random
+
+    from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge
+
+    dev = torch.device(device) if device is not None else next(model.parameters()).device
+    if steps < 1 or batch_size < 1 or seq_len < 16 or compress_rank < 0 or not (0 < lr < math.inf):
+        raise ValueError("Require positive steps, batch size and LR, seq_len >= 16 and nonnegative rank")
+    if not 1 <= num_loops <= model.config.max_loops:
+        raise ValueError("Requested loop count is outside the checkpoint's supported range")
+
+
+    vocab_lim = int(getattr(model, "vocab_size", 0) or 0)
+    pairs = build_self_study_examples(documents, max_examples=max(32, int(steps) * int(batch_size) * 2), seed=seed)
+    if not pairs:
+        raise ValueError("No non-empty documents provided for Self-Study Cartridge compilation")
+
+    # Tokenize into (input_ids [L], target_ids [L]) with prompt positions masked to -100
+    encoded_samples: list[tuple[list[int], list[int]]] = []
+    total_tokens = 0
+    max_l = max(16, int(seq_len))
+    for p_txt, t_txt in pairs:
+        p_ids = _encode_ids(tokenizer, p_txt, vocab_lim)
+        t_ids = _encode_ids(tokenizer, t_txt, vocab_lim)
+        if not t_ids:
+            continue
+        p_keep = p_ids[-(max_l // 2) :] if p_ids else [1]
+        t_keep = t_ids[: max(4, max_l - len(p_keep))]
+        full = p_keep + t_keep
+        if len(full) < 3:
+            continue
+        inp = full[:-1]
+        tgt = [-100] * max(0, len(p_keep) - 1) + full[max(1, len(p_keep)) :]
+        if len(tgt) < len(inp):
+            tgt = [-100] * (len(inp) - len(tgt)) + tgt
+        elif len(tgt) > len(inp):
+            tgt = tgt[: len(inp)]
+        if any(y != -100 for y in tgt):
+            encoded_samples.append((inp, tgt))
+            total_tokens += len(full)
+
+    if not encoded_samples:
+        raise ValueError("Failed to tokenize valid Self-Study supervision spans from documents")
+
+    num_heads = int(getattr(model, "num_heads", getattr(getattr(model, "config", None), "num_heads", 8)))
+    hidden_dim = int(getattr(model, "hidden_dim", getattr(getattr(model, "config", None), "hidden_dim", 512)))
+    head_dim = int(getattr(model, "head_dim", getattr(getattr(model, "config", None), "head_dim", hidden_dim // max(1, num_heads))))
+
+    cart = DeltaNetMemoryCartridge(
+        preset=str(preset),
+        hidden_dim=hidden_dim,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        tokens_ingested=total_tokens,
+        sources=list(sources or []),
+    )
+
+    # Freeze 100% of model weights (restore exact requires_grad flags & train/eval state on exit)
+    modes = [(module, module.training) for module in model.modules()]
+    orig_req_grad = {name: p.requires_grad for name, p in model.named_parameters()}
+    for p in model.parameters():
+        p.requires_grad_(False)
+    model.eval()
+
+    try:
+        # 1. Passive warm-start pass over initial samples to seed natural recurrent geometry
+        with torch.no_grad():
+            warm_inp = torch.tensor([encoded_samples[0][0]], dtype=torch.long, device=dev)
+            model(
+                warm_inp,
+                num_loops=max(1, int(num_loops)),
+                return_dict=True,
+                update_stats=False,
+                memory_cartridge=cart,
+                update_cartridge=True,
+                skip_halt_metrics=True,
+            )
+
+        # 2. Materialize trainable FP32 leaf state tensors across Prelude, Loop Core, and recurrent Coda blocks
+        trainable_states: list[torch.Tensor] = []
+        sections = [
+            ("prelude", len(getattr(model, "prelude", []))),
+            ("loop_core", len(getattr(model, "loop_core", []))),
+            ("coda", len(getattr(model, "coda", []))),
+        ]
+        for sec_name, n_blks in sections:
+            blks = getattr(model, sec_name, [])
+            for idx in range(n_blks):
+                if sec_name == "coda" and idx < len(blks):
+                    if float(getattr(blks[idx].attn, "sdpa_blend_alpha", 0.0)) >= 1.0:
+                        continue
+                key = cart._key(sec_name, idx)
+                init_t = cart.states.get(key)
+                if init_t is not None:
+                    leaf = init_t.detach().to(device=dev, dtype=torch.float32).clone().requires_grad_(True)
+                else:
+                    leaf = torch.zeros((1, num_heads, head_dim, head_dim), device=dev, dtype=torch.float32, requires_grad=True)
+                cart.states[key] = leaf
+                trainable_states.append(leaf)
+
+        def _collate_batch(batch_rows: list[tuple[list[int], list[int]]]) -> tuple[torch.Tensor, torch.Tensor]:
+            b_max = max(len(r[0]) for r in batch_rows)
+            x_t = torch.zeros((len(batch_rows), b_max), dtype=torch.long, device=dev)
+            y_t = torch.full((len(batch_rows), b_max), -100, dtype=torch.long, device=dev)
+            for r_i, (inp_r, tgt_r) in enumerate(batch_rows):
+                x_t[r_i, : len(inp_r)] = torch.tensor(inp_r, dtype=torch.long, device=dev)
+                y_t[r_i, : len(tgt_r)] = torch.tensor(tgt_r, dtype=torch.long, device=dev)
+            return x_t, y_t
+
+        eval_subset = encoded_samples[: min(8, len(encoded_samples))]
+        x_eval, y_eval = _collate_batch(eval_subset)
+
+        def study_loss(x, y, cartridge):
+            return model(
+                x, targets=y, num_loops=max(1, int(num_loops)), return_dict=True,
+                update_stats=False, memory_cartridge=cartridge, update_cartridge=False,
+                use_chunked_ce=True, ce_chunk_size=512, skip_halt_metrics=True,
+            ).lm_loss
+
+        with torch.no_grad():
+            no_cart_loss = float(study_loss(x_eval, y_eval, None).item())
+            init_cart_loss = float(study_loss(x_eval, y_eval, cart).item())
+
+        opt = torch.optim.AdamW(trainable_states, lr=float(lr), weight_decay=1e-4)
+        n_steps = max(1, int(steps))
+        bs = max(1, min(int(batch_size), len(encoded_samples)))
+        rng = random.Random(int(seed) + 17)
+
+        for step_idx in range(1, n_steps + 1):
+            prog = float(step_idx - 1) / float(max(1, n_steps - 1))
+            cur_lr = float(lr) * (0.1 + 0.45 * (1.0 + math.cos(math.pi * prog)))
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+
+            batch_rows = [encoded_samples[(step_idx * bs + j) % len(encoded_samples)] for j in range(bs)]
+            if len(encoded_samples) > bs and step_idx > 1:
+                batch_rows = rng.sample(encoded_samples, bs)
+            xb, yb = _collate_batch(batch_rows)
+
+            opt.zero_grad(set_to_none=True)
+            loss = study_loss(xb, yb, cart)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(trainable_states, 1.0)
+            opt.step()
+
+
+
+        # Detach back to compact CPU FP16/FP32 storage (and optionally SVD-compress)
+        for key in list(cart.states.keys()):
+            sec_k, idx_k = key.rsplit(".", 1)
+            cart.set_state(sec_k, int(idx_k), cart.states[key].detach())
+
+        comp_stats: dict[str, float] = {}
+        if int(compress_rank) > 0:
+            comp_stats = cart.compress_low_rank(rank=int(compress_rank))
+        with torch.no_grad():
+            final_cart_loss = float(study_loss(x_eval, y_eval, cart).item())
+
+    finally:
+        for name, p in model.named_parameters():
+            p.requires_grad_(orig_req_grad.get(name, True))
+        for module, was_training in modes:
+            module.training = was_training
+
+    telemetry = {
+        "num_documents": len(documents),
+        "self_study_examples": len(encoded_samples),
+        "steps": int(n_steps),
+        "lr": float(lr),
+        "no_cartridge_loss": round(no_cart_loss, 5),
+        "passive_warm_start_loss": round(init_cart_loss, 5),
+        "compiled_cartridge_loss": round(final_cart_loss, 5),
+        "loss_delta_vs_no_cartridge": round(final_cart_loss - no_cart_loss, 5),
+        "cartridge_bytes": int(cart.size_bytes()),
+        "cartridge_kb": round(float(cart.size_bytes()) / 1024.0, 2),
+        "compression": comp_stats,
+    }
+    return cart, telemetry

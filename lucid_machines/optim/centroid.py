@@ -2365,6 +2365,12 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         else:
             params_to_step = self.muon_params + [g["param"] for g in self.layer_groups] + self.non_expert_params
         self.step_parameters(params_to_step, is_global_step_end=True)
+        if hasattr(self.model, "apply_moe_bias_updates"):
+            self.model.apply_moe_bias_updates()
+        elif isinstance(self.model, torch.nn.Module):
+            for mod in self.model.modules():
+                if hasattr(mod, "step_bias"):
+                    mod.step_bias()
         return loss
 
     def state_dict(self):

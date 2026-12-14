@@ -1415,10 +1415,26 @@ def evaluate_model_on_tasks(
                         correct += 1
                         correct_norm += 1
             else:
-                for item in items:
-                    raw_scores = []
-                    norm_scores = []
-                    for choice in item["choices"]:
+                is_fixed_depth_mode = mode in ("loops_2", "limbic", "loops_4", "cortex", "reflex")
+                can_batch_mc = (
+                    is_fixed_depth_mode
+                    and dynamic_tokenizer is None
+                    and cartridge_bank is None
+                )
+                mc_bs = (
+                    int(eval_batch_size)
+                    if int(eval_batch_size) > 0
+                    else (16 if (dev.type == "cuda" and can_batch_mc) else 1)
+                )
+                if not can_batch_mc:
+                    mc_bs = 1
+
+                # Prepare all (item_idx, choice_idx, ids, ctx_len, cont_text) candidates
+                cand_records: list[tuple[int, int, list[int], int, str]] = []
+                item_raw_scores: list[list[float]] = [[0.0] * len(it["choices"]) for it in items]
+                item_norm_scores: list[list[float]] = [[0.0] * len(it["choices"]) for it in items]
+                for item_i, item in enumerate(items):
+                    for choice_j, choice in enumerate(item["choices"]):
                         cont_text = " " + choice.lstrip()
                         ids, ctx_len = _encode_pair(
                             tokenizer,
@@ -1428,39 +1444,61 @@ def evaluate_model_on_tasks(
                             dynamic_tokenizer=dynamic_tokenizer,
                             vocab_limit=base_vocab_sz,
                         )
-                        inp = torch.tensor([ids], dtype=torch.long, device=dev)
-                        logits, st = _forward_with_mode(
-                            model,
-                            inp,
-                            mode,
-                            calm_tau=calm_tau,
-                            calm_entropy_beta=calm_entropy_beta,
-                            calm_calib_entropy=calm_calib_entropy,
-                            memory=memory,
-                            memory_cartridge=memory_cartridge,
-                            cartridge_bank=cartridge_bank,
-                            memory_alpha=memory_alpha,
-                            enable_calm_logit_fusion=enable_calm_logit_fusion,
-                            calm_fusion_max_lambda=calm_fusion_max_lambda,
-                            dynamic_tokenizer=dynamic_tokenizer,
-                            compress_mode=compress_mode,
-                        )
-                        shift_logits = logits[:, ctx_len - 1 : -1, :].float()
-                        shift_targets = inp[:, ctx_len:]
+                        cand_records.append((item_i, choice_j, ids, ctx_len, cont_text))
+
+                # Sort by sequence length when batching to minimize right-padding overhead
+                if mc_bs > 1:
+                    cand_records.sort(key=lambda rec: len(rec[2]))
+
+                for b0 in range(0, len(cand_records), mc_bs):
+                    chunk = cand_records[b0 : b0 + mc_bs]
+                    max_l = max(len(rec[2]) for rec in chunk)
+                    inp = torch.zeros((len(chunk), max_l), dtype=torch.long, device=dev)
+                    valid_tok_sum = 0
+                    for row_r, (_, _, ids, _, _) in enumerate(chunk):
+                        inp[row_r, : len(ids)] = torch.tensor(ids, dtype=torch.long, device=dev)
+                        valid_tok_sum += len(ids)
+
+                    logits, st = _forward_with_mode(
+                        model,
+                        inp,
+                        mode,
+                        calm_tau=calm_tau,
+                        calm_entropy_beta=calm_entropy_beta,
+                        calm_calib_entropy=calm_calib_entropy,
+                        memory=memory,
+                        memory_cartridge=memory_cartridge,
+                        cartridge_bank=cartridge_bank,
+                        memory_alpha=memory_alpha,
+                        enable_calm_logit_fusion=enable_calm_logit_fusion,
+                        calm_fusion_max_lambda=calm_fusion_max_lambda,
+                        dynamic_tokenizer=dynamic_tokenizer,
+                        compress_mode=compress_mode,
+                    )
+                    for row_r, (item_i, choice_j, ids, ctx_len, cont_text) in enumerate(chunk):
+                        seq_l = len(ids)
+                        shift_logits = logits[row_r, ctx_len - 1 : seq_l - 1, :].float()
+                        shift_targets = inp[row_r, ctx_len:seq_l]
                         log_probs = F.log_softmax(shift_logits, dim=-1)
                         tok_lp = log_probs.gather(-1, shift_targets.unsqueeze(-1)).squeeze(-1)
                         ll = float(tok_lp.sum().item())
-                        raw_scores.append(ll)
-                        norm_scores.append(_compute_choice_norm_score(ll, cont_text, task_name))
-                        for k in range(3):
-                            mode_exit_counts[k] += st["exit_counts"][k]
-                        if st.get("loops_used"):
-                            loops_vals.append(float(st["loops_used"]))
-                        if st["effective_threshold"] is not None:
-                            eff_taus.append(float(st["effective_threshold"]))
-                        if st["reflex_entropy_mean"] is not None:
-                            entropies.append(float(st["reflex_entropy_mean"]))
+                        item_raw_scores[item_i][choice_j] = ll
+                        item_norm_scores[item_i][choice_j] = _compute_choice_norm_score(ll, cont_text, task_name)
 
+                    # Account exit tokens only over unpadded real tokens
+                    pad_ratio = float(valid_tok_sum) / float(max(1, inp.numel()))
+                    for k in range(3):
+                        mode_exit_counts[k] += int(round(st["exit_counts"][k] * pad_ratio))
+                    if st.get("loops_used"):
+                        loops_vals.extend([float(st["loops_used"])] * len(chunk))
+                    if st["effective_threshold"] is not None:
+                        eff_taus.append(float(st["effective_threshold"]))
+                    if st["reflex_entropy_mean"] is not None:
+                        entropies.append(float(st["reflex_entropy_mean"]))
+
+                for item_i, item in enumerate(items):
+                    raw_scores = item_raw_scores[item_i]
+                    norm_scores = item_norm_scores[item_i]
                     pred_raw = max(range(len(raw_scores)), key=lambda idx: raw_scores[idx])
                     pred_norm = max(range(len(norm_scores)), key=lambda idx: norm_scores[idx])
                     gold_lbl = int(item["label"])

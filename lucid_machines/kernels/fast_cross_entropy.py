@@ -271,7 +271,8 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
                 for i in range(0, n_tokens, eff_chunk):
                     h = flat_h[i : i + eff_chunk]
                     y = flat_y[i : i + eff_chunk].contiguous()
-                    logits = F.linear(h, weight, bias).contiguous()
+                    h_lin = h if h.dtype == weight.dtype else h.to(weight.dtype)
+                    logits = F.linear(h_lin, weight, bias).contiguous()
                     _ce_inplace_chunk_kernel[(h.size(0),)](
                         logits,
                         y,
@@ -286,7 +287,10 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
                     )
                     g_w = logits if logits.dtype == weight.dtype else logits.to(weight.dtype)
                     if need_h:
-                        torch.matmul(g_w, weight, out=grad_h[i : i + eff_chunk])
+                        if grad_h.dtype == weight.dtype:
+                            torch.matmul(g_w, weight, out=grad_h[i : i + eff_chunk])
+                        else:
+                            grad_h[i : i + eff_chunk].copy_(torch.matmul(g_w, weight).to(grad_h.dtype))
                     if need_w:
                         grad_w.addmm_(g_w.t(), h.to(weight.dtype))
                     del logits, g_w
@@ -296,7 +300,8 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
             for i in range(0, n_tokens, eff_chunk):
                 h = flat_h[i : i + eff_chunk]
                 y = flat_y[i : i + eff_chunk]
-                logits = F.linear(h, weight, bias).to(acc)
+                h_lin = h if h.dtype == weight.dtype else h.to(weight.dtype)
+                logits = F.linear(h_lin, weight, bias).to(acc)
                 loss_sum, g = _chunk_ce_grad(logits, y, ignore_index)
                 total = total + loss_sum
                 del logits
@@ -306,7 +311,10 @@ class _FusedLinearCrossEntropy(torch.autograd.Function):
                 g_w = g.to(weight.dtype)
                 del g
                 if need_h:
-                    torch.matmul(g_w, weight, out=grad_h[i : i + eff_chunk])
+                    if grad_h.dtype == weight.dtype:
+                        torch.matmul(g_w, weight, out=grad_h[i : i + eff_chunk])
+                    else:
+                        grad_h[i : i + eff_chunk].copy_(torch.matmul(g_w, weight).to(grad_h.dtype))
                 if need_w:
                     grad_w.addmm_(g_w.t(), h.to(weight.dtype))
                 del g_w
@@ -387,6 +395,8 @@ def chunked_cross_entropy_from_hidden(
     """
     weight = lm_head.weight if isinstance(lm_head, nn.Linear) else lm_head
     bias = lm_head.bias if isinstance(lm_head, nn.Linear) else None
+    if hidden_states.dtype != weight.dtype:
+        hidden_states = hidden_states.to(weight.dtype)
 
     total_tokens = hidden_states.numel() // hidden_states.size(-1)
     is_capturing = bool(hidden_states.is_cuda and torch.cuda.is_current_stream_capturing())

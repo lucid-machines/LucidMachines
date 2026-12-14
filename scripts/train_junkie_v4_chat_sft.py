@@ -1109,6 +1109,8 @@ def main() -> dict[str, Any]:
 
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
+        if hasattr(model, "apply_moe_bias_updates"):
+            model.apply_moe_bias_updates()
         if ptr_optimizer is not None:
             ptr_optimizer.step()
 
