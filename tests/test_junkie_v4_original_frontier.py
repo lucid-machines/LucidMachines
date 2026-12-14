@@ -640,6 +640,78 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
             self.assertFalse(target.with_suffix(".pt.tmp").exists())
             self.assertFalse(Path(staged_files[-1]).exists())
 
+    def test_hyperspherical_dispersion_distinguishes_collapsed_vs_isotropic(self) -> None:
+        from lucid_machines.model.jev import JEVObjective
+
+        torch.manual_seed(42)
+        obj = JEVObjective(
+            lambda_stp=0.5,
+            lambda_cov=0.04,
+            stp_mode="geodesic",
+            lambda_sphere=0.2,
+            sphere_num_slices=64,
+        )
+        base_dir = torch.randn(1, 64)
+        z_collapsed = (base_dir.expand(8, 64) + 1e-4 * torch.randn(8, 64)).clone().detach().requires_grad_(True)
+        z_isotropic = torch.randn(8, 64)
+
+        loss_col = obj.compute_hyperspherical_dispersion_loss(z_collapsed)
+        loss_iso = obj.compute_hyperspherical_dispersion_loss(z_isotropic)
+        self.assertGreater(float(loss_col.item()), 3.0 * float(loss_iso.item()))
+
+        total, parts = obj(z_collapsed, z_isotropic, return_dict=True)
+        self.assertIn("l_sphere", parts)
+        total.backward()
+        self.assertIsNotNone(z_collapsed.grad)
+        self.assertTrue(bool(torch.isfinite(z_collapsed.grad).all().item()))
+        self.assertGreater(float(z_collapsed.grad.abs().sum().item()), 0.0)
+
+    def test_loop_foresight_and_prompt_response_cross_view_jev(self) -> None:
+        from lucid_machines.model.jev import compute_prompt_response_cross_view_jev
+
+        torch.manual_seed(17)
+        cfg = _tiny_v4_cfg()
+        cfg.jev_lambda_sphere = 0.1
+        cfg.jev_loop_foresight_weight = 0.5
+        cfg.default_loops = 3
+        model = JunkieV2Transformer(cfg)
+
+        x = torch.randint(1, 256, (2, 16), dtype=torch.long)
+        y = x.clone()
+        y[:, :8] = -100
+
+        out = model(
+            x,
+            targets=y,
+            num_loops=3,
+            return_dict=True,
+            compute_jev_loss=True,
+            use_chunked_ce=True,
+            ce_chunk_size=16,
+        )
+        self.assertIsNotNone(out.lm_loss)
+        self.assertIsNotNone(out.jev_loss)
+        self.assertIsNotNone(out.jev_z_pred)
+        self.assertIsNotNone(out.converged_hidden)
+
+        cv_loss = compute_prompt_response_cross_view_jev(
+            model.jev_objective,
+            out.jev_z_pred,
+            out.converged_hidden,
+            y,
+            input_ids=x,
+            pad_token_id=0,
+            ignore_index=-100,
+        )
+        self.assertTrue(bool(torch.isfinite(cv_loss).item()))
+        self.assertGreater(float(cv_loss.item()), 0.0)
+
+        total = out.lm_loss + 0.05 * out.jev_loss + 0.1 * cv_loss
+        total.backward()
+        self.assertIsNotNone(model.jev_predictor.w1.weight.grad)
+        self.assertTrue(bool(torch.isfinite(model.jev_predictor.w1.weight.grad).all().item()))
+        self.assertGreater(float(model.jev_predictor.w1.weight.grad.abs().sum().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

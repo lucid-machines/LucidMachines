@@ -48,6 +48,7 @@ class PointerCopyHead(nn.Module):
         self.q_proj = nn.Linear(self.hidden_dim, self.copy_dim, bias=False)
         self.k_proj = nn.Linear(self.hidden_dim, self.copy_dim, bias=False)
         self.gate_proj = nn.Linear(self.hidden_dim, 1, bias=True)
+        self.surprise_gate_scale = nn.Parameter(torch.zeros(()))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -56,6 +57,7 @@ class PointerCopyHead(nn.Module):
         nn.init.normal_(self.k_proj.weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.gate_proj.weight)
         nn.init.constant_(self.gate_proj.bias, -1.5)
+        nn.init.zeros_(self.surprise_gate_scale)
 
     def compute_copy_weights(
         self,
@@ -64,6 +66,7 @@ class PointerCopyHead(nn.Module):
         *,
         past_copy_k: Optional[torch.Tensor] = None,
         past_copy_ids: Optional[torch.Tensor] = None,
+        jev_surprise: Optional[torch.Tensor | float] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute causal pointer attention weights and per-token copy gate logits."""
         h_proj = h_norm.to(dtype=self.q_proj.weight.dtype)
@@ -89,6 +92,14 @@ class PointerCopyHead(nn.Module):
 
         attn_w = F.softmax(scores, dim=-1)
         gate_logit = self.gate_proj(h_proj).float().squeeze(-1)
+        if jev_surprise is not None:
+            if isinstance(jev_surprise, torch.Tensor):
+                surp_t = jev_surprise.to(device=gate_logit.device, dtype=torch.float32)
+                if surp_t.ndim == 1 and int(surp_t.size(0)) == int(gate_logit.size(0)):
+                    surp_t = surp_t.unsqueeze(-1)
+            else:
+                surp_t = torch.tensor(float(jev_surprise), device=gate_logit.device, dtype=torch.float32)
+            gate_logit = gate_logit + self.surprise_gate_scale.float() * surp_t.clamp(0.0, 2.0)
         return attn_w, gate_logit, ids_all, k_all
 
     def fuse_logits(
@@ -99,6 +110,7 @@ class PointerCopyHead(nn.Module):
         *,
         past_copy_k: Optional[torch.Tensor] = None,
         past_copy_ids: Optional[torch.Tensor] = None,
+        jev_surprise: Optional[torch.Tensor | float] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
         """Blend generative vocabulary probabilities with pointer-copy probabilities."""
         attn_w, gate_logit, ids_all, k_all = self.compute_copy_weights(
@@ -106,6 +118,7 @@ class PointerCopyHead(nn.Module):
             input_ids,
             past_copy_k=past_copy_k,
             past_copy_ids=past_copy_ids,
+            jev_surprise=jev_surprise,
         )
         p_copy = torch.sigmoid(gate_logit).unsqueeze(-1)
         p_gen = F.softmax(logits.float(), dim=-1)
@@ -133,9 +146,16 @@ class PointerCopyHead(nn.Module):
         *,
         chunk_size: int = 256,
         ignore_index: int = -100,
+        jev_surprise: Optional[torch.Tensor | float] = None,
+        copy_supervision_weight: float = 0.0,
+        copy_gate_target_weight: float = 0.0,
     ) -> torch.Tensor:
         """Compute exact log-mixture cross-entropy without full [B, T, V] logits materialization."""
-        attn_w, gate_logit, ids_all, _ = self.compute_copy_weights(h_norm, input_ids)
+        attn_w, gate_logit, ids_all, _ = self.compute_copy_weights(
+            h_norm,
+            input_ids,
+            jev_surprise=jev_surprise,
+        )
         b_idx, t_idx = (targets != int(ignore_index)).nonzero(as_tuple=True)
         if int(b_idx.numel()) == 0:
             return (h_norm.sum() * 0.0).float()
@@ -178,7 +198,31 @@ class PointerCopyHead(nn.Module):
         has_copy = p_ptr_act > 0.0
         term_ptr = log_p + torch.log(p_ptr_act.clamp_min(1e-12))
         log_p_mix = torch.where(has_copy, torch.logaddexp(term_gen, term_ptr), term_gen)
-        return -log_p_mix.mean()
+        loss = -log_p_mix.mean()
+        w_sup = float(copy_supervision_weight)
+        w_gate = float(copy_gate_target_weight)
+        if w_sup > 0.0 or w_gate > 0.0:
+            causal_prefix = torch.arange(ids_all.size(1), device=input_ids.device).unsqueeze(0) <= t_idx.unsqueeze(1)
+            causal_match = (ctx_ids_act == y_act.unsqueeze(-1)) & causal_prefix
+            can_copy = causal_match.any(dim=-1)
+            if w_sup > 0.0:
+                can_copy_f = can_copy.to(dtype=torch.float32)
+                attn_nll = (-torch.log(p_ptr_act.clamp_min(1e-7)) * can_copy_f).sum() / can_copy_f.sum().clamp_min(1.0)
+                loss = loss + w_sup * attn_nll
+            if w_gate > 0.0:
+                prev_tok_act = input_ids[b_idx, t_idx]
+                prev_ctx = torch.cat([torch.full_like(ctx_ids_act[:, :1], -999), ctx_ids_act[:, :-1]], dim=1)
+                span_match = causal_match & (prev_ctx == prev_tok_act.unsqueeze(-1))
+                is_span_copy = span_match.any(dim=-1)
+                gate_mask = (is_span_copy | (~can_copy)).to(dtype=torch.float32)
+                gate_bce = F.binary_cross_entropy_with_logits(
+                    gate_act,
+                    is_span_copy.to(dtype=torch.float32),
+                    reduction="none",
+                )
+                gate_loss = (gate_bce * gate_mask).sum() / gate_mask.sum().clamp_min(1.0)
+                loss = loss + w_gate * gate_loss
+        return loss
 
 
 __all__ = ["PointerCopyHead"]

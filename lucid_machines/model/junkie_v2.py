@@ -62,6 +62,11 @@ class JunkieV2Config:
     max_geodesic_angle: float = 1.0472
     use_pointer_copy: bool = False
     pointer_copy_dim: int = 128
+    jev_lambda_sphere: float = 0.0
+    jev_sphere_slices: int = 64
+    jev_loop_foresight_weight: float = 0.0
+    pointer_copy_aux_weight: float = 0.0
+    pointer_copy_gate_weight: float = 0.0
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -232,7 +237,13 @@ class JunkieV2Transformer(nn.Module):
 
         # Dual halting & JEV latent surprise predictor
         self.jev_predictor = JEVLatentPredictor(self.hidden_dim, normalize_output=True, use_residual=True)
-        self.jev_objective = JEVObjective(lambda_stp=0.5, lambda_cov=0.04, stp_mode="geodesic")
+        self.jev_objective = JEVObjective(
+            lambda_stp=0.5,
+            lambda_cov=0.04,
+            stp_mode="geodesic",
+            lambda_sphere=float(config.jev_lambda_sphere),
+            sphere_num_slices=int(config.jev_sphere_slices),
+        )
         self.ema_target = EMALatentTargetEncoder(self.hidden_dim)
         self.halting_gate = DualSignalHaltingGate(
             self.hidden_dim,
@@ -772,6 +783,7 @@ class JunkieV2Transformer(nn.Module):
         accum_ep_masks: list[torch.Tensor] = []
         prev_delta = 1.0
         jev_losses: list[torch.Tensor] = []
+        first_z_pred: Optional[torch.Tensor] = None
         last_z_pred: Optional[torch.Tensor] = None
         precomputed_logits: Optional[torch.Tensor] = None
 
@@ -827,6 +839,8 @@ class JunkieV2Transformer(nn.Module):
             if compute_jev_loss or (self.episodic_cross_attn is not None and memory is not None):
                 z_pred_step = self.jev_predictor(h_prev)
             if z_pred_step is not None:
+                if t_idx == 1:
+                    first_z_pred = z_pred_step
                 last_z_pred = z_pred_step
             if compute_jev_loss and z_pred_step is not None:
                 z_tgt = self.ema_target.encode(h)
@@ -917,6 +931,7 @@ class JunkieV2Transformer(nn.Module):
                                 input_ids,
                                 past_copy_k=past_copy_k,
                                 past_copy_ids=past_copy_ids,
+                                jev_surprise=s_val,
                             )
                         else:
                             cand_logits = self._project_head(
@@ -985,7 +1000,20 @@ class JunkieV2Transformer(nn.Module):
                 if episodic_slots_used > 0:
                     precomputed_logits = None
 
+        loop_foresight_w = float(getattr(self.config, "jev_loop_foresight_weight", 0.0))
+        if compute_jev_loss and first_z_pred is not None and T_loops >= 2 and loop_foresight_w > 0.0:
+            z_final_tgt = self.ema_target.encode(h)
+            jev_losses.append(loop_foresight_w * self.jev_objective(first_z_pred, z_final_tgt))
+
         mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
+        jev_surprise_for_copy: Optional[torch.Tensor | float] = None
+        if surprise_scores:
+            jev_surprise_for_copy = mean_surp
+        elif last_z_pred is not None:
+            jev_surprise_for_copy = (
+                1.0 - F.cosine_similarity(last_z_pred.detach().float(), h.detach().float(), dim=-1)
+            ).clamp(0.0, 2.0)
+
         lm_loss_val: Optional[torch.Tensor] = None
         coda_hidden_val: Optional[torch.Tensor] = None
         calm_fusion_lambda_mean = 0.0
@@ -1013,6 +1041,9 @@ class JunkieV2Transformer(nn.Module):
                     targets,
                     chunk_size=min(256, int(ce_chunk_size)),
                     ignore_index=int(ignore_index),
+                    jev_surprise=jev_surprise_for_copy,
+                    copy_supervision_weight=float(getattr(self.config, "pointer_copy_aux_weight", 0.0)),
+                    copy_gate_target_weight=float(getattr(self.config, "pointer_copy_gate_weight", 0.0)),
                 )
             else:
                 lm_loss_val = chunked_cross_entropy_from_hidden(
@@ -1049,6 +1080,7 @@ class JunkieV2Transformer(nn.Module):
                         input_ids,
                         past_copy_k=past_copy_k,
                         past_copy_ids=past_copy_ids,
+                        jev_surprise=jev_surprise_for_copy,
                     )
             if (
                 logits is not None

@@ -210,6 +210,122 @@ class PointerCopyAndCurriculumTests(unittest.TestCase):
         bias_after = float(ptr_head.gate_proj.bias.item())
         self.assertGreater(abs(bias_after - bias_before), 1e-5)
 
+    def test_pointer_copy_2gram_span_supervision_opens_gate_and_surprise_coupling(self) -> None:
+        torch.manual_seed(31)
+        cfg = JunkieV2Config(
+            vocab_size=128,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=1,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            default_loops=2,
+            max_loops=4,
+            use_swiglu=True,
+            use_pointer_copy=True,
+            pointer_copy_dim=16,
+            pointer_copy_aux_weight=0.5,
+            pointer_copy_gate_weight=0.5,
+            coda_use_sdpa=True,
+            coda_sdpa_alpha=1.0,
+        )
+        model = JunkieV2Transformer(cfg).float()
+        ptr_head = model.pointer_copy_head
+        assert ptr_head is not None
+
+        # Prompt contains entity span [42, 77, 88]; assistant answer repeats [42, 77, 88].
+        seq = torch.tensor(
+            [
+                [10, 11, 42, 77, 88, 12, 13, 14, 15, 42, 77, 88, 95],
+                [20, 21, 51, 62, 73, 22, 23, 24, 25, 51, 62, 73, 96],
+            ],
+            dtype=torch.long,
+        )
+        x = seq[:, :-1]
+        y = seq[:, 1:].clone()
+        y[:, :8] = -100  # answer targets start predicting [42, 77, 88, 95/96]
+
+        head = model.final_head
+        ptr_opt = torch.optim.AdamW(ptr_head.parameters(), lr=5e-2, weight_decay=0.0)
+        core_opt = torch.optim.AdamW([p for n, p in model.named_parameters() if not n.startswith("pointer_copy_head.") and p.requires_grad], lr=5e-4)
+
+        with torch.no_grad():
+            h_conv0 = model(x, num_loops=2, return_dict=True).converged_hidden
+            assert h_conv0 is not None
+            h_norm0 = model._run_coda_norm(h_conv0, update_stats=False)
+            attn0, _, _, _ = ptr_head.compute_copy_weights(h_norm0, x, jev_surprise=1.0)
+            p_span0 = float((0.5 * (attn0[0, 9, 3] + attn0[0, 10, 4])).item())
+            eff_gate0 = float((ptr_head.gate_proj.bias + ptr_head.surprise_gate_scale * 1.0).item())
+
+        for step in range(15):
+            ptr_opt.zero_grad()
+            core_opt.zero_grad()
+            out = model(x, targets=y, num_loops=2, return_dict=True, use_chunked_ce=True, ce_chunk_size=16)
+            assert out.lm_loss is not None
+            out.lm_loss.backward()
+            if step == 0:
+                self.assertIsNotNone(ptr_head.q_proj.weight.grad)
+                self.assertIsNotNone(ptr_head.k_proj.weight.grad)
+                self.assertIsNotNone(ptr_head.gate_proj.bias.grad)
+                self.assertIsNotNone(ptr_head.surprise_gate_scale.grad)
+                self.assertGreater(float(ptr_head.surprise_gate_scale.grad.abs().item()), 0.0)
+            ptr_opt.step()
+            core_opt.step()
+
+        with torch.no_grad():
+            h_conv1 = model(x, num_loops=2, return_dict=True).converged_hidden
+            assert h_conv1 is not None
+            h_norm1 = model._run_coda_norm(h_conv1, update_stats=False)
+            attn1, _, _, _ = ptr_head.compute_copy_weights(h_norm1, x, jev_surprise=1.0)
+            p_span1 = float((0.5 * (attn1[0, 9, 3] + attn1[0, 10, 4])).item())
+            eff_gate1 = float((ptr_head.gate_proj.bias + ptr_head.surprise_gate_scale * 1.0).item())
+        self.assertGreater(p_span1, p_span0)
+        self.assertGreater(eff_gate1, eff_gate0)
+        self.assertNotAlmostEqual(float(ptr_head.surprise_gate_scale.item()), 0.0, places=4)
+        self.assertIs(head.weight, model.token_embed.weight)
+
+    def test_pointer_copy_checkpoint_backward_compat_without_surprise_scale(self) -> None:
+        torch.manual_seed(37)
+        cfg = JunkieV2Config(
+            vocab_size=128,
+            hidden_dim=64,
+            num_heads=4,
+            head_dim=16,
+            num_prelude_layers=1,
+            num_loop_layers=1,
+            num_coda_layers=1,
+            num_experts=4,
+            num_plastic_experts=1,
+            top_k_experts=2,
+            default_loops=2,
+            max_loops=4,
+            use_swiglu=True,
+            use_pointer_copy=True,
+            pointer_copy_dim=16,
+            coda_use_sdpa=True,
+            coda_sdpa_alpha=1.0,
+        )
+        m_ref = JunkieV2Transformer(cfg).eval()
+        sd = {k: v.clone() for k, v in m_ref.state_dict().items()}
+        sd.pop("pointer_copy_head.surprise_gate_scale", None)
+
+        m_loaded = JunkieV2Transformer(cfg).eval()
+        res = m_loaded.load_state_dict(sd, strict=False)
+        self.assertEqual(res.missing_keys, ["pointer_copy_head.surprise_gate_scale"])
+        self.assertEqual(res.unexpected_keys, [])
+        assert m_loaded.pointer_copy_head is not None
+        self.assertAlmostEqual(float(m_loaded.pointer_copy_head.surprise_gate_scale.item()), 0.0, places=7)
+
+        x = torch.randint(0, 128, (2, 10))
+        with torch.no_grad():
+            ref_logits = m_ref(x, num_loops=2, return_dict=True).logits
+            loaded_logits = m_loaded(x, num_loops=2, return_dict=True).logits
+        self.assertTrue(torch.allclose(ref_logits, loaded_logits, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

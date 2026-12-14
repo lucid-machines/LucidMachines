@@ -81,6 +81,8 @@ class JEVObjective(nn.Module):
         eps_tube: float = 0.1,
         eps_sim: float = 1e-8,
         stp_mode: str = "euclidean",
+        lambda_sphere: float = 0.0,
+        sphere_num_slices: int = 64,
     ) -> None:
         super().__init__()
         self.lambda_stp = float(lambda_stp)
@@ -90,10 +92,13 @@ class JEVObjective(nn.Module):
         if stp_mode not in ("geodesic", "euclidean", "stiefel"):
             raise ValueError(f"Unsupported stp_mode: {stp_mode}. Must be 'geodesic', 'euclidean', or 'stiefel'.")
         self.stp_mode = stp_mode
+        self.lambda_sphere = float(lambda_sphere)
+        self.sphere_num_slices = max(8, int(sphere_num_slices))
 
         self.last_sim_loss: Optional[float] = None
         self.last_stp_loss: Optional[float] = None
         self.last_cov_loss: Optional[float] = None
+        self.last_sphere_loss: Optional[float] = None
         self.last_total_loss: Optional[float] = None
 
     def compute_sim_loss(self, z_pred: torch.Tensor, z_target: torch.Tensor) -> torch.Tensor:
@@ -142,6 +147,58 @@ class JEVObjective(nn.Module):
         cov_off_diag = cov - torch.diag(torch.diagonal(cov))
         return (cov_off_diag**2).sum() / dim
 
+    def compute_hyperspherical_dispersion_loss(self, z: torch.Tensor) -> torch.Tensor:
+        """O(N) sliced characteristic-function isotropy regularizer on the unit hypersphere S^{D-1}."""
+        z_flat = z.float().reshape(-1, z.size(-1))
+        n_samples, dim = z_flat.shape
+        if n_samples <= 1:
+            return torch.zeros((), device=z.device, dtype=torch.float32, requires_grad=z.requires_grad)
+
+        z_unit = F.normalize(z_flat, p=2, dim=-1, eps=self.eps_sim)
+        dirs = F.normalize(
+            torch.randn(dim, self.sphere_num_slices, device=z.device, dtype=torch.float32),
+            p=2,
+            dim=0,
+            eps=self.eps_sim,
+        )
+        proj = (z_unit @ dirs) * math.sqrt(float(dim))
+
+        t_vals = (0.5, 1.0, 2.0, 3.0)
+        raw_weights = [math.exp(-0.5 * (t * t)) for t in t_vals]
+        w_sum = sum(raw_weights)
+        loss = torch.zeros((), device=z.device, dtype=torch.float32)
+        for t, raw_w in zip(t_vals, raw_weights):
+            w_t = raw_w / w_sum
+            phi_target = raw_w
+            ang = proj * t
+            err_cos = torch.cos(ang).mean(dim=0) - phi_target
+            err_sin = torch.sin(ang).mean(dim=0)
+            loss = loss + w_t * (err_cos.square() + err_sin.square()).mean()
+        return loss
+
+    def compute_cross_view_loss(
+        self,
+        z_view_a: torch.Tensor,
+        z_view_b: torch.Tensor,
+        *,
+        temperature: float = 0.2,
+    ) -> torch.Tensor:
+        """Align distinct semantic views on S^{D-1} while preserving hyperspherical isotropy."""
+        if int(z_view_a.size(0)) == 0:
+            return z_view_a.sum().float() * 0.0
+
+        a = F.normalize(z_view_a.float(), p=2, dim=-1, eps=self.eps_sim)
+        b = F.normalize(z_view_b.detach().float(), p=2, dim=-1, eps=self.eps_sim)
+        loss = (1.0 - (a * b).sum(dim=-1)).mean()
+        if int(a.size(0)) >= 2:
+            temp = max(1e-3, float(temperature))
+            sim_ab = (a @ b.T) / temp
+            labels = torch.arange(int(a.size(0)), device=a.device, dtype=torch.long)
+            contrast = 0.5 * (F.cross_entropy(sim_ab, labels) + F.cross_entropy(sim_ab.T, labels))
+            loss = loss + 0.25 * contrast
+            loss = loss + 0.25 * self.compute_hyperspherical_dispersion_loss(torch.cat([z_view_a, z_view_b.detach()], dim=0))
+        return loss
+
     def forward(
         self,
         z_pred: torch.Tensor,
@@ -151,13 +208,19 @@ class JEVObjective(nn.Module):
         l_sim = self.compute_sim_loss(z_pred, z_target)
         l_stp = self.compute_stp_loss(z_pred, z_target)
         l_cov = self.compute_cov_loss(z_pred)
+        l_sphere = (
+            self.compute_hyperspherical_dispersion_loss(z_pred)
+            if self.lambda_sphere > 0.0
+            else torch.zeros((), device=z_pred.device, dtype=torch.float32)
+        )
 
-        total_loss = l_sim + (self.lambda_stp * l_stp) + (self.lambda_cov * l_cov)
+        total_loss = l_sim + (self.lambda_stp * l_stp) + (self.lambda_cov * l_cov) + (self.lambda_sphere * l_sphere)
 
         if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
             self.last_sim_loss = float(l_sim.detach().item())
             self.last_stp_loss = float(l_stp.detach().item())
             self.last_cov_loss = float(l_cov.detach().item())
+            self.last_sphere_loss = float(l_sphere.detach().item())
             self.last_total_loss = float(total_loss.detach().item())
 
         if return_dict:
@@ -165,6 +228,7 @@ class JEVObjective(nn.Module):
                 "l_sim": l_sim,
                 "l_stp": l_stp,
                 "l_cov": l_cov,
+                "l_sphere": l_sphere,
                 "total_loss": total_loss,
             }
         return total_loss
@@ -692,6 +756,35 @@ class ConformalCALMHaltingCalibrator:
         )
 
 
+def compute_prompt_response_cross_view_jev(
+    jev_objective: JEVObjective,
+    z_pred: torch.Tensor,
+    z_target_hidden: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    input_ids: Optional[torch.Tensor] = None,
+    pad_token_id: int = 0,
+    ignore_index: int = -100,
+) -> torch.Tensor:
+    """Pair pooled prompt predictions against pooled converged response latents as a semantic good-view JEV loss."""
+    prompt_mask = targets == int(ignore_index)
+    if input_ids is not None:
+        prompt_mask = prompt_mask & (input_ids != int(pad_token_id))
+    resp_mask = targets != int(ignore_index)
+
+    p_f = prompt_mask.to(dtype=torch.float32)
+    r_f = resp_mask.to(dtype=torch.float32)
+    p_cnt = p_f.sum(dim=1)
+    r_cnt = r_f.sum(dim=1)
+    valid = (p_cnt > 0.0) & (r_cnt > 0.0)
+    if not bool(valid.any().item()):
+        return z_pred.sum().float() * 0.0
+
+    z_p = (z_pred.float() * p_f.unsqueeze(-1)).sum(dim=1) / p_cnt.clamp_min(1.0).unsqueeze(-1)
+    z_r = (z_target_hidden.float() * r_f.unsqueeze(-1)).sum(dim=1) / r_cnt.clamp_min(1.0).unsqueeze(-1)
+    return jev_objective.compute_cross_view_loss(z_p[valid], z_r[valid])
+
+
 LatentPredictor = JEVLatentPredictor
 JointEmbeddingObjective = JEVObjective
 ContinuousLatentExitRouter = JEVExitRouter
@@ -708,6 +801,7 @@ __all__ = [
     "DualSignalHaltingGate",
     "CALMJEVCalibrationResult",
     "ConformalCALMHaltingCalibrator",
+    "compute_prompt_response_cross_view_jev",
     "LatentPredictor",
     "JointEmbeddingObjective",
     "ContinuousLatentExitRouter",

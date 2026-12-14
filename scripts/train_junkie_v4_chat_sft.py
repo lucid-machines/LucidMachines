@@ -37,6 +37,7 @@ from lucid_machines.data.chat_format import build_assistant_only_loss_example  #
 from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
+from lucid_machines.model.jev import compute_prompt_response_cross_view_jev  # noqa: E402
 from lucid_machines.model.memory_cpu import DeltaNetCartridgeBank  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
@@ -225,11 +226,13 @@ def _make_resume_checkpoint(
     run_config: dict[str, Any],
     device: torch.device,
     warm_start_from: Optional[Path] = None,
+    ptr_optimizer: Optional[Any] = None,
 ) -> dict[str, Any]:
     return {
         "model_state_dict": _export_standard_state_dict(model),
         "model_config": model_config,
         "optimizer_state_dict": optimizer.state_dict(),
+        "ptr_optimizer_state_dict": ptr_optimizer.state_dict() if ptr_optimizer is not None else None,
         "stage": "junkie_v4_chat_sft",
         "completed_step": int(completed_step),
         "best_val": float(best_val),
@@ -311,8 +314,14 @@ def _resume_run_config(args: argparse.Namespace, device: torch.device) -> dict[s
         "disable_nvme_sync_in_train",
         "train_episodic_cross_attn",
         "jev_loss_weight",
+        "jev_lambda_sphere",
+        "jev_loop_foresight_weight",
+        "jev_cross_view_weight",
         "memory_infonce_weight",
         "distractor_hardening",
+        "pointer_copy_aux_weight",
+        "pointer_copy_gate_weight",
+        "pointer_copy_lr_mult",
         "seed",
     )
     config = {
@@ -370,6 +379,7 @@ def _restore_resume_state(
     expected_run_config: dict[str, Any],
     expected_model_config: dict[str, Any],
     device: torch.device,
+    ptr_optimizer: Optional[Any] = None,
 ) -> tuple[int, float, int, list[dict[str, float]], Path]:
     required = (
         "optimizer_state_dict",
@@ -399,6 +409,8 @@ def _restore_resume_state(
     if completed_step < 0 or best_step < 0 or best_step > completed_step:
         raise ValueError("Resume checkpoint has invalid completed/best step metadata")
     optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+    if ptr_optimizer is not None and checkpoint.get("ptr_optimizer_state_dict") is not None:
+        ptr_optimizer.load_state_dict(checkpoint["ptr_optimizer_state_dict"])
     _restore_rng_state(checkpoint["rng_state"], device)
     return (
         completed_step,
@@ -561,6 +573,42 @@ def main() -> dict[str, Any]:
         type=float,
         default=0.05,
         help="Auxiliary JEV latent predictor loss weight during SFT (0 disables JEV supervision)",
+    )
+    parser.add_argument(
+        "--jev_lambda_sphere",
+        type=float,
+        default=0.0,
+        help="Hyperspherical sliced dispersion loss weight inside JEVObjective (0 disables)",
+    )
+    parser.add_argument(
+        "--jev_loop_foresight_weight",
+        type=float,
+        default=0.0,
+        help="Loop-foresight JEV weight aligning early loop 1 predictions to final converged latent (0 disables)",
+    )
+    parser.add_argument(
+        "--jev_cross_view_weight",
+        type=float,
+        default=0.0,
+        help="Good-view prompt-response cross-view JEV alignment weight during SFT (0 disables)",
+    )
+    parser.add_argument(
+        "--pointer_copy_aux_weight",
+        type=float,
+        default=0.0,
+        help="Direct pointer-attention NLL supervision weight on causally copyable tokens (0 disables)",
+    )
+    parser.add_argument(
+        "--pointer_copy_gate_weight",
+        type=float,
+        default=0.0,
+        help="2-gram exact-span copy-gate BCE supervision weight on PointerCopyHead (0 disables)",
+    )
+    parser.add_argument(
+        "--pointer_copy_lr_mult",
+        type=float,
+        default=10.0,
+        help="Learning rate multiplier for dedicated FP32 AdamW optimizer on PointerCopyHead",
     )
     parser.add_argument(
         "--memory_infonce_weight",
@@ -731,17 +779,23 @@ def main() -> dict[str, Any]:
         engram_mem.suffix_memory = None
         print("[ChatSFT] Disabled NVMe semantic/suffix CPU-sync during training backward passes (WDDM guard)", flush=True)
 
-    param_roles: dict[str, str] = {}
+    model.config.jev_lambda_sphere = float(args.jev_lambda_sphere)
+    if hasattr(model, "jev_objective"):
+        model.jev_objective.lambda_sphere = float(args.jev_lambda_sphere)
+    model.config.jev_loop_foresight_weight = float(args.jev_loop_foresight_weight)
+    model.config.pointer_copy_aux_weight = float(args.pointer_copy_aux_weight)
+    model.config.pointer_copy_gate_weight = float(args.pointer_copy_gate_weight)
+
+    ptr_head = None
+    ptr_optimizer: Optional[torch.optim.Optimizer] = None
     if bool(args.enable_pointer_copy) or getattr(model, "pointer_copy_head", None) is not None:
         ptr_head = model.enable_pointer_copy(copy_dim=int(args.pointer_copy_dim))
         ptr_head.to(device=device, dtype=torch.float32)
         for p in ptr_head.parameters():
-            p.requires_grad_(True)
-        for n, _ in ptr_head.named_parameters():
-            param_roles[f"pointer_copy_head.{n}"] = "base"
+            p.requires_grad_(False)
         print(
             f"[ChatSFT] Enabled PointerCopyHead (copy_dim={model.config.pointer_copy_dim}, "
-            f"dtype={ptr_head.gate_proj.bias.dtype})",
+            f"dtype={ptr_head.gate_proj.bias.dtype}, lr_mult={float(args.pointer_copy_lr_mult):.1f}x)",
             flush=True,
         )
 
@@ -758,7 +812,6 @@ def main() -> dict[str, Any]:
             max_plastic_experts=int(args.max_trainable_plastic_experts),
             freeze_embeddings=bool(args.freeze_embeddings),
         )
-    trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = CentroidSteerOptimizer(
         model,
         lr=float(args.lr),
@@ -769,8 +822,16 @@ def main() -> dict[str, Any]:
         surprise_orth_blend=True,
         transport_drift_clip=1.0,
         use_8bit_base=bool(args.use_8bit_base),
-        param_roles=(param_roles or None),
     )
+    if ptr_head is not None:
+        for p in ptr_head.parameters():
+            p.requires_grad_(True)
+        ptr_optimizer = torch.optim.AdamW(
+            list(ptr_head.parameters()),
+            lr=float(args.lr) * float(args.pointer_copy_lr_mult),
+            weight_decay=0.0,
+        )
+    trainable = [p for p in model.parameters() if p.requires_grad]
     print(
         f"[ChatSFT] CentroidSteerOptimizer groups: expert_subspace={len(optimizer.layer_groups)} "
         f"muon={len(optimizer.muon_params)} base_8bit={len(optimizer.non_expert_params)} rank={args.centroid_rank}",
@@ -812,6 +873,7 @@ def main() -> dict[str, Any]:
             expected_run_config=run_config,
             expected_model_config=dict(model.config.__dict__),
             device=device,
+            ptr_optimizer=ptr_optimizer,
         )
         start_step = completed_step + 1
         if not best_checkpoint_path.is_file():
@@ -842,8 +904,12 @@ def main() -> dict[str, Any]:
         optimizer.param_groups[0]["lr"] = cur_lr
         if hasattr(optimizer, "set_lr"):
             optimizer.set_lr(cur_lr)
+        if ptr_optimizer is not None:
+            ptr_optimizer.param_groups[0]["lr"] = cur_lr * float(args.pointer_copy_lr_mult)
         model.train()
         optimizer.zero_grad()
+        if ptr_optimizer is not None:
+            ptr_optimizer.zero_grad()
         step_loss = 0.0
         for _acc in range(max(1, int(args.grad_accum))):
             r_pick = random.random()
@@ -880,7 +946,11 @@ def main() -> dict[str, Any]:
                     ep_lat, ep_msk = build_distractor_hardened_episodic_batch(ep_lat, ep_msk, mode=ob_mode)
             with ctx_fn():
                 want_jev_loss = float(args.jev_loss_weight) > 0.0
-                want_jev = want_jev_loss or (float(args.memory_infonce_weight) > 0.0 and pos_ep_lat is not None)
+                want_jev = (
+                    want_jev_loss
+                    or float(args.jev_cross_view_weight) > 0.0
+                    or (float(args.memory_infonce_weight) > 0.0 and pos_ep_lat is not None)
+                )
                 out = model(
                     x,
                     targets=y,
@@ -907,6 +977,23 @@ def main() -> dict[str, Any]:
                 if want_jev_loss and getattr(out, "jev_loss", None) is not None:
                     loss = loss + float(args.jev_loss_weight) * out.jev_loss
                 if (
+                    float(args.jev_cross_view_weight) > 0.0
+                    and getattr(out, "jev_z_pred", None) is not None
+                    and getattr(out, "converged_hidden", None) is not None
+                    and hasattr(model, "jev_objective")
+                ):
+                    pad_id = int(getattr(tok, "pad_token_id", 0) or 0)
+                    cv_loss = compute_prompt_response_cross_view_jev(
+                        model.jev_objective,
+                        out.jev_z_pred,
+                        out.converged_hidden,
+                        y,
+                        input_ids=x,
+                        pad_token_id=pad_id,
+                        ignore_index=-100,
+                    )
+                    loss = loss + float(args.jev_cross_view_weight) * cv_loss
+                if (
                     float(args.memory_infonce_weight) > 0.0
                     and pos_ep_lat is not None
                     and getattr(out, "jev_z_pred", None) is not None
@@ -922,6 +1009,8 @@ def main() -> dict[str, Any]:
 
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
         optimizer.step()
+        if ptr_optimizer is not None:
+            ptr_optimizer.step()
 
         if step == 1 or step == start_step or step % 10 == 0 or step % int(args.eval_every) == 0 or step == int(args.steps):
             val_loss = None
@@ -989,6 +1078,7 @@ def main() -> dict[str, Any]:
             )
             ptr_str = (
                 f" ptr_b={float(model.pointer_copy_head.gate_proj.bias.item()):+.2f}"
+                f" ptr_s={float(model.pointer_copy_head.surprise_gate_scale.item()):+.2f}"
                 if getattr(model, "pointer_copy_head", None) is not None
                 else ""
             )
@@ -1007,6 +1097,7 @@ def main() -> dict[str, Any]:
                 run_config=run_config,
                 device=device,
                 warm_start_from=warm_start_from,
+                ptr_optimizer=ptr_optimizer,
             )
             _save_resume_checkpoint(latest, out_dir / "junkie_v4_chat_latest.pt")
 
