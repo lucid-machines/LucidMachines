@@ -898,6 +898,23 @@ def paired_t_stat(xs: list[float], ys: list[float]) -> dict[str, Any]:
     }
 
 
+def extended_boundary_grids(report: dict[str, Any]) -> dict[str, list[float]]:
+    """Retest boundary winners on the original grid plus two outward steps."""
+    grids = {}
+    for name, flagged in report["grid_boundary_warnings"].items():
+        if not flagged:
+            continue
+        grid = sorted({float(row["lr"]) for row in report["lr_sweep"][name]})
+        winner = float(report["best_lrs"][name])
+        if winner == grid[-1]:
+            grids[name] = grid + [winner * 1.5, winner * 2.0]
+        elif winner == grid[0]:
+            grids[name] = [winner * 0.5, winner / 1.5] + grid
+        else:
+            raise ValueError(f"Inconsistent grid boundary for {name}")
+    return grids
+
+
 def run_optimizer_lr_sweep(
     *,
     scale: str = "tiny",

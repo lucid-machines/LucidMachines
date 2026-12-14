@@ -15,11 +15,24 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 from benchmark_optimizer_lr_sweep import (  # noqa: E402
     AdafactorOptimizer,
     LionOptimizer,
+    extended_boundary_grids,
     run_optimizer_lr_sweep,
 )
 
 
 class TestOptimizerLRSweep(unittest.TestCase):
+    def test_boundary_extension_preserves_original_trials(self):
+        rows = [{"lr": lr} for lr in (1e-4, 1e-3, 2e-3)]
+        grids = extended_boundary_grids({
+            "grid_boundary_warnings": {"adamw": True, "lion": True, "interior": False},
+            "lr_sweep": {"adamw": rows, "lion": rows},
+            "best_lrs": {"adamw": 2e-3, "lion": 1e-4},
+        })
+        self.assertEqual(grids["adamw"], [1e-4, 1e-3, 2e-3, 3e-3, 4e-3])
+        self.assertEqual(grids["lion"], [5e-5, 1e-4 / 1.5, 1e-4, 1e-3, 2e-3])
+        self.assertNotIn("interior", grids)
+        self.assertEqual(len(rows), 3)
+
     def test_diverged_run_does_not_count_unprocessed_tokens(self):
         from unittest.mock import patch
         import benchmark_optimizer_lr_sweep as sweep
