@@ -24,8 +24,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import hashlib
 import json
 import math
+import os
 import random
 import statistics
 import sys
@@ -898,6 +900,19 @@ def paired_t_stat(xs: list[float], ys: list[float]) -> dict[str, Any]:
     }
 
 
+def atomic_json(path: Path, value: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def extended_boundary_grids(report: dict[str, Any]) -> dict[str, list[float]]:
     """Retest boundary winners on the original grid plus two outward steps."""
     grids = {}
@@ -931,12 +946,16 @@ def run_optimizer_lr_sweep(
     shard_dirs: str = "",
     allow_synthetic_fallback: bool = True,
     device: torch.device = torch.device("cpu"),
+    progress_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Run fair per-optimizer LR grid search followed by multi-seed evaluation on disjoint val splits."""
     grids = dict(DEFAULT_LR_GRIDS)
     if lr_grids:
         grids.update(lr_grids)
 
+    # Synthetic fallback uses torch.randint, not the sampler's Python RNG.
+    if allow_synthetic_fallback:
+        torch.manual_seed(int(seeds[0]))
     sweep_sampler = _DomainBalancedShardSampler(
         shard_dirs,
         seq_len=int(seq_len),
@@ -997,6 +1016,36 @@ def run_optimizer_lr_sweep(
         "paired_vs_centroid_steer": {},
     }
 
+    trials = {}
+    if progress_path is not None:
+        # Hash the actual CPU batches so changed shards cannot mix results.
+        digest = hashlib.sha256()
+        for batches in (sweep_batches, sweep_val_batches, eval_val_batches, *eval_batches_by_seed.values()):
+            for x, y in batches:
+                for tensor in (x, y):
+                    digest.update(tensor.contiguous().numpy().tobytes())
+        config = dict(report, grids=grids, vocab_size=vocab_size, batches=digest.hexdigest(), version=1)
+        signature = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+        if progress_path.exists():
+            saved = json.loads(progress_path.read_text(encoding="utf-8"))
+            if saved["signature"] != signature:
+                raise ValueError(f"Incompatible sweep settings or data; choose another output: {progress_path}")
+            trials = saved["trials"]
+            print(f"[OptSweep] Restored {len(trials)} completed trials", flush=True)
+
+    def trial(phase, name, **kwargs):
+        if progress_path is None:
+            return _train_single_run(name, **kwargs)
+        key = f"{phase}/{name}/{kwargs['lr']}/{kwargs['seed']}"
+        if key not in trials:
+            result = _train_single_run(name, **kwargs)
+            if result is None:
+                return None
+            trials[key] = result
+            atomic_json(progress_path, {"signature": signature, "trials": trials})
+            print(f"[OptSweep] Saved trial {len(trials)}: {key} ({result['elapsed_s']}s)", flush=True)
+        return trials[key]
+
     # Stage A: Independent LR grid sweep per optimizer on sweep_val_batches
     for opt_name in optimizers:
         grid = sorted(float(x) for x in grids.get(opt_name, [1e-4, 3e-4, 1e-3]))
@@ -1004,7 +1053,7 @@ def run_optimizer_lr_sweep(
         best_lr: Optional[float] = None
         best_val = float("inf")
         for lr in grid:
-            row = _train_single_run(
+            row = trial("sweep",
                 opt_name,
                 scale=scale,
                 vocab_size=vocab_size,
@@ -1045,7 +1094,7 @@ def run_optimizer_lr_sweep(
     for opt_name, best_lr in report["best_lrs"].items():
         seed_runs: list[dict[str, Any]] = []
         for s in seeds:
-            run = _train_single_run(
+            run = trial("eval",
                 opt_name,
                 scale=scale,
                 vocab_size=vocab_size,
@@ -1131,6 +1180,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--allow_synthetic_fallback", action="store_true")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--output_json", type=Path, default=Path("benchmarks/optimizer_lr_sweep_results.json"))
+    parser.add_argument("--resume_trials", action="store_true", help="Save and reuse completed trials beside the report")
     args = parser.parse_args()
 
     device = (
@@ -1148,7 +1198,9 @@ def main() -> dict[str, Any]:
     opt_list = [x.strip() for x in args.optimizers.split(",") if x.strip()]
     seed_list = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
 
+    progress = args.output_json.with_suffix(".progress.json") if args.resume_trials else None
     res = run_optimizer_lr_sweep(
+        progress_path=progress,
         scale=args.scale,
         optimizers=opt_list,
         sweep_steps=int(args.sweep_steps),
@@ -1163,8 +1215,7 @@ def main() -> dict[str, Any]:
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         device=device,
     )
-    args.output_json.parent.mkdir(parents=True, exist_ok=True)
-    args.output_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
+    atomic_json(args.output_json, res)
     print(f"Saved LR-swept optimizer benchmark -> {args.output_json}", flush=True)
     return res
 

@@ -21,6 +21,28 @@ from benchmark_optimizer_lr_sweep import (  # noqa: E402
 
 
 class TestOptimizerLRSweep(unittest.TestCase):
+    def test_resume_after_interruption(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        import benchmark_optimizer_lr_sweep as sweep
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trial.progress.json"
+            args = dict(optimizers=["adamw"], seeds=[42], sweep_steps=1, eval_steps=1,
+                        seq_len=16, vocab_size=128, lr_grids={"adamw": [0.001]}, progress_path=path)
+            row = dict(final_val_loss=1.5, diverged=False, tokens_trained=32, elapsed_s=1)
+            with patch.object(sweep, "_train_single_run", side_effect=[row, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_optimizer_lr_sweep(**args)
+            with patch.object(sweep, "_train_single_run", wraps=sweep._train_single_run) as run:
+                result = run_optimizer_lr_sweep(**args)
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(result["lr_sweep"]["adamw"][0]["final_val_loss"], 1.5)
+                self.assertEqual(result, run_optimizer_lr_sweep(**args))
+                self.assertEqual(run.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "Incompatible"):
+                    run_optimizer_lr_sweep(**dict(args, seeds=[43]))
+
     def test_boundary_extension_preserves_original_trials(self):
         rows = [{"lr": lr} for lr in (1e-4, 1e-3, 2e-3)]
         grids = extended_boundary_grids({

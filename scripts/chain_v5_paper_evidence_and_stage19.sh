@@ -18,7 +18,22 @@ STATUS_JSON="${RUN_ROOT}/status.json"
 INIT_CKPT="checkpoints/junkie_v5_usable_rlvr/junkie_v4_best.pt"
 mkdir -p "$RUN_ROOT" benchmarks
 
-exec 9>"$RUN_ROOT/.paper_evidence.lock"
+exec 9>>"$RUN_ROOT/.paper_evidence.lock"
+if [[ "${1:-}" == "--status" ]]; then
+    live=1
+    if flock -n 9; then live=0; fi
+    python3 - "$STATUS_JSON" "$live" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+status = json.loads(path.read_text()) if path.exists() else {"state": "not_started"}
+status["lock_held"] = sys.argv[2] == "1"
+if not status["lock_held"] and status["state"] == "running":
+    status["state"] = "interrupted"
+print(json.dumps(status))
+PY
+    exit 0
+fi
 flock -n 9 || { echo "Paper evidence & Stage 19 pipeline is already running." >&2; exit 1; }
 
 CURRENT_STAGE="init"
@@ -55,6 +70,7 @@ on_err() {
     exit "$rc"
 }
 trap 'on_err $LINENO' ERR
+trap 'write_status "$CURRENT_STAGE" interrupted "Received termination signal"; exit 130' INT TERM HUP
 
 # 1. Fixed Evaluator Baseline + MoE Health + Held-Out BPB on pre-Stage-19 2.35B Checkpoint
 CURRENT_STAGE="step1_fixed_eval_and_moe_health"
@@ -116,7 +132,7 @@ if [ ! -f "$STEP3A_JSON" ]; then
         --shard_dirs "data/junkie_v2_shards/junkie_stage1:1.0" \
         --tokenizer_path triune_tokenizer.json \
         --device cuda \
-        --output_json "$STEP3A_JSON" 2>&1 | tee -a "$LOG_FILE"
+        --resume_trials --output_json "$STEP3A_JSON" 2>&1 | tee -a "$LOG_FILE"
 fi
 
 # 3b. Paper 1 Fair LR-Swept Memory-Matched Optimizer Benchmark (Pure BF16 + Identical Stochastic Rounding)
@@ -138,14 +154,21 @@ if [ ! -f "$STEP3B_JSON" ]; then
         --shard_dirs "data/junkie_v2_shards/junkie_stage1:1.0" \
         --tokenizer_path triune_tokenizer.json \
         --device cuda \
-        --output_json "$STEP3B_JSON" 2>&1 | tee -a "$LOG_FILE"
+        --resume_trials --output_json "$STEP3B_JSON" 2>&1 | tee -a "$LOG_FILE"
 fi
 
 # 4. Launch Stage 19 Ignition on Full 2.35B Junkie v5
 CURRENT_STAGE="step4_stage19_ignition"
 log "Step 4/4: Rolling into Stage 19 Ignition (Full 2.35B Junkie v5)"
 write_status "$CURRENT_STAGE" "running" "Running scripts/chain_v5_stage19_ignition.sh on full 2.35B Junkie v5"
-bash scripts/chain_v5_stage19_ignition.sh 2>&1 | tee -a "$LOG_FILE"
+if [[ ! -f "$RUN_ROOT/stage19.finished" ]]; then
+    bash scripts/chain_v5_stage19_ignition.sh 2>&1 | tee -a "$LOG_FILE"
+    touch "$RUN_ROOT/stage19.finished"
+fi
+
+CURRENT_STAGE="optimizer_boundary_followup"
+write_status "$CURRENT_STAGE" "running" "Checking learning-rate boundary winners"
+PAPER_LOCK_FD=9 python3 -u scripts/extend_paper_lr_sweep.py 2>&1 | tee -a "$LOG_FILE"
 
 write_status "complete" "done" "All Paper 1/2 evidence benchmarks + Stage 19 Ignition completed cleanly"
 log "Paper evidence + Stage 19 pipeline COMPLETED cleanly."
