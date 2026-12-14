@@ -359,9 +359,11 @@ def run_matched_ablation(
         "models": {},
     }
 
-    for name, model in models.items():
+    # Module.to mutates in place. Drop the dictionary reference so completed
+    # baselines and their gradients don't inflate later models' peak VRAM.
+    for name in list(models):
         torch.manual_seed(seed)
-        model = model.to(device)
+        model = models.pop(name).to(device)
         active_params = _count_active_params(model)
         total_params = _count_total_params(model)
         fpt = flops_per_tok[name]
@@ -532,7 +534,7 @@ def run_component_ablation(
             "tok_per_s": round(float(out["tokens_trained"]) / elapsed_s, 1),
             "elapsed_s": round(float(elapsed_s), 3),
         }
-        del opt, mtp_head, model
+        del loss, params, opt, mtp_head, model
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return out

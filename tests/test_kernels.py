@@ -263,6 +263,35 @@ class TestKernelSuite(unittest.TestCase):
                     torch.testing.assert_close(decay_tri.grad, decay_ref.grad, atol=1e-4, rtol=1e-3)
                     torch.testing.assert_close(init_tri.grad, init_ref.grad, atol=5e-5, rtol=1e-4)
 
+    def test_high_decay_gla_backward_avoids_pairwise_saved_tensors(self):
+        from lucid_machines.kernels.fast_gla import fast_chunk_gla
+
+        torch.manual_seed(17)
+        q, k, v = [torch.randn(1, 128, 2, 8, requires_grad=True) for _ in range(3)]
+        g = torch.full_like(q, -3.0, requires_grad=True)
+        state = torch.randn(1, 2, 8, 8, requires_grad=True)
+        inputs = (q, k, v, g, state)
+        saved = []
+
+        def pack(tensor):
+            saved.append(tensor.shape)
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            out, final = fast_chunk_gla(*inputs, chunk_size=64)
+            grads = torch.autograd.grad(out.sum() + final.sum(), inputs)
+        self.assertFalse(any(len(shape) == 6 for shape in saved))
+        ref = []
+        cur = state
+        for t in range(q.size(1)):
+            cur = cur * g[:, t].exp().unsqueeze(-1) + k[:, t].unsqueeze(-1) * v[:, t].unsqueeze(-2)
+            ref.append((q[:, t].unsqueeze(-2) @ cur).squeeze(-2))
+        expected = torch.stack(ref, dim=1)
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(final, cur)
+        for actual, target in zip(grads, torch.autograd.grad(expected.sum() + cur.sum(), inputs)):
+            torch.testing.assert_close(actual, target, atol=2e-5, rtol=2e-5)
+
     def test_fast_chunk_gla_gradient_parity_and_lengths(self):
         """Assert fast_chunk_gla matches token-by-token recurrence across divisible and non-divisible lengths on CPU and CUDA."""
         from lucid_machines.kernels.fast_gla import fast_chunk_gla

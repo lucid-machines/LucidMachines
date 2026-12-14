@@ -586,6 +586,13 @@ def _run_gla_chunks(
         chunk_span = g_cumsum[:, :, :, :1, :] - g_cumsum[:, :, :, -1:, :]
         use_factored_intra = (not is_capturing) and (dtype != torch.float64) and bool((chunk_span.max() < span_limit).item())
 
+    # A single high-decay channel can force every chunk down the pairwise
+    # path. Autograd keeps [B,H,C,C,D] intermediates from *every* chunk
+    # until backward. Retry smaller exact blocks before materializing them.
+    if (not use_factored_intra and not is_capturing and dtype != torch.float64
+            and C > 2 and C % 2 == 0 and torch.is_grad_enabled()):
+        return _run_gla_chunks(q, k, v, g, state, C // 2)
+
     if use_factored_intra:
         g_f = g_cumsum.float()
         g_mid = 0.5 * (g_f[:, :, :, :1, :] + g_f[:, :, :, -1:, :])
