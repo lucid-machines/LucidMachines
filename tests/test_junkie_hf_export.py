@@ -202,6 +202,53 @@ class TestJunkieV2HFExport(unittest.TestCase):
             self.assertTrue(out_path2.is_file())
             self.assertFalse(out_path2.with_suffix(".safetensors.tmp").exists())
 
+    def test_pointer_copy_surprise_gate_scale_hf_export_parity(self) -> None:
+        ref_model = self._build_tiny_model(use_fp4=False)
+        ptr = ref_model.enable_pointer_copy(copy_dim=16)
+        with torch.no_grad():
+            ptr.gate_proj.bias.fill_(-0.5)
+            ptr.surprise_gate_scale.fill_(0.75)
+        ref_model = ref_model.float().eval()
+
+        input_ids = torch.tensor([[5, 19, 42, 7, 88, 12, 63, 91]], dtype=torch.long)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "hf_ptr_bundle"
+            export_junkie_v2_to_huggingface(ref_model, out_dir, dtype="float32")
+            hf_model = AutoModelForCausalLM.from_pretrained(str(out_dir), trust_remote_code=True).float().eval()
+
+            hf_ptr = getattr(hf_model.model, "pointer_copy_head", None)
+            self.assertIsNotNone(hf_ptr)
+            assert hf_ptr is not None
+            self.assertAlmostEqual(float(hf_ptr.surprise_gate_scale.item()), 0.75, places=6)
+            self.assertAlmostEqual(float(hf_ptr.gate_proj.bias.item()), -0.5, places=6)
+
+            with torch.no_grad():
+                ref_logits = ref_model(
+                    input_ids,
+                    num_loops=3,
+                    return_dict=True,
+                    update_stats=False,
+                    skip_halt_metrics=True,
+                ).logits
+                hf_prefill = hf_model(input_ids=input_ids, use_cache=True)
+                max_prefill_diff = float((ref_logits - hf_prefill.logits).abs().max().item())
+                self.assertLess(max_prefill_diff, 1e-4)
+
+                hidden_states, _ = hf_model.model(input_ids=input_ids, use_cache=False)
+                base_logits = hf_model.lm_head(hidden_states)
+                out_no_surp, _, _ = hf_ptr(base_logits, hidden_states, input_ids, jev_surprise=0.0)
+                out_hi_surp, _, _ = hf_ptr(base_logits, hidden_states, input_ids, jev_surprise=1.0)
+                self.assertGreater(float((out_hi_surp - out_no_surp).abs().max().item()), 1e-4)
+
+                past = None
+                step_logits = []
+                for pos in range(input_ids.size(1)):
+                    st = hf_model(input_ids=input_ids[:, pos : pos + 1], past_key_values=past, use_cache=True)
+                    past = st.past_key_values
+                    step_logits.append(st.logits)
+                stitched = torch.cat(step_logits, dim=1)
+                self.assertLess(float((hf_prefill.logits - stitched).abs().max().item()), 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

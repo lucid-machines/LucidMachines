@@ -635,6 +635,7 @@ class _JunkieV2PointerCopyHead(nn.Module):
         self.q_proj = nn.Linear(hidden_dim, self.copy_dim, bias=False)
         self.k_proj = nn.Linear(hidden_dim, self.copy_dim, bias=False)
         self.gate_proj = nn.Linear(hidden_dim, 1, bias=True)
+        self.surprise_gate_scale = nn.Parameter(torch.zeros(()))
 
     def forward(
         self,
@@ -644,6 +645,7 @@ class _JunkieV2PointerCopyHead(nn.Module):
         *,
         past_copy_k: Optional[torch.Tensor] = None,
         past_copy_ids: Optional[torch.Tensor] = None,
+        jev_surprise: Optional[torch.Tensor | float] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         h_proj = h_norm.to(dtype=self.q_proj.weight.dtype)
         q = self.q_proj(h_proj)
@@ -664,7 +666,18 @@ class _JunkieV2PointerCopyHead(nn.Module):
             col_idx = torch.arange(s_len, device=h_norm.device).unsqueeze(0)
             scores = scores.masked_fill((col_idx > (past_len + row_idx)).unsqueeze(0), float("-inf"))
         attn_w = F.softmax(scores, dim=-1)
-        p_copy = torch.sigmoid(self.gate_proj(h_proj).float())
+        gate_logit = self.gate_proj(h_proj).float()
+        if jev_surprise is not None:
+            if isinstance(jev_surprise, torch.Tensor):
+                surp_t = jev_surprise.to(device=gate_logit.device, dtype=torch.float32)
+                if surp_t.ndim == 1 and int(surp_t.size(0)) == int(gate_logit.size(0)):
+                    surp_t = surp_t.unsqueeze(-1).unsqueeze(-1)
+                elif surp_t.ndim == 2:
+                    surp_t = surp_t.unsqueeze(-1)
+            else:
+                surp_t = torch.tensor(float(jev_surprise), device=gate_logit.device, dtype=torch.float32)
+            gate_logit = gate_logit + self.surprise_gate_scale.float() * surp_t.clamp(0.0, 2.0)
+        p_copy = torch.sigmoid(gate_logit)
         p_gen = F.softmax(logits.float(), dim=-1)
         vocab_size = int(logits.size(-1))
         valid_ctx = (ids_all >= 0) & (ids_all < vocab_size)
@@ -1092,7 +1105,7 @@ def _infer_config_from_state_dict(
     head_dim = int(cfg.get("head_dim", hidden_dim // max(1, num_heads)))
     cfg["num_heads"] = num_heads
     cfg["head_dim"] = head_dim
-    has_swiglu = any(".gate_proj." in k for k in raw_state)
+    has_swiglu = any(".ffn." in k and ".gate_proj." in k for k in raw_state)
     if has_swiglu:
         cfg["use_swiglu"] = True
     exp_w = None

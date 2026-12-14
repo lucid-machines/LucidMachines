@@ -105,6 +105,11 @@ def main() -> dict[str, Any]:
     parser.add_argument("--centroid_rank", type=int, default=64)
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--grad_ckpt_mode", type=str, choices=["none", "moe", "half", "full"], default="full")
+    parser.add_argument("--jev_lambda_sphere", type=float, default=0.0, help="Hyperspherical sliced dispersion weight in JEVObjective")
+    parser.add_argument("--jev_loop_foresight_weight", type=float, default=0.0, help="Loop-foresight JEV weight (Loop 1 -> final loop)")
+    parser.add_argument("--pointer_copy_aux_weight", type=float, default=0.0, help="Auxiliary causal pointer-attention loss weight during RFT")
+    parser.add_argument("--pointer_copy_gate_weight", type=float, default=0.0, help="2-gram exact-span copy-gate supervision weight during RFT")
+    parser.add_argument("--freeze_pointer_copy", action="store_true", help="Freeze PointerCopyHead during RLVR instead of keeping it FP32 trainable")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -182,6 +187,12 @@ def main() -> dict[str, Any]:
             str(args.grad_ckpt_mode).lower() != "none",
             mode=str(args.grad_ckpt_mode),
         )
+    model.config.jev_lambda_sphere = float(args.jev_lambda_sphere)
+    if hasattr(model, "jev_objective"):
+        model.jev_objective.lambda_sphere = float(args.jev_lambda_sphere)
+    model.config.jev_loop_foresight_weight = float(args.jev_loop_foresight_weight)
+    model.config.pointer_copy_aux_weight = float(args.pointer_copy_aux_weight)
+    model.config.pointer_copy_gate_weight = float(args.pointer_copy_gate_weight)
 
     tok = load_tokenizer(args.tokenizer_path)
     engram_mem = (
@@ -204,6 +215,15 @@ def main() -> dict[str, Any]:
         max_plastic_experts=int(args.max_trainable_plastic_experts),
         freeze_embeddings=bool(args.freeze_embeddings),
     )
+    param_roles: dict[str, str] = {}
+    ptr_head = getattr(model, "pointer_copy_head", None)
+    if ptr_head is not None:
+        ptr_head.to(device=device, dtype=torch.float32)
+        ptr_trainable = not bool(args.freeze_pointer_copy)
+        for name, param in ptr_head.named_parameters():
+            param.requires_grad_(ptr_trainable)
+            if ptr_trainable:
+                param_roles[f"pointer_copy_head.{name}"] = "base"
     optimizer = CentroidSteerOptimizer(
         model,
         lr=float(args.lr),
@@ -214,6 +234,7 @@ def main() -> dict[str, Any]:
         surprise_orth_blend=True,
         transport_drift_clip=1.0,
         use_8bit_base=bool(args.use_8bit_base),
+        param_roles=(param_roles or None),
     )
     print(
         f"[Junkie v4 RLVR] CentroidSteerOptimizer groups: expert_subspace={len(optimizer.layer_groups)} "

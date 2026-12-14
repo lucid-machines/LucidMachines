@@ -435,6 +435,9 @@ def main() -> None:
         default="half",
         help="Gradient checkpointing mode during Stage 9 healing",
     )
+    parser.add_argument("--jev_loss_weight", type=float, default=0.05, help="Auxiliary JEV latent loss weight during CPT")
+    parser.add_argument("--jev_lambda_sphere", type=float, default=0.0, help="Hyperspherical sliced dispersion weight in JEVObjective")
+    parser.add_argument("--jev_loop_foresight_weight", type=float, default=0.0, help="Loop-foresight JEV weight (Loop 1 -> final loop)")
     parser.add_argument("--layer_streaming", action="store_true")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the training forward module")
     parser.add_argument("--disable_nvme_sync_in_train", action=argparse.BooleanOptionalAction, default=True)
@@ -520,6 +523,10 @@ def main() -> None:
             model.enable_gradient_checkpointing(False)
         else:
             model.enable_gradient_checkpointing(True, mode=args.grad_ckpt_mode)
+    model.config.jev_lambda_sphere = float(args.jev_lambda_sphere)
+    if hasattr(model, "jev_objective"):
+        model.jev_objective.lambda_sphere = float(args.jev_lambda_sphere)
+    model.config.jev_loop_foresight_weight = float(args.jev_loop_foresight_weight)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_tot = sum(p.numel() for p in model.parameters())
     print(
@@ -694,6 +701,7 @@ def main() -> None:
             t_loops = loop_rng.choice(loop_choices)
             want_loop_aux = (t_loops > 2 and float(args.loop_aux_weight) > 0.0)
             want_la = (lookahead_proj is not None and float(args.lookahead_weight) > 0.0 and tgt.size(1) > 2)
+            want_jev = float(args.jev_loss_weight) > 0.0
             with amp_ctx():
                 out = fwd_model(
                     inp,
@@ -701,7 +709,7 @@ def main() -> None:
                     adaptive_halt=False,
                     return_dict=True,
                     update_stats=True,
-                    compute_jev_loss=True,
+                    compute_jev_loss=want_jev,
                     collect_loop_hiddens=want_loop_aux,
                     targets=tgt,
                     use_chunked_ce=True,
@@ -713,7 +721,9 @@ def main() -> None:
                     return_coda_hidden=want_la,
                     skip_halt_metrics=(dense_core and engram_mem is None),
                 )
-                micro_loss = out.lm_loss + (0.05 * out.jev_loss if out.jev_loss is not None else 0.0)
+                micro_loss = out.lm_loss + (
+                    float(args.jev_loss_weight) * out.jev_loss if (want_jev and out.jev_loss is not None) else 0.0
+                )
                 if want_loop_aux and len(out.loop_hiddens) >= 2:
                     h_mid_norm = model._run_coda_norm(out.loop_hiddens[1], update_stats=False)
                     aux_loss = chunked_cross_entropy_from_hidden(
