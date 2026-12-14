@@ -483,15 +483,17 @@ def build_selective_token_targets(
     ref_nll: torch.Tensor | None = None,
     *,
     keep_ratio: float = 0.55,
-    mode: str = "loop_gain",
+    mode: str = "hybrid_loop_loss",
     ignore_index: int = -100,
 ) -> torch.Tensor:
-    """Mask low-information filler tokens to ignore_index (Lucid Rho-style selective token loss).
+    """Mask low-information filler tokens to ignore_index (Lucid selective-token loss).
 
     Modes:
-    - ``loop_gain`` (default with shallow Loop-1/prelude ``ref_nll``): prioritizes informative non-outlier
-      tokens where deeper recurrent loops actively reduced uncertainty (``ref_nll - deep_nll > 0``).
-    - ``rho_excess`` (with stronger reference/EMA ``ref_nll``): scores by ``deep_nll - ref_nll``.
+    - ``hybrid_loop_loss`` (default): scale-invariant z-score blend ``0.5 * z(d_capped) + 0.5 * z(loop_gain)``
+      with 95th-pct outlier cap so BOTH loop-improvable tokens AND high-loss learnable tokens (even where
+      Loop 1 and Loop T both currently struggle) are retained.
+    - ``loop_gain``: additive ``d_capped + 0.5 * max(0, ref_nll - deep_nll)``.
+    - ``rho_excess`` (with external reference/EMA ``ref_nll``): scores by ``deep_nll - ref_nll``.
     - ``top_loss`` (no ``ref_nll``): selects top-``keep_ratio`` informative tokens with 95th-pct outlier cap.
     """
     kr = float(keep_ratio)
@@ -515,7 +517,13 @@ def build_selective_token_targets(
         # Cap top-5% extreme unlearnable noise outliers so garbage/UUID tokens don't dominate
         cap = torch.quantile(d_val, 0.95) if n_valid >= 20 else d_val.max()
         d_capped = torch.minimum(d_val, cap)
-        if ref_nll is not None and mode == "loop_gain":
+        if ref_nll is not None and mode == "hybrid_loop_loss":
+            r_val = ref_nll.detach().float().reshape(-1)[valid_idx]
+            gain = (r_val - d_val).clamp_min(0.0)
+            z_loss = (d_capped - d_capped.mean()) / d_capped.std(unbiased=False).clamp_min(1e-6)
+            z_gain = (gain - gain.mean()) / gain.std(unbiased=False).clamp_min(1e-6)
+            scores = 0.5 * z_loss + 0.5 * z_gain
+        elif ref_nll is not None and mode == "loop_gain":
             r_val = ref_nll.detach().float().reshape(-1)[valid_idx]
             gain = (r_val - d_val).clamp_min(0.0)
             scores = d_capped + 0.5 * gain
@@ -529,27 +537,30 @@ def build_selective_token_targets(
     return masked.reshape(targets.shape)
 
 
-def selective_chunked_cross_entropy_from_hidden(
+def selective_chunked_cross_entropy_with_metrics(
     hidden_states: torch.Tensor,
     lm_head: nn.Linear | torch.Tensor,
     targets: torch.Tensor,
     *,
     shallow_hidden: torch.Tensor | None = None,
     keep_ratio: float = 0.55,
-    mode: str = "loop_gain",
+    mode: str = "hybrid_loop_loss",
     chunk_size: int = 1024,
     ignore_index: int = -100,
-) -> tuple[torch.Tensor, float]:
-    """Compute Lucid Selective-Token chunked CE loss and return (loss, active_token_fraction)."""
+) -> tuple[torch.Tensor, float, float]:
+    """Compute Lucid Selective-Token chunked CE and return (selected_loss, kept_frac, full_token_nll)."""
     if float(keep_ratio) >= 0.999:
         loss = chunked_cross_entropy_from_hidden(
             hidden_states, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
         )
-        return loss, 1.0
+        return loss, 1.0, float(loss.detach().item())
 
     deep_nll = compute_per_token_nll_from_hidden(
         hidden_states, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index
     )
+    valid_mask = targets != int(ignore_index)
+    n_tot = int(valid_mask.sum().item())
+    full_token_nll = float(deep_nll[valid_mask].mean().item()) if n_tot > 0 else 0.0
     ref_nll = (
         compute_per_token_nll_from_hidden(
             shallow_hidden, lm_head, targets, chunk_size=chunk_size, ignore_index=ignore_index
@@ -565,10 +576,34 @@ def selective_chunked_cross_entropy_from_hidden(
         mode=mode,
         ignore_index=ignore_index,
     )
-    n_tot = int((targets != int(ignore_index)).sum().item())
     n_kept = int((sel_targets != int(ignore_index)).sum().item())
     kept_frac = float(n_kept) / float(max(1, n_tot))
     loss = chunked_cross_entropy_from_hidden(
         hidden_states, lm_head, sel_targets, chunk_size=chunk_size, ignore_index=ignore_index, force_chunked=True
+    )
+    return loss, kept_frac, full_token_nll
+
+
+def selective_chunked_cross_entropy_from_hidden(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Linear | torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    shallow_hidden: torch.Tensor | None = None,
+    keep_ratio: float = 0.55,
+    mode: str = "hybrid_loop_loss",
+    chunk_size: int = 1024,
+    ignore_index: int = -100,
+) -> tuple[torch.Tensor, float]:
+    """Compute Lucid Selective-Token chunked CE loss and return (loss, active_token_fraction)."""
+    loss, kept_frac, _ = selective_chunked_cross_entropy_with_metrics(
+        hidden_states,
+        lm_head,
+        targets,
+        shallow_hidden=shallow_hidden,
+        keep_ratio=keep_ratio,
+        mode=mode,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
     )
     return loss, kept_frac

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -14,9 +16,12 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from benchmark_dense_vs_junkie import (  # noqa: E402
     build_matched_models,
+    estimate_training_flops_per_token,
     paired_mcnemar_test,
+    run_component_ablation,
     run_matched_ablation,
 )
+from decontaminate_rag_index import decontaminate_jsonl  # noqa: E402
 from eval_downstream import (  # noqa: E402
     _compute_choice_norm_score,
     collect_moe_health_stats,
@@ -116,11 +121,66 @@ class TestEvalRigorAndDenseBaseline(unittest.TestCase):
             seed=17,
         )
         self.assertEqual(res["tokens_trained"], 2 * 2 * 32)
+        f_dense = estimate_training_flops_per_token(models["dense_sdpa"], num_loops=2)
+        f_junkie = estimate_training_flops_per_token(models["junkie_looped"], num_loops=2)
+        self.assertGreater(f_junkie, f_dense)
         for name in ("dense_sdpa", "dense_gla", "junkie_looped"):
             m_res = res["models"][name]
             self.assertGreater(m_res["active_params"], 0)
+            self.assertGreater(m_res["total_params"], 0)
+            self.assertGreater(m_res["estimated_flops_per_token"], 0.0)
             self.assertGreater(m_res["final_val_loss"], 0.0)
             self.assertGreater(m_res["heldout_bpb"]["bpb"], 0.0)
+            self.assertGreater(m_res["equal_flops_heldout_bpb"]["bpb"], 0.0)
+        self.assertGreaterEqual(
+            res["models"]["dense_sdpa"]["equal_flops_steps"],
+            res["models"]["junkie_looped"]["equal_flops_steps"],
+        )
+
+    def test_component_ablation_and_rag_decontamination(self) -> None:
+        comp = run_component_ablation(
+            scale="tiny",
+            steps=2,
+            batch_size=2,
+            seq_len=32,
+            lr=3.0e-4,
+            vocab_size=256,
+            tokenizer=_ByteTokenizer(),
+            allow_synthetic_fallback=True,
+            device=torch.device("cpu"),
+            seed=23,
+        )
+        self.assertEqual(
+            set(comp["variants"].keys()),
+            {"base_ce", "plus_jev", "plus_mtp2", "plus_selective_hybrid", "all_combined"},
+        )
+        for v_res in comp["variants"].values():
+            self.assertGreater(v_res["heldout_bpb"]["bpb"], 0.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_p = Path(tmp) / "rag_raw.jsonl"
+            out_p = Path(tmp) / "rag_clean.jsonl"
+            docs = [
+                {"text": "Water boils at one hundred degrees Celsius at standard atmospheric pressure near sea level."},
+                {
+                    "text": (
+                        "This leaked passage contains the exact thirteen word benchmark sentence from the test split right here."
+                    )
+                },
+                {"text": "Random prefix before which planet is closest to the sun and trailing text."},
+            ]
+            in_p.write_text("\n".join(json.dumps(d) for d in docs) + "\n", encoding="utf-8")
+            eval_texts = [
+                "contains the exact thirteen word benchmark sentence from the test split right here",
+                "Which planet is closest to the sun?",
+            ]
+            rep = decontaminate_jsonl(in_p, out_p, eval_texts, ngram_n=13)
+            self.assertEqual(rep["total_docs"], 3)
+            self.assertEqual(rep["removed_docs"], 2)
+            self.assertEqual(rep["kept_docs"], 1)
+            kept_rows = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(kept_rows), 1)
+            self.assertIn("Water boils", kept_rows[0]["text"])
 
 
 if __name__ == "__main__":

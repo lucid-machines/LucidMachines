@@ -36,7 +36,7 @@ from lucid_machines.inference import build_junkie_v2_from_checkpoint  # noqa: E4
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.kernels.fast_cross_entropy import (  # noqa: E402
     chunked_cross_entropy_from_hidden,
-    selective_chunked_cross_entropy_from_hidden,
+    selective_chunked_cross_entropy_with_metrics,
 )
 from lucid_machines.model.engram_memory import HashEngramMemory  # noqa: E402
 from lucid_machines.model.fp4 import convert_to_nvfp4  # noqa: E402
@@ -445,7 +445,14 @@ def main() -> None:
     parser.add_argument("--expert_qlora_rank", type=int, default=0, help="Attach batched rank-r QLoRA across ALL routed experts (0 disables)")
     parser.add_argument("--expert_qlora_alpha", type=float, default=16.0, help="Scaling alpha for batched all-expert QLoRA")
     parser.add_argument("--selective_token_keep_ratio", type=float, default=1.0, help="Fraction of highest-learnability tokens to train on (<1.0 enables Lucid Selective-Token Loss)")
-    parser.add_argument("--mtp_horizons", type=int, default=1, help="Multi-Token Prediction horizons K (e.g. 4 predicts t+1..t+4; 1 disables)")
+    parser.add_argument(
+        "--selective_token_mode",
+        type=str,
+        choices=["hybrid_loop_loss", "loop_gain", "top_loss", "rho_excess"],
+        default="hybrid_loop_loss",
+        help="Scoring mode for Lucid Selective-Token Loss",
+    )
+    parser.add_argument("--mtp_horizons", type=int, default=1, help="Multi-Token Prediction horizons K (e.g. 2 predicts t+1..t+2; 1 disables)")
     parser.add_argument("--mtp_weight", type=float, default=0.20, help="Loss weight for K-step chunked MultiTokenPredictionHead")
     parser.add_argument("--layer_streaming", action="store_true")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on the training forward module")
@@ -571,6 +578,13 @@ def main() -> None:
         print(
             f"[Expert QLoRA] Attached rank={args.expert_qlora_rank} adapters across all routed experts "
             f"({n_qlora / 1e6:.2f}M trainable params, dtype={load_dtype})",
+            flush=True,
+        )
+        n_train_post = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_tot_post = sum(p.numel() for p in model.parameters())
+        print(
+            f"[Junkie v2.1 Params (Post-QLoRA)] trainable={n_train_post / 1e6:.2f}M / total={n_tot_post / 1e6:.2f}M "
+            f"({100.0 * n_train_post / max(1, n_tot_post):.2f}% trainable)",
             flush=True,
         )
     if args.train_memory_gate:
@@ -733,6 +747,8 @@ def main() -> None:
         if mtp_opt is not None:
             mtp_opt.zero_grad(set_to_none=True)
         step_loss_sum = 0.0
+        step_full_nll_sum = 0.0
+        step_kept_frac_sum = 0.0
         for _ in range(max(1, args.grad_accum)):
             if tokenizer is not None and float(args.sft_ratio) > 0.0 and sft_rng.random() < float(args.sft_ratio):
                 inp, tgt = _sample_sft_batch(
@@ -773,18 +789,23 @@ def main() -> None:
                     elif out.prelude_hidden is not None:
                         with torch.no_grad():
                             shallow_h = model.final_norm(out.prelude_hidden)
-                    primary_lm, _ = selective_chunked_cross_entropy_from_hidden(
+                    sel_mode = str(args.selective_token_mode) if shallow_h is not None else "top_loss"
+                    primary_lm, kept_frac, full_nll = selective_chunked_cross_entropy_with_metrics(
                         out.coda_hidden,
                         model.final_head,
                         tgt,
                         shallow_hidden=shallow_h,
                         keep_ratio=float(args.selective_token_keep_ratio),
-                        mode=("loop_gain" if shallow_h is not None else "top_loss"),
+                        mode=sel_mode,
                         chunk_size=1024,
                         ignore_index=-100,
                     )
                 else:
                     primary_lm = out.lm_loss
+                    kept_frac = 1.0
+                    full_nll = float(out.lm_loss.detach().item())
+                step_full_nll_sum += float(full_nll)
+                step_kept_frac_sum += float(kept_frac)
                 micro_loss = primary_lm + (
                     float(args.jev_loss_weight) * out.jev_loss if (want_jev and out.jev_loss is not None) else 0.0
                 )
@@ -820,6 +841,8 @@ def main() -> None:
             del out, micro_loss, scaled, inp, tgt
 
         avg_loss = step_loss_sum / float(max(1, args.grad_accum))
+        avg_full_nll = step_full_nll_sum / float(max(1, args.grad_accum))
+        avg_kept_frac = step_kept_frac_sum / float(max(1, args.grad_accum))
         if math.isfinite(avg_loss):
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
@@ -862,6 +885,8 @@ def main() -> None:
             rec = {
                 "step": step,
                 "loss": round(avg_loss, 4),
+                "full_token_nll": round(avg_full_nll, 4),
+                "kept_token_frac": round(avg_kept_frac, 4),
                 "best_loss": round(best_loss, 4),
                 "val_loss": (round(val_l, 4) if val_l is not None else None),
                 "val_l2": (round(val_l2, 4) if val_l2 is not None else None),
@@ -877,8 +902,9 @@ def main() -> None:
             heal_log.append(rec)
             vram_str = f" vram={vram_mb:.0f}MB" if device.type == "cuda" else ""
             gate_str = f" mem_gate={gate_scale:+.4f}" if gate_scale is not None else ""
+            sel_str = f" full_nll={avg_full_nll:.4f} keep={avg_kept_frac:.2f}" if avg_kept_frac < 0.999 else ""
             print(
-                f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f} best={best_loss:.4f} val={best_val_loss:.4f} "
+                f"[Heal {step}/{args.heal_steps}] loss={avg_loss:.4f}{sel_str} best={best_loss:.4f} val={best_val_loss:.4f} "
                 f"tok/s={tok_per_s:.0f} coda_alpha={cur_alpha:.3f}{gate_str} lr={cur_lr:.2e}{vram_str} dt={elapsed_s:.1f}s",
                 flush=True,
             )

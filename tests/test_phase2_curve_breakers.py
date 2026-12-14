@@ -24,7 +24,9 @@ from train_junkie_v4_chat_sft import _inject_retrieval_context_into_messages  # 
 
 from lucid_machines.kernels.fast_cross_entropy import (  # noqa: E402
     build_selective_token_targets,
+    chunked_cross_entropy_from_hidden,
     selective_chunked_cross_entropy_from_hidden,
+    selective_chunked_cross_entropy_with_metrics,
 )
 from lucid_machines.model.fp4 import convert_to_nvfp4  # noqa: E402
 from lucid_machines.model.junkie_v2 import JunkieV2Config, JunkieV2Transformer  # noqa: E402
@@ -154,6 +156,25 @@ class TestPhase2CurveBreakers(unittest.TestCase):
         self.assertIsNotNone(h.grad)
         self.assertIsNotNone(lm_head.weight.grad)
         self.assertTrue(bool(torch.isfinite(h.grad).all().item()))
+
+        # Hybrid mode retains BOTH high-loop-gain tokens AND hard learnable tokens (gain==0, high loss)
+        hard_deep = torch.full((2, 10), 0.1)
+        hard_deep[0, 2] = 4.0  # hard learnable token where Loop 1 and Loop T both struggle (gain=0)
+        hard_deep[1, 5] = 2.0  # loop-improvable token
+        hard_ref = hard_deep.clone()
+        hard_ref[1, 5] = 6.0  # strong loop gain
+        masked_hyb = build_selective_token_targets(targets, hard_deep, hard_ref, keep_ratio=0.3, mode="hybrid_loop_loss")
+        self.assertNotEqual(int(masked_hyb[0, 2].item()), -100)
+        self.assertNotEqual(int(masked_hyb[1, 5].item()), -100)
+
+        # Full-token NLL telemetry matches exact full-token CE within 1e-4
+        h2 = torch.randn(2, 10, 32, requires_grad=True)
+        exact_full = float(chunked_cross_entropy_from_hidden(h2, lm_head, targets, chunk_size=8).detach().item())
+        _, kept_hyb, full_nll = selective_chunked_cross_entropy_with_metrics(
+            h2, lm_head, targets, shallow_hidden=h_shallow, keep_ratio=0.5, mode="hybrid_loop_loss", chunk_size=8
+        )
+        self.assertAlmostEqual(kept_hyb, 10.0 / 19.0, places=4)
+        self.assertAlmostEqual(full_nll, exact_full, places=4)
 
     def test_multi_token_prediction_head_4_horizons_zero_init_and_grads(self) -> None:
         torch.manual_seed(29)
