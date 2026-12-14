@@ -1585,9 +1585,9 @@ class MoE_FFN(nn.Module):
             return out.reshape(B, T, D)
 
         nv_batch = (False, 0, False, False, False, False, False, False)
-        if not can_batch_swiglu and N_tok > 1:
+        if not can_batch_swiglu and N_tok >= 8:
             nv_batch = self._check_swiglu_nvfp4_batchable()
-        if nv_batch[0] and N_tok > 1:
+        if nv_batch[0] and N_tok >= 8:
             out, _, _, _ = self._run_swiglu_nvfp4_grouped(
                 flat_x,
                 top_idx,

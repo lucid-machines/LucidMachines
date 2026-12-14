@@ -1387,7 +1387,7 @@ class HashEngramMemory:
             if start > 0:
                 avg_vecs = avg_vecs[:, start:]
                 hit_mask = hit_mask[:, start:]
-            if current_hidden.is_cuda and torch.is_grad_enabled() and (
+            if current_hidden.is_cuda and (
                 not self._engram_vecs or getattr(self, "prefer_gpu_flat_in_train", True)
             ):
                 decompressed = torch.matmul(avg_vecs, self._gpu_basis.t()).to(dtype=current_hidden.dtype)

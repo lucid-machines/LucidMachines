@@ -6,7 +6,7 @@ cd "$REPO_ROOT"
 
 source /home/yasho4867/venvs/triune/bin/activate
 export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$(nproc)}"
 export TOKENIZERS_PARALLELISM=false
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export MALLOC_MMAP_THRESHOLD_="131072"

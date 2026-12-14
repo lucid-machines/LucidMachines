@@ -14,6 +14,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Optional
 
@@ -723,14 +724,20 @@ class ToolIntegratedReasoningEngine:
                 if tok == 3 or (eos_id is not None and tok == int(eos_id)):
                     active[g] = False
                     continue
-                g_txt = self.decode(gen_ids[g])
-                if self.max_tool_calls > 0 and ("</calc>" in g_txt or "</python>" in g_txt):
-                    needs_tir[g] = True
-                    active[g] = False
-                elif re.search(r"\\boxed\{[^{}]+\}\s*$", g_txt) or re.search(
-                    r"####\s*[-+]?\d+(?:\.\d+)?\s*\n", g_txt
-                ):
-                    active[g] = False
+                piece = self.decode([tok])
+                check_close = (
+                    (step_i >= 2 and (">" in piece or "}" in piece or "\n" in piece))
+                    or (step_i + 1 >= n_gen)
+                )
+                if check_close:
+                    g_txt = self.decode(gen_ids[g])
+                    if self.max_tool_calls > 0 and ("</calc>" in g_txt or "</python>" in g_txt):
+                        needs_tir[g] = True
+                        active[g] = False
+                    elif re.search(r"\\boxed\{[^{}]+\}\s*$", g_txt) or re.search(
+                        r"####\s*[-+]?\d+(?:\.\d+)?\s*\n", g_txt
+                    ):
+                        active[g] = False
 
             if not any(active) or step_i + 1 >= n_gen or len(win) + step_i + 1 >= max_seq:
                 break
@@ -743,14 +750,34 @@ class ToolIntegratedReasoningEngine:
                 use_cache=True,
             )
 
-        for g in range(G):
-            if not needs_tir[g]:
-                continue
-            call_info, _ = execute_closed_tool_tags(
-                self.decode(gen_ids[g]),
+        tir_branches = [g for g in range(G) if needs_tir[g]]
+        tir_calls: dict[int, Optional[dict[str, Any]]] = {}
+        if len(tir_branches) > 1:
+            workers = min(len(tir_branches), max(2, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                texts = [self.decode(gen_ids[g]) for g in tir_branches]
+                infos = list(
+                    pool.map(
+                        lambda txt: execute_closed_tool_tags(
+                            txt,
+                            sandbox_timeout=self.sandbox_timeout,
+                            already_handled_spans=set(),
+                        )[0],
+                        texts,
+                    )
+                )
+            tir_calls = dict(zip(tir_branches, infos))
+        elif len(tir_branches) == 1:
+            g_only = tir_branches[0]
+            call_only, _ = execute_closed_tool_tags(
+                self.decode(gen_ids[g_only]),
                 sandbox_timeout=self.sandbox_timeout,
                 already_handled_spans=set(),
             )
+            tir_calls[g_only] = call_only
+
+        for g in tir_branches:
+            call_info = tir_calls.get(g)
             if call_info is not None:
                 inj_str = (
                     f"\n<result>{call_info['result']}</result>\n"

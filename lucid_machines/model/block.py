@@ -130,6 +130,7 @@ class TransformerBlock(nn.Module):
         self.norm1 = RMSNorm(dim)
         self.norm2 = RMSNorm(dim)
         self.layer_idx = layer_idx
+        self._half_ckpt_skip = bool(layer_idx % 2 != 0)
         if layer_idx in exit_layers:
             self.exit_norm = RMSNorm(dim)
             self.exit_head = nn.Linear(dim, vocab_size)
@@ -160,7 +161,7 @@ class TransformerBlock(nn.Module):
         )
         ckpt_active = self._use_gradient_checkpointing and self.training and torch.is_grad_enabled() and not use_token_compaction
         ckpt_mode = getattr(self, "_grad_ckpt_mode", "full")
-        if ckpt_active and ckpt_mode == "half" and (self.layer_idx % 2 != 0):
+        if ckpt_active and ckpt_mode == "half" and self._half_ckpt_skip:
             ckpt_active = False
 
         ckpt_attn = ckpt_active and (ckpt_mode != "moe")

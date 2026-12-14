@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -328,14 +330,15 @@ class SelfBootstrappingRLVRTrainer:
             for name, ref_cpu in self._ref_cpu_state.items():
                 p = param_map.get(name)
                 if p is not None:
-                    cur_saved[name] = p.detach().clone()
+                    cur_saved[name] = p.detach().cpu().clone()
                     p.copy_(ref_cpu.to(device=p.device, dtype=p.dtype))
         try:
             yield
         finally:
             with torch.no_grad():
                 for name, orig_t in cur_saved.items():
-                    param_map[name].copy_(orig_t)
+                    p_cur = param_map[name]
+                    p_cur.copy_(orig_t.to(device=p_cur.device, dtype=p_cur.dtype))
 
     @torch.no_grad()
     def _sample_rollouts(self, prompt: str, prompt_ids: list[int]) -> tuple[list[list[int]], list[str]]:
@@ -486,9 +489,21 @@ class SelfBootstrappingRLVRTrainer:
         full_seqs = [prompt_ids + c_ids for c_ids in comp_ids_list]
 
         t0 = time.perf_counter()
+        if len(comp_texts) > 1:
+            workers = min(len(comp_texts), max(2, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                verified_results = list(
+                    pool.map(
+                        lambda c_str: verify_rollout(task, c_str, sandbox_timeout=self.sandbox_timeout),
+                        comp_texts,
+                    )
+                )
+        else:
+            verified_results = [
+                verify_rollout(task, c_str, sandbox_timeout=self.sandbox_timeout) for c_str in comp_texts
+            ]
         rewards: list[float] = []
-        for c_str in comp_texts:
-            r, _info = verify_rollout(task, c_str, sandbox_timeout=self.sandbox_timeout)
+        for c_str, (r, _info) in zip(comp_texts, verified_results):
             rewards.append(float(r))
             if r >= self.replay_threshold:
                 self.verified_traces.append((task.prompt, c_str))

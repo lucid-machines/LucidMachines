@@ -154,10 +154,11 @@ class JEVObjective(nn.Module):
 
         total_loss = l_sim + (self.lambda_stp * l_stp) + (self.lambda_cov * l_cov)
 
-        self.last_sim_loss = float(l_sim.detach().item())
-        self.last_stp_loss = float(l_stp.detach().item())
-        self.last_cov_loss = float(l_cov.detach().item())
-        self.last_total_loss = float(total_loss.detach().item())
+        if not (hasattr(torch, "compiler") and torch.compiler.is_compiling()):
+            self.last_sim_loss = float(l_sim.detach().item())
+            self.last_stp_loss = float(l_stp.detach().item())
+            self.last_cov_loss = float(l_cov.detach().item())
+            self.last_total_loss = float(total_loss.detach().item())
 
         if return_dict:
             return total_loss, {
