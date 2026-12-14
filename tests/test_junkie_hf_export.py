@@ -157,6 +157,51 @@ class TestJunkieV2HFExport(unittest.TestCase):
             for p in expected_files:
                 self.assertTrue(p.is_file(), f"Missing expected leaderboard kit file: {p}")
 
+    def test_save_safetensors_cpu_resolves_mnt_paths_and_saves_valid_file(self) -> None:
+        from unittest import mock
+
+        from safetensors.torch import load_file
+
+        from lucid_machines.export.junkie_hf_export import _save_safetensors_cpu
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            out_path = tmp_root / "model.safetensors"
+            tensors = {"w": torch.arange(6, dtype=torch.float32).reshape(2, 3)}
+            _save_safetensors_cpu(tensors, out_path)
+            self.assertTrue(out_path.is_file())
+            loaded = load_file(str(out_path))
+            self.assertTrue(torch.equal(loaded["w"], tensors["w"]))
+
+            # Verify /mnt/ staging via /tmp and cleanup on relative-resolved path
+            out_path2 = tmp_root / "model_mnt.safetensors"
+            staged_files: list[str] = []
+            orig_mkstemp = tempfile.mkstemp
+            orig_resolve = Path.resolve
+
+            def fake_mkstemp(**kwargs):
+                kwargs["dir"] = str(tmp_root)
+                fd, name = orig_mkstemp(**kwargs)
+                staged_files.append(name)
+                return fd, name
+
+            def fake_resolve(p: Path) -> Path:
+                if p == out_path2:
+                    return Path("/mnt/c/fake/hf/model_mnt.safetensors")
+                return orig_resolve(p)
+
+            with (
+                mock.patch("lucid_machines.export.junkie_hf_export.os.name", "posix"),
+                mock.patch("pathlib.Path.resolve", fake_resolve),
+                mock.patch("lucid_machines.export.junkie_hf_export.tempfile.mkstemp", side_effect=fake_mkstemp),
+            ):
+                _save_safetensors_cpu(tensors, out_path2)
+
+            self.assertEqual(len(staged_files), 1)
+            self.assertFalse(Path(staged_files[0]).exists())
+            self.assertTrue(out_path2.is_file())
+            self.assertFalse(out_path2.with_suffix(".safetensors.tmp").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

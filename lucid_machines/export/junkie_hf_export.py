@@ -13,7 +13,10 @@ and Model Card ``README.md`` with YAML ``model-index`` metadata) ready for:
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -941,14 +944,49 @@ class JunkieV2ForCausalLM(JunkieV2PreTrainedModel, GenerationMixin):
 
 def _save_safetensors_cpu(tensors: dict[str, torch.Tensor], output_path: Path) -> Path:
     """Save deduplicated CPU state dict to safetensors."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _write(target: Path) -> None:
+        try:
+            from safetensors.torch import save_file
+
+            save_file(tensors, str(target))
+        except ImportError:
+            from .exporter import _save_safetensors_fallback
+
+            _save_safetensors_fallback(tensors, target)
+
+    if not (os.name == "posix" and str(output_path.resolve()).startswith("/mnt/")):
+        _write(output_path)
+        return output_path
+
+    tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+    fd, local_tmp = tempfile.mkstemp(prefix="lucid_st_", suffix=".safetensors", dir="/tmp")
+    os.close(fd)
     try:
-        from safetensors.torch import save_file
-
-        save_file(tensors, str(output_path))
-    except ImportError:
-        from .exporter import _save_safetensors_fallback
-
-        _save_safetensors_fallback(tensors, output_path)
+        _write(Path(local_tmp))
+        for attempt in range(3):
+            try:
+                shutil.copyfile(local_tmp, tmp)
+                os.replace(tmp, output_path)
+                return output_path
+            except OSError:
+                if attempt >= 2:
+                    raise
+                time.sleep(1.0)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if os.path.exists(local_tmp):
+            try:
+                os.unlink(local_tmp)
+            except OSError:
+                pass
     return output_path
 
 

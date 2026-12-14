@@ -22,6 +22,7 @@ import random
 import shutil
 import signal
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -160,8 +161,40 @@ def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    is_wsl_mnt = os.name == "posix" and str(path.resolve()).startswith("/mnt/")
+    local_tmp: Optional[str] = None
+    try:
+        if is_wsl_mnt:
+            # Write via native Linux ext4 /tmp first to avoid 9P/OneDrive iostream errors on multi-GB zips
+            fd, local_tmp = tempfile.mkstemp(prefix="lucid_ckpt_", suffix=".pt", dir="/tmp")
+            os.close(fd)
+            torch.save(payload, local_tmp)
+        else:
+            torch.save(payload, tmp)
+
+        for attempt in range(3):
+            try:
+                if local_tmp is not None:
+                    shutil.copyfile(local_tmp, tmp)
+                os.replace(tmp, path)
+                return
+            except OSError:
+                if attempt >= 2:
+                    raise
+                time.sleep(1.0)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if local_tmp is not None and os.path.exists(local_tmp):
+            try:
+                os.unlink(local_tmp)
+            except OSError:
+                pass
 
 
 class DualLogger:

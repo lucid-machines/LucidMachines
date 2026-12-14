@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -52,22 +53,40 @@ def _atomic_write_json(obj: dict[str, Any], path: Path) -> None:
 def _atomic_torch_save(payload: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    if os.name == "posix" and str(path).startswith("/mnt/"):
-        # Write via native Linux ext4 /tmp first to avoid 9P/OneDrive iostream errors on multi-GB zips
-        fd, local_tmp = tempfile.mkstemp(prefix="lucid_ckpt_", suffix=".pt", dir="/tmp")
-        os.close(fd)
-        try:
+    is_wsl_mnt = os.name == "posix" and str(path.resolve()).startswith("/mnt/")
+    local_tmp: Optional[str] = None
+    try:
+        if is_wsl_mnt:
+            # Write via native Linux ext4 /tmp first to avoid 9P/OneDrive iostream errors on multi-GB zips
+            fd, local_tmp = tempfile.mkstemp(prefix="lucid_ckpt_", suffix=".pt", dir="/tmp")
+            os.close(fd)
             torch.save(payload, local_tmp)
-            shutil.copyfile(local_tmp, tmp)
-        finally:
-            if os.path.exists(local_tmp):
-                try:
-                    os.unlink(local_tmp)
-                except OSError:
-                    pass
-    else:
-        torch.save(payload, tmp)
-    os.replace(tmp, path)
+        else:
+            torch.save(payload, tmp)
+
+        for attempt in range(3):
+            try:
+                if local_tmp is not None:
+                    shutil.copyfile(local_tmp, tmp)
+                os.replace(tmp, path)
+                return
+            except OSError:
+                if attempt >= 2:
+                    raise
+                time.sleep(1.0)
+    except BaseException:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        if local_tmp is not None and os.path.exists(local_tmp):
+            try:
+                os.unlink(local_tmp)
+            except OSError:
+                pass
 
 
 def _pack_logic_experts_nvfp4(

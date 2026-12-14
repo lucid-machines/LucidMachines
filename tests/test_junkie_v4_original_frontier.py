@@ -584,6 +584,62 @@ class TestJunkieV4OriginalFrontier(unittest.TestCase):
         np.testing.assert_array_equal(suf_bat.topk_ids, suf_seq.topk_ids)
         np.testing.assert_array_equal(suf_bat.topk_counts, suf_seq.topk_counts)
 
+    def test_atomic_torch_save_resolves_relative_mnt_paths_and_cleans_tmp(self) -> None:
+        import sys
+        from unittest import mock
+
+        scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from evolve_junkie_v2 import _atomic_torch_save
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            target = tmp_root / "sub" / "ckpt.pt"
+            staged_files: list[str] = []
+            orig_mkstemp = tempfile.mkstemp
+
+            def fake_mkstemp(**kwargs):
+                kwargs["dir"] = str(tmp_root)
+                fd, name = orig_mkstemp(**kwargs)
+                staged_files.append(name)
+                return fd, name
+
+            orig_resolve = Path.resolve
+
+            def fake_resolve(p: Path) -> Path:
+                if p == target:
+                    return Path("/mnt/c/fake/checkpoints/ckpt.pt")
+                return orig_resolve(p)
+
+            with (
+                mock.patch("evolve_junkie_v2.os.name", "posix"),
+                mock.patch("pathlib.Path.resolve", fake_resolve),
+                mock.patch("evolve_junkie_v2.tempfile.mkstemp", side_effect=fake_mkstemp),
+            ):
+                _atomic_torch_save({"x": torch.tensor([1, 2, 3])}, target)
+
+            self.assertEqual(len(staged_files), 1)
+            self.assertFalse(Path(staged_files[0]).exists())
+            self.assertTrue(target.is_file())
+            self.assertFalse(target.with_suffix(".pt.tmp").exists())
+            loaded = torch.load(target, map_location="cpu", weights_only=True)
+            self.assertEqual(loaded["x"].tolist(), [1, 2, 3])
+
+            # Verify partial .tmp is removed if copy/replace fails on /mnt/
+            with (
+                mock.patch("evolve_junkie_v2.os.name", "posix"),
+                mock.patch("pathlib.Path.resolve", fake_resolve),
+                mock.patch("evolve_junkie_v2.tempfile.mkstemp", side_effect=fake_mkstemp),
+                mock.patch("evolve_junkie_v2.os.replace", side_effect=OSError("locked")),
+                mock.patch("evolve_junkie_v2.time.sleep"),
+            ):
+                with self.assertRaises(OSError):
+                    _atomic_torch_save({"x": torch.tensor([4, 5])}, target)
+
+            self.assertFalse(target.with_suffix(".pt.tmp").exists())
+            self.assertFalse(Path(staged_files[-1]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

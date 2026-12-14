@@ -6,8 +6,11 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import random
+import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -304,8 +307,32 @@ def main() -> dict[str, Any]:
         "steps": int(args.steps),
         "verified_traces": int(summary["verified_traces"]),
     }
-    _atomic_torch_save(final_payload, out_dir / "junkie_v4_final.pt")
-    _atomic_torch_save(final_payload, out_dir / "junkie_v4_best.pt")
+    best_path = out_dir / "junkie_v4_best.pt"
+    final_path = out_dir / "junkie_v4_final.pt"
+    _atomic_torch_save(final_payload, best_path)
+    if final_path.exists() or final_path.is_symlink():
+        final_path.unlink(missing_ok=True)
+    try:
+        os.link(best_path, final_path)
+    except OSError:
+        final_tmp = final_path.with_suffix(final_path.suffix + ".tmp")
+        try:
+            for attempt in range(3):
+                try:
+                    shutil.copyfile(best_path, final_tmp)
+                    os.replace(final_tmp, final_path)
+                    break
+                except OSError:
+                    if attempt >= 2:
+                        raise
+                    time.sleep(1.0)
+        except BaseException:
+            if final_tmp.exists():
+                try:
+                    final_tmp.unlink()
+                except OSError:
+                    pass
+            raise
     latest = out_dir / "junkie_v4_rlvr_latest.pt"
     if latest.is_file():
         latest.unlink(missing_ok=True)
