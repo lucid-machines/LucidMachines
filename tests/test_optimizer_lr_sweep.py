@@ -12,7 +12,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
-from benchmark_optimizer_lr_sweep import run_optimizer_lr_sweep  # noqa: E402
+from benchmark_optimizer_lr_sweep import (  # noqa: E402
+    AdafactorOptimizer,
+    LionOptimizer,
+    run_optimizer_lr_sweep,
+)
 
 
 class TestOptimizerLRSweep(unittest.TestCase):
@@ -70,6 +74,54 @@ class TestOptimizerLRSweep(unittest.TestCase):
             self.assertEqual(res["paired_vs_centroid_steer"][base]["n_seeds"], 2)
             self.assertIn("ci95_low", res["paired_vs_centroid_steer"][base])
             self.assertIn("ci95_high", res["paired_vs_centroid_steer"][base])
+
+        # Partition audit dumped and exact (no attention matrices accidentally put in Tier 3)
+        pa = res["partition_audit"]
+        self.assertGreater(pa["tier1_muon_count"], 0)
+        self.assertGreater(pa["tier2_expert_count"], 0)
+        self.assertGreater(pa["tier3_base_count"], 0)
+        self.assertTrue(all(".experts." in n for n in pa["tier2_expert_names"]))
+        self.assertTrue(res["disjoint_val_splits"])
+
+        # BF16 stochastic rounding parity mode also runs cleanly across all optimizers
+        res_sr = run_optimizer_lr_sweep(
+            scale="tiny",
+            optimizers=("adamw", "muon_adamw", "lion", "adafactor", "centroid_steer"),
+            lr_grids=tiny_grids,
+            sweep_steps=1,
+            eval_steps=1,
+            seeds=(42,),
+            batch_size=2,
+            seq_len=16,
+            vocab_size=128,
+            rank=4,
+            weight_precision="bf16_sr",
+            allow_synthetic_fallback=True,
+            device=torch.device("cpu"),
+        )
+        for name in ("adamw", "muon_adamw", "lion", "adafactor", "centroid_steer"):
+            self.assertEqual(res_sr["multi_seed"][name]["memory"]["weight_bytes_per_param"], 2.0)
+
+    def test_baseline_fidelity_lion_and_adafactor(self) -> None:
+        # 1. Exact closed-form 1-step Lion equation check (Chen et al., 2023)
+        p = torch.nn.Parameter(torch.tensor([[1.0, -2.0], [0.5, 3.0]], dtype=torch.float32))
+        g = torch.tensor([[0.4, -0.2], [0.1, -0.5]], dtype=torch.float32)
+        p.grad = g.clone()
+        lr, wd = 0.01, 0.10
+        opt = LionOptimizer([p], lr=lr, betas=(0.9, 0.99), weight_decay=wd, use_bf16_sr=False)
+        expected = p.detach() * (1.0 - lr * wd) - lr * torch.sign(0.1 * g)
+        opt.step()
+        self.assertTrue(torch.allclose(p.detach(), expected, atol=1e-6))
+
+        # 2. Adafactor custom fallback produces finite descent step on 2D & 1D tensors
+        p2 = torch.nn.Parameter(torch.randn(8, 8))
+        p1 = torch.nn.Parameter(torch.randn(8))
+        p2.grad = torch.randn_like(p2)
+        p1.grad = torch.randn_like(p1)
+        a_opt = AdafactorOptimizer([p2, p1], lr=1e-2, weight_decay=0.01, use_bf16_sr=False)
+        a_opt.step()
+        self.assertTrue(bool(torch.isfinite(p2).all().item()))
+        self.assertTrue(bool(torch.isfinite(p1).all().item()))
 
 
 if __name__ == "__main__":

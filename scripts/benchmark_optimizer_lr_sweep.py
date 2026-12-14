@@ -47,6 +47,7 @@ from heal_and_grpo_junkie_v2_1 import _DomainBalancedShardSampler  # noqa: E402
 
 from lucid_machines.data import load_tokenizer  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
+from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_  # noqa: E402
 from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden  # noqa: E402
 from lucid_machines.model.transformer import TriuneTransformer  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
@@ -63,6 +64,87 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
 }
 
+# Recommended per-optimizer defaults (e.g., Lion requires ~10x higher decoupled WD than AdamW)
+DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
+    "adamw": {"weight_decay": 0.01, "betas": (0.9, 0.999), "eps": 1e-8},
+    "adamw_8bit": {"weight_decay": 0.01, "betas": (0.9, 0.999), "eps": 1e-8},
+    "muon_adamw": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
+    "lion": {"weight_decay": 0.10, "betas": (0.9, 0.99)},
+    "adafactor": {"weight_decay": 0.01, "decay_rate": -0.8, "clip_threshold": 1.0},
+    "galore_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 0.25},
+    "centroid_steer": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
+}
+
+
+def _apply_weight_update_(
+    p: torch.Tensor,
+    delta_w: torch.Tensor,
+    *,
+    beta_wd: float,
+    alpha_upd: float,
+    use_bf16_sr: bool,
+    sr_seed: int,
+) -> None:
+    """Apply identical weight update rounding (BF16 stochastic rounding vs FP32 exact) across all baselines."""
+    if use_bf16_sr and p.dtype == torch.bfloat16:
+        bf16_stochastic_round_update_(p, delta_w, beta_wd, alpha_upd, seed=sr_seed)
+        return
+    if beta_wd != 1.0:
+        p.mul_(beta_wd)
+    p.add_(delta_w.to(p.dtype), alpha=alpha_upd)
+
+
+class BF16SRAdamW(torch.optim.Optimizer):
+    """Exact decoupled AdamW using `fast_bf16_sr` when weights are pure BF16 (fair parity with CentroidSteer)."""
+
+    def __init__(
+        self,
+        params: Iterable[nn.Parameter],
+        lr: float = 3e-4,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        use_bf16_sr: bool = True,
+    ) -> None:
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay))
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
+
+    @torch.no_grad()
+    def step(self, closure=None):  # type: ignore[override]
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            b1, b2 = group["betas"]
+            eps = float(group["eps"])
+            wd = float(group["weight_decay"])
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.float()
+                state = self.state[p]
+                if "step" not in state:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(p)
+                    state["exp_avg_sq"] = torch.zeros_like(p)
+                state["step"] += 1
+                t = state["step"]
+                m = state["exp_avg"].float().mul_(b1).add_(grad, alpha=1.0 - b1)
+                v = state["exp_avg_sq"].float().mul_(b2).addcmul_(grad, grad, value=1.0 - b2)
+                state["exp_avg"].copy_(m.to(p.dtype))
+                state["exp_avg_sq"].copy_(v.to(p.dtype))
+                upd = (m / (1.0 - b1**t)) / ((v / (1.0 - b2**t)).sqrt().add_(eps))
+                self._sr_counter += 1
+                _apply_weight_update_(
+                    p,
+                    upd,
+                    beta_wd=(1.0 - lr * wd),
+                    alpha_upd=-lr,
+                    use_bf16_sr=self.use_bf16_sr,
+                    sr_seed=self._sr_counter,
+                )
+        return loss
+
 
 # ---------------------------------------------------------------------------
 # Reference Memory-Matched Optimizers (Lion, Adafactor, GaLore-r16)
@@ -77,9 +159,12 @@ class LionOptimizer(torch.optim.Optimizer):
         params: Iterable[nn.Parameter],
         lr: float = 1e-4,
         betas: tuple[float, float] = (0.9, 0.99),
-        weight_decay: float = 0.01,
+        weight_decay: float = 0.10,
+        use_bf16_sr: bool = False,
     ) -> None:
         super().__init__(params, dict(lr=lr, betas=betas, weight_decay=weight_decay))
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
 
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
@@ -91,16 +176,23 @@ class LionOptimizer(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                grad = p.grad
+                grad = p.grad.float()
                 state = self.state[p]
                 if "exp_avg" not in state:
                     state["exp_avg"] = torch.zeros_like(p)
-                exp_avg = state["exp_avg"]
-                if wd != 0.0:
-                    p.mul_(1.0 - lr * wd)
-                update = exp_avg.mul(beta1).add(grad, alpha=1.0 - beta1).sign_()
-                p.add_(update, alpha=-lr)
-                exp_avg.mul_(beta2).add_(grad, alpha=1.0 - beta2)
+                exp_avg_f = state["exp_avg"].float()
+                update = exp_avg_f.mul(beta1).add(grad, alpha=1.0 - beta1).sign_()
+                self._sr_counter += 1
+                _apply_weight_update_(
+                    p,
+                    update,
+                    beta_wd=(1.0 - lr * wd),
+                    alpha_upd=-lr,
+                    use_bf16_sr=self.use_bf16_sr,
+                    sr_seed=self._sr_counter,
+                )
+                exp_avg_f.mul_(beta2).add_(grad, alpha=1.0 - beta2)
+                state["exp_avg"].copy_(exp_avg_f.to(p.dtype))
         return loss
 
 
@@ -115,6 +207,7 @@ class AdafactorOptimizer(torch.optim.Optimizer):
         clip_threshold: float = 1.0,
         decay_rate: float = -0.8,
         weight_decay: float = 0.01,
+        use_bf16_sr: bool = False,
     ) -> None:
         super().__init__(
             params,
@@ -126,6 +219,8 @@ class AdafactorOptimizer(torch.optim.Optimizer):
                 weight_decay=weight_decay,
             ),
         )
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
 
     @staticmethod
     def _rms(t: torch.Tensor) -> torch.Tensor:
@@ -171,9 +266,15 @@ class AdafactorOptimizer(torch.optim.Optimizer):
                     u = grad * v_buf.rsqrt()
                 rms_u = float(self._rms(u).item())
                 u.div_(max(1.0, rms_u / max(1e-6, clip_thr)))
-                if wd != 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(u.to(p.dtype), alpha=-lr)
+                self._sr_counter += 1
+                _apply_weight_update_(
+                    p,
+                    u,
+                    beta_wd=(1.0 - lr * wd),
+                    alpha_upd=-lr,
+                    use_bf16_sr=self.use_bf16_sr,
+                    sr_seed=self._sr_counter,
+                )
         return loss
 
 
@@ -189,6 +290,7 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
         scale: float = 0.25,
         betas: tuple[float, float] = (0.9, 0.999),
         weight_decay: float = 0.01,
+        use_bf16_sr: bool = False,
     ) -> None:
         expert_2d: list[nn.Parameter] = []
         other: list[nn.Parameter] = []
@@ -209,6 +311,8 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
         self.rank = int(rank)
         self.update_proj_gap = max(1, int(update_proj_gap))
         self.scale = float(scale)
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
 
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
@@ -236,9 +340,16 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
                     v.mul_(b2).addcmul_(grad, grad, value=1.0 - b2)
                     bc1 = 1.0 - b1**step_t
                     bc2 = 1.0 - b2**step_t
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(((m / bc1) / ((v / bc2).sqrt().add_(1e-8))).to(p.dtype), alpha=-lr)
+                    upd_full = (m / bc1) / ((v / bc2).sqrt().add_(1e-8))
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd_full,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-lr,
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
                 else:
                     rows, cols = grad.shape
                     left_side = rows <= cols
@@ -258,33 +369,77 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
                     bc2 = 1.0 - b2**step_t
                     upd_low = (m / bc1) / ((v / bc2).sqrt().add_(1e-8))
                     upd = (proj @ upd_low) if left_side else (upd_low @ proj.t())
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(upd.to(p.dtype), alpha=-lr * self.scale)
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-lr * self.scale,
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
         return loss
 
 
-def partition_triune_params(model: nn.Module) -> dict[str, list[nn.Parameter]]:
-    """Mirror CentroidSteer's exact Tier-1 (Muon 2D), Tier-2 (routed experts), Tier-3 (base) split."""
+_TIER3_EXACT_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "embed",
+        "token_embed",
+        "wte",
+        "lm_head",
+        "final_head",
+        "reflex_head",
+        "limbic_head",
+        "router",
+        "gate",
+        "norm",
+        "final_norm",
+        "norm1",
+        "norm2",
+        "attn_norm",
+        "ffn_norm",
+    }
+)
+
+
+def partition_triune_params(model: nn.Module) -> dict[str, Any]:
+    """Mirror CentroidSteer's Tier-1 (Muon 2D), Tier-2 (routed experts), Tier-3 (base) split with name audit."""
     tier1_muon: list[nn.Parameter] = []
     tier2_experts: list[nn.Parameter] = []
     tier3_base: list[nn.Parameter] = []
+    tier1_names: list[str] = []
+    tier2_names: list[str] = []
+    tier3_names: list[str] = []
     seen: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        lname = name.lower()
+        segments = set(name.lower().split("."))
         if ".experts." in name:
             tier2_experts.append(p)
-        elif p.ndim == 2 and not any(k in lname for k in ("embed", "head", "router", "norm")):
+            tier2_names.append(name)
+        elif p.ndim == 2 and segments.isdisjoint(_TIER3_EXACT_SEGMENTS):
             tier1_muon.append(p)
+            tier1_names.append(name)
         else:
             tier3_base.append(p)
+            tier3_names.append(name)
     return {
         "tier1_muon": tier1_muon,
         "tier2_experts": tier2_experts,
         "tier3_base": tier3_base,
+        "audit": {
+            "tier1_muon_count": len(tier1_names),
+            "tier1_muon_params": sum(int(p.numel()) for p in tier1_muon),
+            "tier1_muon_names": tier1_names,
+            "tier2_expert_count": len(tier2_names),
+            "tier2_expert_params": sum(int(p.numel()) for p in tier2_experts),
+            "tier2_expert_names": tier2_names,
+            "tier3_base_count": len(tier3_names),
+            "tier3_base_params": sum(int(p.numel()) for p in tier3_base),
+            "tier3_base_names": tier3_names,
+        },
     }
 
 
@@ -292,7 +447,7 @@ class MuonAdamWBaseline:
     """Exact ablation baseline isolating Muon on Tier-1 from CentroidSteer on Tier-2 experts.
 
     Applies Muon to Tier-1 hidden 2D matrices (same partition & proportional LR scaling as
-    CentroidSteerOptimizer) and full-rank AdamW (or 8-bit AdamW) to Tier-2 experts + Tier-3 base.
+    CentroidSteerOptimizer) and full-rank AdamW (or BF16-SR AdamW / 8-bit AdamW) to Tier-2+3.
     """
 
     def __init__(
@@ -303,6 +458,7 @@ class MuonAdamWBaseline:
         muon_lr_ratio: float = 20.0,
         weight_decay: float = 0.01,
         use_8bit_base: bool = False,
+        use_bf16_sr: bool = False,
     ) -> None:
         parts = partition_triune_params(model)
         self.initial_lr = float(lr)
@@ -316,10 +472,10 @@ class MuonAdamWBaseline:
         bnb_cls = _get_bnb_adamw8bit() if use_8bit_base else None
         if bnb_cls is not None:
             self.base_optimizer: Optional[torch.optim.Optimizer] = bnb_cls(rest, lr=lr, weight_decay=weight_decay)
+        elif use_bf16_sr:
+            self.base_optimizer = BF16SRAdamW(rest, lr=lr, weight_decay=weight_decay, use_bf16_sr=True) if rest else None
         else:
-            self.base_optimizer = (
-                torch.optim.AdamW(rest, lr=lr, weight_decay=weight_decay) if rest else None
-            )
+            self.base_optimizer = torch.optim.AdamW(rest, lr=lr, weight_decay=weight_decay) if rest else None
 
     def set_lr(self, lr: float) -> None:
         scale = float(lr) / max(1e-12, self.initial_lr)
@@ -408,9 +564,15 @@ def measure_optimizer_state_bytes(
 
     if isinstance(opt, CentroidSteerOptimizer):
         if opt.base_optimizer is not None:
-            total_bytes += _accumulate_tensor_bytes(opt.base_optimizer.state, seen_total, state_dtypes)
+            for p, p_state in opt.base_optimizer.state.items():
+                total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
+                if id(p) in expert_param_ids:
+                    expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
         if opt.muon_optimizer is not None:
-            total_bytes += _accumulate_tensor_bytes(opt.muon_optimizer.state, seen_total, state_dtypes)
+            for p, p_state in opt.muon_optimizer.state.items():
+                total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
+                if id(p) in expert_param_ids:
+                    expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
         for g in opt.layer_groups:
             g_bufs = {
                 k: g.get(k)
@@ -510,35 +672,61 @@ def make_optimizer(
     *,
     lr: float,
     rank: int = 16,
+    weight_precision: str = "fp32_master",
     device: torch.device = torch.device("cpu"),
 ) -> Optional[Any]:
     name = str(opt_name).strip().lower()
+    use_bf16_sr = str(weight_precision).strip().lower() == "bf16_sr"
+    hp = DEFAULT_OPT_HYPERPARAMS.get(name, {})
+    wd = float(hp.get("weight_decay", 0.01))
+    params = [p for p in model.parameters() if p.requires_grad]
+
     if name == "adamw":
-        return torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        if use_bf16_sr:
+            return BF16SRAdamW(params, lr=lr, weight_decay=wd, use_bf16_sr=True)
+        return torch.optim.AdamW(params, lr=lr, weight_decay=wd)
     if name == "adamw_8bit":
         cls = _get_bnb_adamw8bit()
         if cls is None or device.type != "cuda":
             return None
-        return cls([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        return cls(params, lr=lr, weight_decay=wd)
     if name == "muon_adamw":
         return MuonAdamWBaseline(
             model,
             lr=lr,
-            muon_lr_ratio=20.0,
-            weight_decay=0.01,
+            muon_lr_ratio=float(hp.get("muon_lr_ratio", 20.0)),
+            weight_decay=wd,
             use_8bit_base=False,
+            use_bf16_sr=use_bf16_sr,
         )
     if name == "lion":
-        return LionOptimizer([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        return LionOptimizer(
+            params,
+            lr=lr,
+            betas=tuple(hp.get("betas", (0.9, 0.99))),
+            weight_decay=wd,
+            use_bf16_sr=use_bf16_sr,
+        )
     if name == "adafactor":
-        return AdafactorOptimizer([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+        if not use_bf16_sr and hasattr(torch.optim, "Adafactor"):
+            return torch.optim.Adafactor(params, lr=lr, weight_decay=wd)
+        return AdafactorOptimizer(params, lr=lr, weight_decay=wd, use_bf16_sr=use_bf16_sr)
     if name == "galore_r16":
-        return GaLoreExpertOptimizer(model, lr=lr, rank=rank, update_proj_gap=20, weight_decay=0.01)
+        return GaLoreExpertOptimizer(
+            model,
+            lr=lr,
+            rank=rank,
+            update_proj_gap=int(hp.get("update_proj_gap", 20)),
+            scale=float(hp.get("scale", 0.25)),
+            weight_decay=wd,
+            use_bf16_sr=use_bf16_sr,
+        )
     if name == "centroid_steer":
         return CentroidSteerOptimizer(
             model,
             lr=lr,
             rank=rank,
+            weight_decay=wd,
             use_muon=True,
             use_triangular_core=True,
             use_8bit_base=(device.type == "cuda"),
@@ -604,6 +792,7 @@ def _train_single_run(
     vocab_size: int,
     lr: float,
     rank: int,
+    weight_precision: str,
     train_batches: list[tuple[torch.Tensor, torch.Tensor]],
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
@@ -612,12 +801,12 @@ def _train_single_run(
     torch.manual_seed(seed)
     random.seed(seed)
     model = build_moe_workload(scale=scale, vocab_size=vocab_size)
-    if device.type == "cuda":
+    if str(weight_precision).strip().lower() == "bf16_sr":
         model = model.to(device=device, dtype=torch.bfloat16)
     else:
-        model = model.to(device=device)
+        model = model.to(device=device, dtype=torch.float32)
 
-    opt = make_optimizer(opt_name, model, lr=lr, rank=rank, device=device)
+    opt = make_optimizer(opt_name, model, lr=lr, rank=rank, weight_precision=weight_precision, device=device)
     if opt is None:
         del model
         return None
@@ -709,11 +898,12 @@ def run_optimizer_lr_sweep(
     seq_len: int = 64,
     vocab_size: int = 256,
     rank: int = 16,
+    weight_precision: str = "fp32_master",
     shard_dirs: str = "",
     allow_synthetic_fallback: bool = True,
     device: torch.device = torch.device("cpu"),
 ) -> dict[str, Any]:
-    """Run fair per-optimizer LR grid search followed by multi-seed evaluation with per-seed data order."""
+    """Run fair per-optimizer LR grid search followed by multi-seed evaluation on disjoint val splits."""
     grids = dict(DEFAULT_LR_GRIDS)
     if lr_grids:
         grids.update(lr_grids)
@@ -728,9 +918,15 @@ def run_optimizer_lr_sweep(
     sweep_batches = [
         sweep_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(sweep_steps)))
     ]
-    val_batches = sweep_sampler.sample_val_batches(4, int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 777)
+    # Disjoint validation sets for Stage A (LR selection) vs Stage B (final unbiased evaluation)
+    sweep_val_batches = sweep_sampler.sample_val_batches(
+        4, int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 777
+    )
+    eval_val_batches = sweep_sampler.sample_val_batches(
+        4, int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 99999
+    )
 
-    # Distinct data order per seed, identical across all optimizers on the same seed
+    # Distinct data order AND initial weights per seed, identical across optimizers on the same seed
     eval_batches_by_seed: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {}
     for s in seeds:
         s_sampler = _DomainBalancedShardSampler(
@@ -744,11 +940,21 @@ def run_optimizer_lr_sweep(
             s_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(eval_steps)))
         ]
 
+    # Audit exact parameter tier partition once on CPU
+    audit_model = build_moe_workload(scale=scale, vocab_size=vocab_size)
+    partition_audit = partition_triune_params(audit_model)["audit"]
+    del audit_model
+
     report: dict[str, Any] = {
         "scale": scale,
+        "weight_precision": str(weight_precision),
         "sweep_steps": int(sweep_steps),
         "eval_steps": int(eval_steps),
         "schedule": "linear_warmup_10pct_cosine_decay_10pct",
+        "grad_clip_norm": 1.0,
+        "disjoint_val_splits": True,
+        "hyperparams": {opt: DEFAULT_OPT_HYPERPARAMS.get(opt, {}) for opt in optimizers},
+        "partition_audit": partition_audit,
         "batch_size": int(batch_size),
         "seq_len": int(seq_len),
         "tokens_per_eval_run": int(eval_steps) * int(batch_size) * int(seq_len),
@@ -762,7 +968,7 @@ def run_optimizer_lr_sweep(
         "paired_vs_centroid_steer": {},
     }
 
-    # Stage A: Independent LR grid sweep per optimizer
+    # Stage A: Independent LR grid sweep per optimizer on sweep_val_batches
     for opt_name in optimizers:
         grid = sorted(float(x) for x in grids.get(opt_name, [1e-4, 3e-4, 1e-3]))
         sweep_rows: list[dict[str, Any]] = []
@@ -775,8 +981,9 @@ def run_optimizer_lr_sweep(
                 vocab_size=vocab_size,
                 lr=float(lr),
                 rank=rank,
+                weight_precision=weight_precision,
                 train_batches=sweep_batches,
-                val_batches=val_batches,
+                val_batches=sweep_val_batches,
                 device=device,
                 seed=int(seeds[0]),
             )
@@ -804,7 +1011,7 @@ def run_optimizer_lr_sweep(
                     flush=True,
                 )
 
-    # Stage B: Multi-seed evaluation at each optimizer's own winning LR (varying data order per seed)
+    # Stage B: Multi-seed evaluation on DISJOINT eval_val_batches (varying init weights + data order per seed)
     for opt_name, best_lr in report["best_lrs"].items():
         seed_runs: list[dict[str, Any]] = []
         for s in seeds:
@@ -814,8 +1021,9 @@ def run_optimizer_lr_sweep(
                 vocab_size=vocab_size,
                 lr=float(best_lr),
                 rank=rank,
+                weight_precision=weight_precision,
                 train_batches=eval_batches_by_seed[int(s)],
-                val_batches=val_batches,
+                val_batches=eval_val_batches,
                 device=device,
                 seed=int(s),
             )
@@ -869,6 +1077,13 @@ def main() -> dict[str, Any]:
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--rank", type=int, default=16)
+    parser.add_argument(
+        "--weight_precision",
+        type=str,
+        choices=["fp32_master", "bf16_sr"],
+        default="fp32_master",
+        help="Fair weight rounding mode: fp32_master (FP32 weights + BF16 autocast) or bf16_sr (pure BF16 + stochastic rounding for ALL optimizers)",
+    )
     parser.add_argument("--shard_dirs", type=str, default="data/junkie_v2_shards/junkie_stage1:1.0")
     parser.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
     parser.add_argument("--allow_synthetic_fallback", action="store_true")
@@ -901,6 +1116,7 @@ def main() -> dict[str, Any]:
         seq_len=int(args.seq_len),
         vocab_size=vocab_size,
         rank=int(args.rank),
+        weight_precision=str(args.weight_precision),
         shard_dirs=args.shard_dirs,
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         device=device,
