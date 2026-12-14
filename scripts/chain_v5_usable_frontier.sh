@@ -219,7 +219,7 @@ fi
 if [ ! -f "$RLVR_FINAL" ]; then
     RLVR_ARGS=(--checkpoint "$SFT_PICK")
     if [ -f "${RLVR_DIR}/junkie_v4_rlvr_latest.pt" ]; then
-        RLVR_ARGS=(--resume_from "${RLVR_DIR}/junkie_v4_rlvr_latest.pt")
+        RLVR_ARGS+=(--resume_from "${RLVR_DIR}/junkie_v4_rlvr_latest.pt")
     fi
     RLVR_STEPS="${RLVR_STEPS:-100}"
     log "Stage 18c: Running ${RLVR_STEPS}-step Full-2.35B Resident NVFP4 MoE RLVR Self-Learning -> ${RLVR_DIR}"
