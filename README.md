@@ -131,6 +131,18 @@ kcx --help
 # Launch Polysom Studio Desktop App (`polysom` / `lucid-machines studio` aliases also supported)
 kcx studio --port 8000
 
+# Use the running Polysom backend instead of loading a second model.
+kcx engine list dag
+kcx engine describe hardware/autotune
+kcx engine get dag/queue
+kcx engine chat "Hello" --max-tokens 32
+
+# Compile local text into a separate recurrent state for a Junkie checkpoint.
+# Use the same checkpoint and tokenizer for both commands. Reported loss is
+# measured on study examples after compression, not on held-out questions.
+kcx learn ./docs --checkpoint model.pt --out docs.cartridge --steps 50
+kcx infer "Continue the documentation:" --checkpoint model.pt --cartridge docs.cartridge
+
 # List saved conversations without loading a model
 kcx sessions
 kcx sessions "training" --limit 5

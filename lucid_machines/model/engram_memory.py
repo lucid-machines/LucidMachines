@@ -206,7 +206,7 @@ class DeltaNetMemoryCartridge:
 
     @classmethod
     def load(cls, path: str | Path) -> "DeltaNetMemoryCartridge":
-        raw = torch.load(Path(path), map_location="cpu", weights_only=False)
+        raw = torch.load(Path(path), map_location="cpu", weights_only=True)
         comp_loaded: dict[str, dict[str, Any]] = {}
         for k, factors in (raw.get("compressed_states") or {}).items():
             if not isinstance(factors, dict):

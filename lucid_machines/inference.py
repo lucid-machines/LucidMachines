@@ -964,7 +964,7 @@ def _confidence_margin(logits: torch.Tensor) -> float:
     return float((top2[0, 0] - top2[0, 1]).item())
 
 
-def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: int | None):
+def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: int | None, memory_cartridge=None):
     """Execute one generation step transparently across TriuneTransformer, JunkieV2Transformer, and HF CausalLM models."""
     if getattr(model, "_is_junkie_v2", False) or (
         hasattr(model, "loop_core") and hasattr(model, "halting_gate")
@@ -979,6 +979,7 @@ def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: 
             update_stats=False,
             past_key_values=cache,
             use_cache=True,
+            **({"memory_cartridge": memory_cartridge} if memory_cartridge is not None else {}),
         )
         return out.logits, out.past_key_values
 
@@ -1058,6 +1059,7 @@ def generate_response(
     on_text=None,
     return_info: bool = False,
     cache=None,
+    memory_cartridge=None,
 ) -> str | dict[str, object]:
     """Generate a response using Triune depth-routing or Hugging Face CausalLM execution."""
     if temperature < 0:
@@ -1068,6 +1070,14 @@ def generate_response(
         raise ValueError("repetition_penalty must be greater than zero")
     if max_new_tokens <= 0:
         raise ValueError("max_new_tokens must be positive")
+    if memory_cartridge is not None:
+        if cache is not None or not hasattr(model, "loop_core"):
+            raise ValueError("A memory cartridge requires a fresh Junkie generation")
+        for field in ("hidden_dim", "num_heads", "head_dim"):
+            if getattr(memory_cartridge, field) != getattr(model.config, field):
+                raise ValueError(f"Cartridge {field} does not match this checkpoint")
+        if not (memory_cartridge.states or memory_cartridge.compressed_states):
+            raise ValueError("Empty memory cartridge")
     import time
 
     if seed is not None:
@@ -1129,6 +1139,7 @@ def generate_response(
         cg_runner: _HFCUDAGraphDecodeRunner | None = None
         can_use_cg = (
             cache is None
+            and memory_cartridge is None
             and not hasattr(model, "init_cache")
             and not getattr(model, "_is_lucid", False)
             and not getattr(model, "_is_triune", False)
@@ -1169,7 +1180,7 @@ def generate_response(
             rem_ids = ids[:, last_start:]
             logits, cache = _forward_generation_step(model, rem_ids, cache, force_depth)
         else:
-            logits, cache = _forward_generation_step(model, ids, cache, force_depth)
+            logits, cache = _forward_generation_step(model, ids, cache, force_depth, memory_cartridge)
 
         # A checkpoint can have a padded or smaller head than the tokenizer.
         # Track exactly the logits we sample, including dynamic composites.

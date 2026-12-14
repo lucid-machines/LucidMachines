@@ -559,6 +559,7 @@ COMMAND_GROUPS = {
     },
     "Training and evaluation": {
         "train": "Pretrain a model",
+        "learn": "Compile documents into a Junkie memory cartridge",
         "finetune": "Fine-tune with LoRA or QLoRA",
         "eval": "Evaluate a checkpoint",
         "checkpoint": "Inspect or export saved weights",
