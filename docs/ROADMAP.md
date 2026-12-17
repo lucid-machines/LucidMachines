@@ -52,7 +52,8 @@ Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run
 - [ ] **Apply to SignPath Foundation now** (free for OSI-licensed OSS, no personal ID, ~1-2 week approval queue; manual approval per release). Repo qualifies: public, Apache-2.0, CI-built.
 - [ ] **SignPath workflow wiring** in `release.yml` before checksums/draft release: sign `PolysomStudio.exe`, `PolysomStudioSetup.exe`, and the Inno Setup output; gated on secrets so it stays inert until approved.
 - [ ] **Microsoft Store MSIX**: free individual developer registration (fee removed in 2026), package `studio/publish/app` as MSIX with `runFullTrust`, gate/disable the in-app self-updater for the Store build, submit. Store signs the package and delivers it - zero warning from day one.
-- [ ] **winget manifest** pinned to the signed installer hash; **PyPI** wheel/sdist publication (`pipx install lucid-machines`).
+- [~] **PyPI trusted publishing** wired in `release.yml` (`publish-pypi` job, environment `pypi`); pending one-time PyPI Trusted Publisher setup for `lucid-machines`.
+- [~] **winget manifest generation + gated PR submission** wired (`scripts/generate_winget_manifest.py`, `release-winget` artifact, `submit-winget` job); pending `WINGET_TOKEN` secret and first `microsoft/winget-pkgs` PR.
 - [ ] **GitHub build provenance attestations** (`actions/attest-build-provenance`) so unsigned artifacts can be verified with `gh attestation verify`.
 - [ ] **macOS/Linux**: no paid Apple signing; document Gatekeeper workaround for the `.app` tar.gz and steer users to wheel/Python; keep Linux AppDir tar.gz.
 

@@ -11,6 +11,16 @@ on:
         required: false
         type: boolean
         default: true
+      publish_pypi:
+        description: 'Publish the wheel and sdist to PyPI (requires a PyPI Trusted Publisher for environment pypi)'
+        required: false
+        type: boolean
+        default: false
+      submit_winget:
+        description: 'Open a manifest update PR against microsoft/winget-pkgs (requires WINGET_TOKEN secret)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -344,6 +354,19 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate winget manifests
+        run: |
+          python3 scripts/generate_winget_manifest.py \
+            --version "${{ needs.verify-version.outputs.version }}" \
+            --installer release-assets/PolysomStudioSetup.exe \
+            --output-root winget-manifests
+
+      - name: Upload winget manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-winget
+          path: winget-manifests/*.yaml
+
       - name: Create draft from a tag or an explicit main build
         if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run)
         uses: softprops/action-gh-release@v2
@@ -354,3 +377,42 @@ jobs:
           draft: true
           body_path: docs/releases/${{ needs.verify-version.outputs.tag }}.md
           files: release-assets/*
+
+  publish-pypi:
+    name: Publish Python Package to PyPI
+    needs: [verify-version, build-python]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi && !inputs.dry_run)
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/lucid-machines
+    permissions:
+      id-token: write
+    steps:
+      - name: Download Python artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-python
+          path: dist
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  submit-winget:
+    name: Submit winget Manifest PR
+    needs: [publish-release]
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.submit_winget && !inputs.dry_run)
+    runs-on: windows-latest
+    steps:
+      - name: Download winget manifests
+        uses: actions/download-artifact@v4
+        with:
+          name: release-winget
+          path: winget-manifests
+      - name: Submit manifest to microsoft/winget-pkgs
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if (-not $env:WINGET_TOKEN) { throw 'Set the WINGET_TOKEN repository secret (classic token with public_repo scope for a fork owner) to submit winget manifests.' }
+          Invoke-WebRequest -Uri https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          .\wingetcreate.exe submit .\winget-manifests --token $env:WINGET_TOKEN --submit
