@@ -1,40 +1,106 @@
-﻿# Lucid Machines — Roadmap (`v1.0.0`)
+﻿# Lucid Machines - Roadmap
 
-## Phase 1: Core Engine, Native C/CUDA Kernels, Optimizers & Polysom Studio (`v1.0.0` — Completed)
+_Last updated: 2026-12-18 (current release `v1.1.0`, next release `v1.2.0`)_
 
-- [x] **Lucid Machines** 3-Tier Architecture (`csrc/` Native C/AVX2/CUDA Engine `lucid_machines_core.dll`, `lucid_machines.ops` Unified Operator Layer, `PolysomStudio.exe` Native Desktop Workstation & `PolysomStudioSetup.exe` WPF Installer with 6 editorial themes: `Hypnagogic`, `Phosphene`, `Pareidolia`, `Afterimage`, `Mirage`, `Euphoria`).
-- [x] Package architecture unified under `lucid-machines` / `lucid_machines` (`pyproject.toml`, `pip install -e .`) with `triune` backward-compatibility shim, **Triune** architecture presets (`TriuneTransformer` / `TriuneConfig`, `models/configs/triune-*.json`), and inaugural flagship models to train (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`).
-- [x] Layer Streaming Engine: Zero-CPU-RAM-bloat streaming with `resident_gpu_layers`, non-pinned default staging, write-once forward snapshots, buffer mutation copy-back (`is_buffer=True`), and dynamic VRAM budget sizing (`1.52B` trained inside `3,132.6 MB` VRAM).
-- [x] 3-Tier Partitioned Optimizer with Batched Kernel Fusion & Multi-Seed Validation against Scientific Baselines (`No-Steer Low-Rank`, `Memory-Matched Random Subspace`, `Full-Rank AdamW`):
-  - Tier 1 (`Muon`): Batched 5th-order Newton-Schulz orthogonalization with fused `baddbmm` polynomial evaluation and `_foreach` multi-tensor updates.
-  - Tier 2 (`CentroidSteer`): Exact Orthogonal Direct-Sum ($G = G_{\parallel C_e} \oplus G_{\perp C_e}$) Universal Triangular Core with Block-Oja EMA activation subspaces, Grassmann parallel transport, batched `sCholQR2`, sliced Householder fallback, true post-SwiGLU `last_hidden_centroids`, independent `steer_step` reset, and Triton-fused triangular AdamW.
-  - Tier 3 (`AdamW` / `8-bit AdamW`): Fused adaptive moments for 1D vectors, norms, router gates, and embeddings.
-- [x] Default sparse scatter-gather `MoE_FFN` (`use_sparse_eval=True`, zero-sync `N_tok=1` stacked BMM, up to `7.518x` at checkpoint width / `5.450x` at `1536d`), Vectorized GLA + optional Gated DeltaNet (`100%` std & overwrite MQAR), compacted per-token CALM margin exits, `T=0` greedy + Leviathan et al. `T>0` speculative rejection sampling, and `compress_mode` (`mean_pool` / `expand` `0.0` logit diff).
-- [x] Native FP8 (`float8_e4m3fn`) and NVFP4 (`NVFP4Linear` + Hadamard W4A16) execution with dynamic quantization.
-- [x] Intermediate exit `RMSNorm` normalization matching terminal Cortex representation scale.
-- [x] Hardware Resource Manager & Neuron Scope: Live VRAM/RAM telemetry, activation probes, and single-file `PolysomStudio.exe` bundling `lucid_machines_core.dll`.
-
-## Phase 2: Pretraining and Distributed Scaling (Active)
-
-- [x] **Track 0**: Multi-seed FineWeb-Edu pre-training & checkpoint-continuation verification on `90.79M` / `75.8M` checkpoints (`N=12`, `df=11` Latin-square TOST equivalence within `±0.01` nats, `p_TOST = 1.52e-7`; 5-seed CentroidSteer Suite 3 cold-start LM `p = 0.0112` vs. `No-Steer Low-Rank` and `p = 0.0006` vs. `Memory-Matched Random Subspace`; Suite 4 continuation `p = 0.0004` vs. `No-Steer`, `p = 0.0005` vs. `Random`, and `p = 0.0038` vs. `AdamW`).
-- [ ] **Track 1**: Pretraining **Junkie** (`models/configs/junkie.json`, first flagship model to train on the Triune architecture) and `triune-2.5b` (~2.45B params, ~780M active) on `FineWeb-Edu` using layer streaming and Muon on single-GPU hardware.
-- [ ] **Track 2**: Multi-GPU distributed training setup for `triune-7b` (~7.2B params, ~2.2B active) via PyTorch FSDP2 / torchrun.
-- [x] Calibrated joint multi-exit KL self-distillation (`checkpoints/triune_studio_step_36500_rescued.pt`, `step_40555`: monotonic `111.80 -> 111.18 -> 110.92` PPL and `95.73%` conformal CALM Reflex agreement at $\tau=0.20$).
-- [x] SafeTensors checkpoint export and Hugging Face Hub integration (`lucid_machines.export.hf_compat`).
-
-## Phase 3: Polysom Studio and Deployment (Delivered & Extending)
-
-- [x] Standalone Windows installer (`PolysomStudioSetup.exe`) and self-contained desktop binary (`PolysomStudio.exe`).
-- [x] Real-time training dashboard: loss curves, exit distribution, `sCholQR2` telemetry, expert load telemetry, and 6 visual themes.
-- [x] Graph-based pipeline editor (`CLI Training Graph`) for dataset ingestion, fine-tuning, and export.
-- [ ] Cross-platform macOS/Linux signed standalone binaries and GGUF export for external runtimes.
+This file is the live status board: what is shipping, what is running right now, what research is being prepared for publication, and the concrete goals for the next release. For the long-horizon architecture ideas (MLA, radix prompt cache, loss-free routing, etc.) see [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md). For manuscript status see [papers/README.md](../papers/README.md) and [papers/PUBLICATION_CHECKLIST.md](../papers/PUBLICATION_CHECKLIST.md).
 
 ---
 
-## Frontier Research & Next-Generation Architecture
+## 1. Now: Junkie v5 "usable frontier" campaign (Active)
 
-See [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md) for the 2024–2026 frontier architecture roadmap:
-- Non-Generative Joint-Embedding Predictive Architecture (JEPA / JEV / Semantic Tube Prediction) for Reflex/Limbic exits.
-- Gated DeltaNet & Mamba-2 / SSD hybrid linear recurrence.
-- Auxiliary-loss-free dynamic bias routing & Multi-Head Latent Attention (MLA).
-- Constant-State Radix prompt caching ($48.0\text{ KiB}$ state) & chunked prefill scheduling.
+Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run end-to-end on one RTX 5070 Laptop GPU (8 GB; ~6,998 MiB usable in WSL), from dense CPT through MoE co-adaptation, chat SFT, RLVR, two-track evaluation, HF export, and a leaderboard kit.
+
+| Stage | What | Status | Result |
+| --- | --- | --- | --- |
+| 18a1 | Dense CPT (3,000 steps) | Done | val `3.7463 -> 3.4140`, best train `2.7758` (`checkpoints/junkie_v5_usable_cpt/`) |
+| 18a2 | MoE NVFP4 co-adaptation (300 steps) | Done | val `3.4289`; 640 experts packed (`2,015.2M` params) |
+| 18b | Chat SFT (800 steps) | Done | `chat_val 2.9135 -> 1.7526`, best at final step (`junkie_v4_chat_best.pt`, `chat_sft_metrics.json`) |
+| 18c | RLVR self-play curriculum (100 steps) | Partial | reached step 75; rewards flat `~0.15-0.20`; `junkie_v4_rlvr_latest.pt` exists |
+| 18d | Two-track MC eval + GSM8K TIR + HF export + leaderboard kit | **Blocked / not running** | track 1 at 11/14 task-lines; see below |
+
+**18d results captured so far (n=150, cross-entropy / MC, no NVMe RAG):**
+
+- `loops_2`: arc_easy `0.3200`, arc_challenge `0.2733`, piqa `0.5600`, hellaswag `0.3000`, boolq `0.6200`, winogrande `0.4933`, mmlu `0.1800`.
+- `adaptive_calm`: arc_easy `0.3000`, arc_challenge `0.2667`, piqa `0.5667` (slightly worse than `loops_2`, no measured win yet).
+- Missing: remaining track 1 tasks, `adaptive_calm` on the rest, track 2, GSM8K TIR, `benchmarks/junkie_v5_usable_track1_mc.json`, `..._track2_mc.json`, `..._gsm8k_tir.json`, `release/hf_junkie_v5_usable`.
+
+**18d blocker and fix plan:**
+
+- The stage died silently (`state: running` left stale in `v5_usable_status.json` since 2026-12-14; no traceback, no `FAILED` line, no artifact) at least 4 times, correlated with host/Modern Standby suspends and WSL restarts.
+- `scripts/eval_downstream.py` only writes its JSON at the very end, so a death after ~2 h discards all completed tasks.
+- Next actions: (1) add per-task incremental JSON checkpointing and resume to `eval_downstream.py`; (2) relaunch 18d from the SFT-best / RLVR checkpoint under a supervisor that survives host suspends; (3) capture the real death cause (OOM vs standby vs external `wsl --shutdown`) before another long run; (4) keep the chain on a host that stays awake for the duration.
+
+**18c decision:** RLVR was allowed to finish rather than cut short because 18d falls back `RLVR_BEST -> RLVR_FINAL -> SFT_PICK`; a half-trained truncated checkpoint would otherwise become the eval target. If RLVR is abandoned in a future run, export/eval must pin `SFT_PICK` explicitly.
+
+---
+
+## 2. Shipped: v1.1.0 and earlier
+
+- **Core architecture and kernels (`v1.0.0`, Nov 2026):** Triune 3-tier architecture (`TriuneTransformer`, `VectorisedGLA`, `MoE_FFN`, 3-exit CALM), native C/AVX2/CUDA/Triton operator engine, `LayerStreamingEngine`, 3-tier `CentroidSteerOptimizer` (Muon + CentroidSteer + AdamW), NVFP4/FP8 quantization, self-speculative decoding, `compress_mode`, Polysom Studio desktop app + WPF/Inno installer, KCX CLI.
+- **Junkie scale-up so far:** `494.08M` looped MoE pretrain (10,000 steps) upcycled to `2.35B` (`293.5M` dense core + `2,015.2M` across 640 NVFP4 experts) resident in ~6.9 GB.
+- **v1.1.0 (Dec 2026):** Hub search/cache/activate across Polysom Studio, KCX, and Python (`engine_client.Hub`, `/v1/datasets/*`), shared Hub cache + selection, Studio conversation search and command palette, agent approval checkpoints, pointer-copy supervision preservation and best-checkpoint healing, resumable optimizer sweeps, offline eval isolation, native-engine ARM guard (`engine.cpp`), CI green on Python 3.10-3.13 + Windows packaging + website + papers.
+- **Release engineering:** release workflow builds Python wheel/sdist, Windows installer/ZIP, Linux AppDir, macOS app bundle, papers PDFs, and `SHA256SUMS.txt`, then stages a draft GitHub release. v1.1.0 release run is waiting on a macOS arm64 GitHub runner.
+
+---
+
+## 3. Distribution & release trust (`v1.2.0`)
+
+**Policy for v1.1.0:** ship unsigned. Release notes must state that the Windows installer is unsigned until v1.2.0 and show how to verify `SHA256SUMS.txt`.
+
+**v1.2.0 goals - remove SmartScreen / "Unknown publisher" friction without paying:**
+
+- [ ] **Apply to SignPath Foundation now** (free for OSI-licensed OSS, no personal ID, ~1-2 week approval queue; manual approval per release). Repo qualifies: public, Apache-2.0, CI-built.
+- [ ] **SignPath workflow wiring** in `release.yml` before checksums/draft release: sign `PolysomStudio.exe`, `PolysomStudioSetup.exe`, and the Inno Setup output; gated on secrets so it stays inert until approved.
+- [ ] **Microsoft Store MSIX**: free individual developer registration (fee removed in 2026), package `studio/publish/app` as MSIX with `runFullTrust`, gate/disable the in-app self-updater for the Store build, submit. Store signs the package and delivers it - zero warning from day one.
+- [ ] **winget manifest** pinned to the signed installer hash; **PyPI** wheel/sdist publication (`pipx install lucid-machines`).
+- [ ] **GitHub build provenance attestations** (`actions/attest-build-provenance`) so unsigned artifacts can be verified with `gh attestation verify`.
+- [ ] **macOS/Linux**: no paid Apple signing; document Gatekeeper workaround for the `.app` tar.gz and steer users to wheel/Python; keep Linux AppDir tar.gz.
+
+---
+
+## 4. Research programme & planned publications
+
+Preprints live in `papers/` (CC BY 4.0), software in the repo (Apache-2.0). Plan is **arXiv preprints first**, then peer-reviewed venues. Manuscript metadata and pre-flight gates are in [papers/PUBLICATION_CHECKLIST.md](../papers/PUBLICATION_CHECKLIST.md).
+
+| # | Working title | Status | Evidence needed | Target |
+| :-: | --- | --- | --- | --- |
+| 1 | **CentroidSteer: Activation-Guided Low-Rank Subspace Optimization on the Stiefel Manifold for Sparse Mixture-of-Experts** | Manuscript + figures + bibliography ready; 5-seed suites validated | Finish interrupted `checkpoints/paper_evidence_run` (step 3a fp32 sweep), stage arXiv tarball, submit | arXiv (first), then optimization/ML venue |
+| 2 | **Triune: A Memory-Virtualizing and Constant-State Transformer Architecture for Long-Context Autoregressive Models** | Manuscript ready; refresh numbers for v1.1 systems (Hub, native engine) before submission | Re-run strict build + sync website; submit after Paper 1 | arXiv (second), then systems/ML venue |
+| 3 | **Junkie: Looped Split-Plasticity MoE, NVFP4 Co-Adaptation, and Memory Cartridges on an 8 GB Consumer GPU** (working title) | Not started; evidence being generated now | Complete 18c/18d (two-track eval, GSM8K TIR, HF export), dense-vs-junkie ablation, multi-billion-token scaling + matched dense baseline, memory-pack/compression results, held-out BPB | arXiv after Paper 1-2; workshop/conference |
+| 4 | **Conformal CALM + JEV early exits: calibration curves, coverage/FLOPs, and speculative decoding** (working title, may merge with Paper 2 or stand alone) | Data exists (85k eval tokens, AUROC 0.8159 Reflex / 0.8319 Limbic, coverage curve; JEV adapters/objective present) | Held-out JEV vs logit-agreement comparison, coverage matching fairness, latency accounting, seed variance | arXiv / workshop |
+| 5 | **Memory-virtualized training of 2.35B NVFP4 MoE in 8 GB** (candidate systems paper, may fold into Paper 3) | Implementation + partial traces exist | Clean VRAM/throughput table under fixed batch/token budgets; ablation of streaming + checkpointing + NVFP4 | only if Paper 3 needs separation |
+
+**Publication baseline rules (all papers):**
+
+- Every headline number must have a committed JSON artifact and a script that regenerates it; reused baselines must be cited with exact versions.
+- Separate trained checkpoints from config-only (`meta`) numbers; report PPL/BPB and accuracy at stated token budgets, never mix scales.
+- Release code + checkpoints/evals under Apache-2.0 (weights per their release note) and sync website paper metadata on submission.
+
+---
+
+## 5. Goals by horizon
+
+### Now (v1.1.x)
+- [x] CI green on Python 3.10-3.13, Windows packaging, website, papers for `v1.1.0`.
+- [ ] Publish `v1.1.0` GitHub release from the draft workflow.
+- [ ] Add per-task checkpointing/resume to `scripts/eval_downstream.py`; relaunch 18d under a supervisor.
+- [ ] Complete 18d: track 1 + track 2 MC evals, GSM8K TIR, `release/hf_junkie_v5_usable`, leaderboard kit, and per-task deltas (`adaptive_calm` vs `loops_2`).
+- [ ] Add "Verify this download / unsigned until v1.2.0" section to `docs/releases/v1.1.0.md` and README.
+- [ ] Submit SignPath Foundation application.
+
+### v1.2.0 (distribution + visibility)
+- [ ] SignPath-signed Windows artifacts in the release workflow.
+- [ ] Microsoft Store MSIX listing (free individual account) as primary consumer download.
+- [ ] winget manifest + PyPI publication; GitHub provenance attestations.
+- [ ] arXiv submission of Paper 1, then Paper 2 (pending evidence run completion and advisor/co-author review).
+
+### Next research cycle (post-v5)
+- [ ] Scale Junkie v5 usable beyond the current ~150-200M tokens: multi-billion-token run, matched dense baseline, held-out BPB + full `lm-eval-harness` splits; fixed-seed ablations of RLVR and adaptive-CALM decode.
+- [ ] Decide whether 18c RLVR is continued or replaced by a better-rewarded curriculum before scaling.
+- [ ] Draft Paper 3 (Junkie) from completed v5 artifacts; draft Paper 4 (CALM/JEV) if the comparison is strong enough.
+- [ ] Complete `checkpoints/paper_evidence_run` and re-stage arXiv packages.
+
+### Long horizon (frontier roadmap)
+- [ ] Multi-GPU FSDP2/torchrun for `triune-2.5b` / `triune-7b`; move beyond single 8 GB GPU.
+- [ ] Implement remaining items in [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md): MLA in Cortex, radix/constant-state prompt cache, auxiliary-loss-free routing, full JEV predictive objective.
+- [ ] GGUF export and external runtime parity for Junkie.

@@ -62,6 +62,16 @@ This directory contains research preprints, BibTeX bibliographies, vector figure
 
 ---
 
+## Planned Follow-On Preprints
+
+See [docs/ROADMAP.md](../docs/ROADMAP.md) for the live status and evidence requirements.
+
+- **Junkie** (working title): looped split-plasticity MoE, NVFP4 co-adaptation, and memory cartridges on an 8 GB consumer GPU - needs the completed v5 usable frontier chain (evals, HF export, scaling, matched dense baseline).
+- **Conformal CALM + JEV early exits** (working title): calibration coverage/FLOPs curves and speculative decoding; may merge with Paper 2.
+- **Memory-virtualized 2.35B NVFP4 MoE training in 8 GB** (candidate systems paper): only if it needs separation from the Junkie paper.
+
+---
+
 ## Reproduction, Build, & Local Staging Commands
 
 To recompile figures, run strict PDF audits, sync `website/papers/`, and stage local arXiv source tarballs (no external upload):
