@@ -7300,10 +7300,8 @@
         apiFetch('/v1/datasets/stream/status').then(r => r.ok ? r.json() : null).then(sData => {
           if (sData && sData.is_streaming) {
             setHfStreamResult(sData);
-            if (sData.dataset_name) { setActiveDataset(sData.dataset_name); setHfDatasetInput(sData.dataset_name); }
-            if (sData.config) setHfConfigInput(sData.config);
-            if (sData.split) setHfSplitInput(sData.split);
-            if (sData.text_column) setHfTextColInput(sData.text_column);
+            setActiveDataset(sData.dataset_name);
+            setDatasetInfo(prev => ({ ...prev, name: sData.dataset_name, type: sData.dataset_type, is_streaming: true, sequences_count: sData.buffered_chunks }));
             if (sData.active_batch_preview) setActiveBatchPreview(sData.active_batch_preview);
           }
         }).catch(() => {});
@@ -7627,8 +7625,10 @@
     const [tokens, setTokens] = useState([]);
     const [tokenizerStatus, setTokenizerStatus] = useState('Loading the configured tokenizer…');
     const [datasetList, setDatasetList] = useState([]);
-    const [activeDataset, setActiveDataset] = useState('HuggingFaceFW/fineweb-edu');
-    const [hfDatasetInput, setHfDatasetInput] = useState('roneneldan/TinyStories');
+    const [activeDataset, setActiveDataset] = useState('');
+    const [hfDatasetInput, setHfDatasetInput] = useState('');
+    const [cacheRows, setCacheRows] = useState(1000);
+    const [cacheStatus, setCacheStatus] = useState('');
     const [hfConfigInput, setHfConfigInput] = useState('');
     const [hfSplitInput, setHfSplitInput] = useState('train');
     const [hfTextColInput, setHfTextColInput] = useState('');
@@ -7697,8 +7697,8 @@
       }
     }, []);
     const [datasetInfo, setDatasetInfo] = useState({
-      name: 'HuggingFaceFW/fineweb-edu',
-      type: 'streaming',
+      name: '',
+      type: '',
       total_tokens: 0,
       active_batch_preview: '',
       sequences_count: 0,
@@ -9043,6 +9043,23 @@
       }
     };
 
+    const cacheDataset = async () => {
+      setIsConnectingHf(true);
+      setCacheStatus('Downloading text into datasets/…');
+      try {
+        const res = await apiFetch('/v1/datasets/cache', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataset_name: hfDatasetInput.trim(), config: hfConfigInput.trim() || null,
+            split: hfSplitInput.trim() || 'train', text_column: hfTextColInput.trim() || null, rows: Number(cacheRows) })
+        });
+        const result = await res.json();
+        if (!res.ok) throw new Error(result.detail || 'Download failed');
+        setCacheStatus(`${result.reused ? 'Already cached' : 'Saved'}: ${result.rows} rows in ${result.path}. Choose Activate below to use this file.`);
+        fetchDatasets();
+      } catch (err) { setCacheStatus(err.message); }
+      finally { setIsConnectingHf(false); }
+    };
+
     const handleSelectDataset = async (ds) => {
       const dPath = ds.path || ds.name;
       showToast(`Activating ${ds.name}...`);
@@ -9055,25 +9072,27 @@
         const data = await res.json();
         if (res.ok && data.status === 'success') {
           setActiveDataset(ds.name);
+          setHfStreamResult(null);
+          setActiveBatchPreview(data.sample_preview || '');
           setDatasetInfo(prev => ({
             ...prev,
             name: ds.name,
-            type: ds.type || (dPath.includes('/') && !dPath.startsWith('data/') ? 'streaming' : 'local'),
-            active_batch_preview: data.sample_preview || prev.active_batch_preview
+            type: 'local', is_streaming: false, sequences_count: data.sequences,
+            active_batch_preview: data.sample_preview || ''
           }));
           if (data.sample_preview) {
             setActiveBatchPreview(data.sample_preview);
           }
           setLoraConfig(prev => ({ ...prev, dataset: dPath }));
           syncStateToDAGNodes({
-            dataset_name: ds.name,
+            dataset_name: dPath,
             split: 'train',
             text_column: data.text_column || 'text'
           });
           showToast(`Activated ${ds.name} across Training, LoRA & DAG!`);
           fetchDatasets();
         } else {
-          showToast(`Could not activate dataset: ${data.message || 'error'}`);
+          showToast(`Could not activate dataset: ${data.detail || data.message || 'error'}`);
         }
       } catch (e) {
         showToast(`Could not activate dataset ${ds.name}: ${e.message || 'backend request failed'}`);
@@ -14167,7 +14186,7 @@
                             setHfConfigInput(ds.config || '');
                             setHfSplitInput(ds.split || 'train');
                             setHfTextColInput(ds.col || 'text');
-                            handleConnectHfStream(ds.id, ds.config || '', ds.split || 'train', ds.col || 'text');
+                            setActiveTab('datasets');
                             setShowOmnibarDropdown(false);
                           }
                         }, [renderIcon('play', 11, { marginRight: '4px' }), 'Stream in Engine']),
@@ -16835,7 +16854,7 @@
             e('div', { className: 'stream-ingestion-box' },
               e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },
                 e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                  e('span', { className: 'stream-badge-pulse' }, isTraining ? 'Training from stream' : datasetInfo.name ? 'Stream ready · training idle' : 'No dataset connected'),
+                  e('span', { className: 'stream-badge-pulse' }, datasetInfo.is_streaming ? 'Experimental stream' : datasetInfo.type === 'local' ? 'Local file' : 'No dataset connected'),
                   e('span', { style: { fontWeight: 600, fontSize: '13px' } }, `Source: ${datasetInfo.name || 'Select a dataset in Dataset & Tokenizer'}${datasetInfo.type ? ` (${datasetInfo.type})` : ''}`)
                 ),
                 e('span', { style: { fontSize: '12px', color: 'var(--text-muted)' } },
@@ -19054,11 +19073,11 @@
               e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px', marginBottom: '12px' } },
                 e('div', null,
                   e('div', { style: { display: 'flex', alignItems: 'center', gap: '10px' } },
-                    e('h3', { style: { fontFamily: 'var(--font-heading)', fontSize: '20px', margin: 0 } }, [renderIcon('hub', 18, { marginRight: '8px' }), 'Pull & Stream Any Dataset (Hugging Face / Web URL)']),
-                    e('span', { className: 'stream-badge-pulse' }, 'Zero Disk Overhead')
+                    e('h3', null, 'Hugging Face datasets'),
+                    e('button', { className: 'btn-sec', onClick: () => { setMarketplaceSubTab('huggingface'); setActiveTab('modules'); } }, 'Find models and datasets')
                   ),
                   e('p', { style: { color: 'var(--text-muted)', fontSize: '13px', margin: '6px 0 0 0' } },
-                    'Stream any Hugging Face repo (e.g. roneneldan/TinyStories) or external web URL (.jsonl / .parquet / .csv / .txt) directly into the GPU autograd engine with 0 hardcoded dummy fallbacks.'
+                    'Choose a preset or enter a Hub ID. Cache text locally for offline training (up to 10,000 rows, 32 MiB). Streaming is experimental and also accepts web URLs.'
                   )
                 ),
                 (byokConfigured.huggingface || byokKeys.huggingface)
@@ -19078,14 +19097,14 @@
                 POPULAR_DATASETS.map((p, idx) =>
                   e('button', {
                     key: idx,
-                    className: `preset-chip ${activeDataset === p.id ? 'active-preset' : ''}`,
+                    className: `preset-chip ${hfDatasetInput === p.id ? 'active-preset' : ''}`,
                     style: { cursor: 'pointer', padding: '4px 10px', fontSize: '12px', borderRadius: '16px' },
                     onClick: () => {
                       setHfDatasetInput(p.id);
                       setHfConfigInput(p.config);
                       setHfSplitInput(p.split);
                       setHfTextColInput(p.col);
-                      handleConnectHfStream(p.id, p.config, p.split, p.col);
+                      setCacheStatus('');
                     }
                   }, p.name)
                 )
@@ -19143,8 +19162,16 @@
                     disabled: isConnectingHf,
                     style: { height: '38px', padding: '0 18px', background: 'var(--accent-olive, #2b4c3f)', color: '#fff', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' },
                     onClick: () => handleConnectHfStream()
-                  }, isConnectingHf ? 'Connecting Stream...' : [renderIcon('play', 13, { marginRight: '6px' }), 'Connect & Stream'])
+                  }, 'Stream (experimental)')
                 )
+              ),
+              e('div', { className: 'hf-preset-container' },
+                e('label', null, 'Rows ', e('input', { type: 'number', min: 1, max: 10000, value: cacheRows,
+                  onChange: ev => setCacheRows(ev.target.value) })),
+                e('button', { className: 'btn-action', onClick: cacheDataset,
+                  disabled: isConnectingHf || !hfDatasetInput.trim() || /^https?:/i.test(hfDatasetInput) ||
+                    !Number.isInteger(Number(cacheRows)) || cacheRows < 1 || cacheRows > 10000 }, 'Download & cache'),
+                e('span', { role: 'status' }, cacheStatus)
               ),
 
               // Active Stream Telemetry & Live Verification Box
@@ -19152,17 +19179,17 @@
                 e('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' } },
                   e('div', { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
                     e('span', { className: 'stream-badge-pulse' },
-                      datasetInfo.is_streaming || hfStreamResult ? 'Stream Live & Pre-Buffered' : 'Stream Ready'
+                      datasetInfo.is_streaming ? 'Streaming' : datasetInfo.type === 'local' ? 'Local' : 'Not connected'
                     ),
                     e('span', { style: { fontWeight: 700, fontSize: '13px' } },
-                      `Source: ${datasetInfo.name || hfDatasetInput} (${datasetInfo.type || 'hf_streaming'})`
+                      `Active source: ${datasetInfo.name || 'None'}`
                     ),
                     (hfStreamResult && hfStreamResult.text_column) && e('span', { className: 'badge-folder' },
                       `Column: ${hfStreamResult.text_column}`
                     )
                   ),
                   e('span', { style: { fontSize: '12px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)' } },
-                    `Buffer: ${hfStreamResult ? hfStreamResult.buffered_chunks || 20 : 20} chunks ready | Cumulative: ${(datasetInfo.total_tokens || metrics.tokens_trained || 0).toLocaleString()} tok`
+                    `Sequences: ${datasetInfo.sequences_count || 0} | Cumulative: ${(datasetInfo.total_tokens || metrics.tokens_trained || 0).toLocaleString()} tok`
                   )
                 ),
                 e('div', { style: { fontSize: '11px', color: 'var(--text-muted)' } },
@@ -19251,12 +19278,17 @@
                               : e('button', {
                                   className: 'btn-action',
                                   style: { padding: '4px 10px', fontSize: '11px', background: 'var(--accent-olive, #2b4c3f)', color: '#fff' },
-                                  title: 'Stream into PyTorch CUDA engine immediately',
+                                  disabled: isTraining,
                                   onClick: () => {
+                                    if (ds.type === 'local') return handleSelectDataset(ds);
                                     setHfDatasetInput(ds.path || ds.name);
-                                    handleConnectHfStream(ds.path || ds.name, '', 'train', 'text');
+                                    setHfConfigInput(ds.config || '');
+                                    setHfSplitInput('train');
+                                    setHfTextColInput('');
+                                    setCacheStatus('');
+                                    document.querySelector('.hf-stream-form-grid')?.scrollIntoView({ block: 'center' });
                                   }
-                                }, [renderIcon('play', 11, { marginRight: '4px' }), 'Stream in Engine']),
+                                }, ds.type === 'local' ? 'Activate' : 'Configure'),
                             ds.type === 'local' && ds.path && e('button', {
                               className: 'btn-sec',
                               style: { padding: '4px 10px', fontSize: '11px' },
@@ -20091,10 +20123,12 @@
                                   title: 'Stream dataset immediately in PyTorch Engine',
                                   onClick: () => {
                                     setHfDatasetInput(hf.id);
-                                    handleConnectHfStream(hf.id, '', 'train', 'text');
+                                    setHfConfigInput('');
+                                    setHfSplitInput('train');
+                                    setHfTextColInput('');
                                     setActiveTab('datasets');
                                   }
-                                }, [renderIcon('play', 11, { marginRight: '4px' }), 'Stream in Engine']),
+                                }, 'Configure dataset'),
                                 e('button', {
                                   className: 'btn-sec',
                                   style: { height: '30px', padding: '0 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center' },
@@ -20107,6 +20141,14 @@
                                 style: { height: '30px', padding: '0 10px', fontSize: '11.5px', display: 'inline-flex', alignItems: 'center' },
                                 onClick: () => handleAddModuleNodeToDAG(hf)
                               }, [renderIcon('plus', 11, { marginRight: '4px' }), 'Add to DAG']),
+                            hf.type === 'model' && e('button', {
+                              className: 'btn-sec', disabled: isTraining || isLoadingSavedModel,
+                              title: 'Requires remote HF loading permission and local disk space',
+                              onClick: () => {
+                                if (window.confirm('Download model weights to disk and replace the active model with ' + hf.id + '?'))
+                                  handleLoadSavedModel(hf.id, { diskStream: true });
+                              }
+                            }, 'Disk stream (experimental)'),
                             hf.installed ?
                               e('span', { style: { fontSize: '12px', color: 'var(--accent-sage)', fontWeight: '600', alignSelf: 'center', display: 'inline-flex', alignItems: 'center' } }, [renderIcon('check', 11, { marginRight: '3px' }), 'Cloned']) :
                               e('button', {

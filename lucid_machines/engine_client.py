@@ -73,6 +73,36 @@ def _body(source):
     return json.loads(source)
 
 
+class Hub:
+    """Control the running Studio engine without duplicating credentials or model state."""
+
+    def __init__(self, port=8000):
+        self.port = port
+
+    def call(self, action, target="", **options):
+        from urllib.parse import urlencode
+
+        if _request(self.port, "GET", "/healthz").get("service") != "polysom-studio":
+            raise RuntimeError("Expected Polysom Studio.")
+        if action == "status":
+            return _request(self.port, "GET", "/v1/datasets/stream/status")
+        if not target:
+            raise ValueError("Supply a search query, repository ID or local file.")
+        if action == "search":
+            query = urlencode({"source": "huggingface", "q": target})
+            return _request(self.port, "GET", "/v1/modules/search?" + query)["huggingface"]
+        path, body = {
+            "cache": ("datasets/cache", {"dataset_name": target}),
+            "activate": ("datasets/select", {"dataset_path": target}),
+            "stream": ("datasets/stream/connect", {"dataset_name": target}),
+            "disk-stream": ("models/load", {"model": target, "disk_stream": True}),
+        }[action]
+        result = _request(self.port, "POST", "/v1/" + path, {**body, **options})
+        if result.get("status") == "error":
+            raise RuntimeError(result.get("message", "Hub operation failed"))
+        return result
+
+
 def run(args):
     op = args.operation.lower()
     target = args.target or ""

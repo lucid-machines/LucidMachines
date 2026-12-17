@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import urllib.parse
 import urllib.request
 from typing import Any, List, Optional
@@ -31,8 +32,9 @@ class RepoSearchClient:
         headers = {
             "User-Agent": "Polysom-Studio-App/3.0",
         }
-        if self.hf_token:
-            headers["Authorization"] = f"Bearer {self.hf_token}"
+        token = self.hf_token or os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     def search_github_repositories(self, query: str, sort: str = "stars", per_page: int = 12) -> List[dict[str, Any]]:

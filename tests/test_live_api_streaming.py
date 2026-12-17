@@ -5,6 +5,7 @@ and zero-dummy-phrase training steps with RealPyTorchEngineState and FastAPI rou
 import io
 import json
 import os
+import tempfile
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -137,6 +138,39 @@ class TestLiveApiStreaming(unittest.TestCase):
                 response = self.client.post(f"/v1/training/{action}")
                 self.assertEqual(response.status_code, 409)
                 self.assertIn("trainable", response.json()["detail"])
+
+    def test_06_cache_then_activate(self):
+        from pathlib import Path
+
+        pytorch_state.load_tokenizer()
+        cwd = Path.cwd()
+        with tempfile.TemporaryDirectory() as root, patch("datasets.load_dataset") as load:
+            try:
+                os.chdir(root)
+                load.return_value = [{"story": "A robin landed on the roof. " * 256}] * 3
+                payload = dict(dataset_name="example/stories", split="validation", rows=2, text_column="story")
+                with patch.object(pytorch_state, "hf_token", "test-only"):
+                    cached = self.client.post("/v1/datasets/cache", json=payload).json()
+                    self.assertEqual(load.call_args.kwargs["token"], "test-only")
+                    self.assertEqual(cached["rows"], 2)
+                    self.assertTrue(self.client.post("/v1/datasets/cache", json=payload).json()["reused"])
+                    load.assert_called_once()
+                self.assertEqual(
+                    self.client.get("/v1/datasets/stream/status").json()["dataset_name"], "roneneldan/TinyStories"
+                )
+                response = self.client.post("/v1/datasets/select", json={"dataset_path": cached["path"]})
+                self.assertEqual(response.status_code, 200, response.text)
+                status = self.client.get("/v1/datasets/stream/status").json()
+                self.assertFalse(status["is_streaming"])
+                self.assertEqual(status["dataset_name"], cached["name"])
+                self.assertEqual(status["buffered_chunks"], 0)
+                load.side_effect = RuntimeError("private signed URL")
+                failed = self.client.post("/v1/datasets/cache", json={**payload, "rows": 3})
+                self.assertEqual(failed.status_code, 422)
+                self.assertNotIn("private signed URL", failed.text)
+                self.assertEqual(pytorch_state.dataset_name, cached["name"])
+            finally:
+                os.chdir(cwd)
 
 
 if __name__ == "__main__":

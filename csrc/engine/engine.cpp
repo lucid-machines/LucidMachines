@@ -1,7 +1,10 @@
 #define LUCID_MACHINES_EXPORTS
 #define _INC_MALLOC
 #include "api.h"
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#define LUCID_AVX_FMA
 #include <immintrin.h>
+#endif
 
 #ifdef _WIN32
 extern "C" {
@@ -182,7 +185,11 @@ struct LucidMachinesEngine {
 extern "C" {
 
 LUCID_MACHINES_API const char* lucid_machines_engine_version(void) {
-    return "1.0.0-native-avx2-cuda";
+#ifdef LUCID_AVX_FMA
+    return "1.1.0-native-avx2-cuda";
+#else
+    return "1.1.0-native-portable";
+#endif
 }
 
 LUCID_MACHINES_API int lucid_machines_has_cuda_runtime(void) {
@@ -322,6 +329,8 @@ LUCID_MACHINES_API void lucid_machines_centroid_steer_update_f32(
 ) {
     if (!P || !Grad_proj) return;
     int total = rows * cols;
+    int tail = 0;
+#ifdef LUCID_AVX_FMA
     __m256 v_steer = _mm256_set1_ps(steer_scale);
     __m256 v_mom   = _mm256_set1_ps(momentum);
 
@@ -335,7 +344,9 @@ LUCID_MACHINES_API void lucid_machines_centroid_steer_update_f32(
         __m256 vres = _mm256_fmadd_ps(v_steer, vdelta, _mm256_mul_ps(vp, v_mom));
         _mm256_storeu_ps(P + idx, vres);
     }
-    for (int idx = total - (total % 8); idx < total; ++idx) {
+    tail = total - (total % 8);
+#endif
+    for (int idx = tail; idx < total; ++idx) {
         float g = Grad_proj[idx];
         float p_val = P[idx];
         P[idx] = momentum * p_val + (g - p_val) * steer_scale;
@@ -447,11 +458,12 @@ LUCID_MACHINES_API void lucid_machines_gla_recurrent_step_f32(
             float qi = q_bh[i];
             float* s_row = s_bh + i * head_dim;
 
+            int j = 0;
+#ifdef LUCID_AVX_FMA
             __m256 v_decay = _mm256_set1_ps(decay);
             __m256 v_ki    = _mm256_set1_ps(ki);
             __m256 v_qi    = _mm256_set1_ps(qi);
 
-            int j = 0;
             for (; j + 8 <= head_dim; j += 8) {
                 __m256 vs = _mm256_loadu_ps(s_row + j);
                 __m256 vv = _mm256_loadu_ps(v_bh + j);
@@ -465,6 +477,7 @@ LUCID_MACHINES_API void lucid_machines_gla_recurrent_step_f32(
                 _mm256_storeu_ps(s_row + j, vs);
                 _mm256_storeu_ps(o_bh + j, vo);
             }
+#endif
             for (; j < head_dim; ++j) {
                 float s_val = decay * s_row[j] + ki * v_bh[j];
                 s_row[j] = s_val;

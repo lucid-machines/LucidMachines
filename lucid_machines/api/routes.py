@@ -827,8 +827,8 @@ if HAS_FASTAPI:
             self.lr_cycle_steps = 50000
             self.total_steps = 50000
             self.dataset_path = "data/fineweb_sample.jsonl"
-            self.dataset_name = "HuggingFaceFW/fineweb-edu"
-            self.dataset_type = "streaming"
+            self.dataset_name = ""
+            self.dataset_type = "unloaded"
             self.total_tokens_trained = 0
             self.tokens_trained = 0
             self.current_batch_preview = ""
@@ -877,7 +877,7 @@ if HAS_FASTAPI:
             self.wandb_project: str = "triune-transformer"
             self.active_project: str = "Triune-Base · Adaptive CentroidSteer"
             self.is_streaming_hf = False
-            self.hf_dataset_name = "HuggingFaceFW/fineweb-edu"
+            self.hf_dataset_name = ""
             self.hf_config: Optional[str] = "sample-10BT"
             self.hf_split: str = "train"
             self.hf_text_column: str = "text"
@@ -975,7 +975,10 @@ if HAS_FASTAPI:
                             self.hf_dataset_name = data["hf_dataset_name"]
                         if "hf_stream_offset" in data and data["hf_stream_offset"] is not None:
                             self.hf_stream_offset = max(0, int(data["hf_stream_offset"]))
-                        if not is_test_runtime and self.dataset_name and "/" in self.dataset_name:
+                        saved_path = data.get("local_dataset_path")
+                        if not is_test_runtime and saved_path and Path(saved_path).parent in (Path("datasets"), Path("data")):
+                            self.dataset_path = saved_path
+                        elif not is_test_runtime and _SAFE_HF_REPO_RE.fullmatch(self.dataset_name or ""):
                             self.dataset_path = self.dataset_name
                         if "batch_size" in data and data["batch_size"] > 0:
                             self.batch_size = data["batch_size"]
@@ -1113,6 +1116,7 @@ if HAS_FASTAPI:
                     "active_checkpoint": self.active_checkpoint,
                     "active_adapter": getattr(self, "active_adapter", None),
                     "dataset_name": self.dataset_name,
+                    "local_dataset_path": self.dataset_path if self.dataset_type == "local" else None,
                     "hf_dataset_name": self.hf_dataset_name if self.is_streaming_hf else self.dataset_name,
                     "hf_stream_offset": int(
                         getattr(self.hf_stream_dataset, "offset", getattr(self, "hf_stream_offset", 0)) or 0
@@ -2209,8 +2213,9 @@ if HAS_FASTAPI:
                     with urllib.request.urlopen(disc_req, timeout=10) as resp:
                         splits_data = json.loads(resp.read().decode("utf-8"))
                         matching = [s["config"] for s in splits_data.get("splits", []) if s.get("split") == split]
-                        if matching:
+                        if matching and not config:
                             resolved_config = matching[0]
+                            config = resolved_config
                             rest_reader = HFRestStreamReader(
                                 dataset_name, config=resolved_config, split=split, token=token
                             )
@@ -2277,6 +2282,7 @@ if HAS_FASTAPI:
                 .strip()
             )
 
+            self.current_batch_preview = ""
             self.hf_dataset_name = dataset_name
             self.hf_config = config
             self.hf_split = split
@@ -2702,12 +2708,7 @@ if HAS_FASTAPI:
                         f"Security restriction: local dataset path '{raw_ds_path}' is outside allowed data/ directories."
                     )
             if not p.is_file():
-                for alt in ("data/fineweb_sample.jsonl", "data/finetune.jsonl"):
-                    if Path(alt).is_file():
-                        p = Path(alt)
-                        break
-            self.dataset_name = p.name if p.is_file() else "FineWeb-Edu Stream"
-            self.dataset_type = "local" if p.is_file() else "streaming"
+                raise RuntimeError("Dataset unavailable. Select a local file or explicitly connect a stream.")
 
             texts = []
             if p.is_file():
@@ -2732,14 +2733,6 @@ if HAS_FASTAPI:
                 except Exception as err:
                     print(f"[Triune Engine] Error reading dataset {p}: {err}")
 
-            if not texts:
-                # If local file missing, attempt to stream default FineWeb-Edu stream
-                try:
-                    self.connect_hf_stream("HuggingFaceFW/fineweb-edu", config="sample-10BT")
-                    return
-                except Exception:
-                    pass
-
             all_token_ids = []
             if self.tokenizer:
                 for t in texts:
@@ -2755,11 +2748,17 @@ if HAS_FASTAPI:
 
             if not chunks:
                 raise RuntimeError(
-                    f"Dataset '{self.dataset_name}' produced {len(all_token_ids)} token IDs; "
+                    f"Dataset '{p.name}' produced {len(all_token_ids)} token IDs; "
                     f"at least {chunk_size} are required for seq_len={self.seq_len}. "
                     "Check the dataset text and configured tokenizer."
                 )
 
+            self.stop_prefetch_worker()
+            self.hf_stream_buffer.clear()
+            self._token_accumulator.clear()
+            self.current_batch_preview = ""
+            self.dataset_name = p.name
+            self.dataset_type = "local"
             self.data_chunks = chunks
             self.data_idx = 0
             self.is_streaming_hf = False
@@ -3399,6 +3398,7 @@ if HAS_FASTAPI:
                 await asyncio.sleep(0.001)
             print(f"[Triune Engine] Background training loop exited (run_id={current_run_id}).")
 
+    _SAFE_HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
     pytorch_state = RealPyTorchEngineState()
     import atexit
 
@@ -3465,7 +3465,6 @@ if HAS_FASTAPI:
 
     _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
     _SAFE_EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-    _SAFE_HF_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 
     def _has_traversal_syntax(raw_path: str) -> bool:
         s = str(raw_path or "").strip()
@@ -6292,7 +6291,9 @@ if HAS_FASTAPI:
             "inference_warmup_error": getattr(pytorch_state, "inference_warmup_error", None),
             "last_sample": pytorch_state.last_sample_decode,
             "dataset": {
-                "name": pytorch_state.hf_dataset_name if pytorch_state.is_streaming_hf else pytorch_state.dataset_name,
+                "name": pytorch_state.hf_dataset_name if pytorch_state.is_streaming_hf else (
+                    pytorch_state.dataset_name if pytorch_state.data_chunks else ""
+                ),
                 "type": pytorch_state.dataset_type,
                 "total_tokens": tot_tok,
                 "tokens_formatted": tokens_fmt,
@@ -9829,6 +9830,29 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         split: str = "train"
         text_column: Optional[str] = None
 
+    class CacheRequest(DatasetStreamConnectRequest):
+        rows: int = 1000
+
+    @router.post("/v1/datasets/cache")
+    async def cache_dataset(req: CacheRequest):
+        from lucid_machines.api.hub_cache import cache_text
+
+        repo = req.dataset_name.strip()
+        if not _SAFE_HF_REPO_RE.fullmatch(repo) or ".." in repo or not 1 <= req.rows <= 10000:
+            raise HTTPException(400, "Use owner/dataset and 1–10000 rows.")
+        try:
+            path, count, reused = await asyncio.to_thread(
+                cache_text, repo, req.config, req.split, req.text_column, req.rows,
+                pytorch_state.hf_token or os.getenv("HF_TOKEN"),
+            )
+        except Exception as exc:
+            # Hub errors may include signed download URLs.
+            reason = "Check Hub access, split, configuration and text column."
+            if isinstance(exc, ValueError) and str(exc).startswith("Text exceeds 32 MiB"):
+                reason = "Text exceeds 32 MiB. Choose fewer rows."
+            raise HTTPException(422, reason) from None
+        return {"path": path.as_posix(), "name": path.name, "type": "local", "rows": count, "reused": reused}
+
     @router.post("/v1/datasets/select")
     async def select_dataset_endpoint(req: DatasetSelectRequest) -> Any:
         """Activate dataset for live training, LoRA, and DAG pipeline."""
@@ -9912,7 +9936,21 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
                 },
             )
 
-        pytorch_state.load_training_data(p_str)
+        def activate_local():
+            with pytorch_state.worker_lock:
+                if pytorch_state.is_training:
+                    raise HTTPException(409, "Pause training before changing datasets.")
+                if not Path(p_str).is_file():
+                    raise HTTPException(404, "Dataset file not found.")
+                previous = pytorch_state.dataset_path
+                try:
+                    pytorch_state.load_training_data(p_str)
+                    pytorch_state._save_persisted_session_state()
+                except Exception:
+                    pytorch_state.dataset_path = previous
+                    raise HTTPException(422, "Cannot prepare this file. Check text and sequence length.") from None
+
+        await asyncio.to_thread(activate_local)
         return {
             "status": "success",
             "dataset_path": pytorch_state.dataset_path,
@@ -9966,13 +10004,13 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             "is_streaming": pytorch_state.is_streaming_hf,
             "dataset_name": pytorch_state.hf_dataset_name
             if pytorch_state.is_streaming_hf
-            else pytorch_state.dataset_name,
+            else (pytorch_state.dataset_name if pytorch_state.data_chunks else ""),
             "dataset_type": pytorch_state.dataset_type,
-            "config": pytorch_state.hf_config,
-            "split": pytorch_state.hf_split,
-            "text_column": pytorch_state.hf_text_column,
+            "config": pytorch_state.hf_config if pytorch_state.is_streaming_hf else None,
+            "split": pytorch_state.hf_split if pytorch_state.is_streaming_hf else None,
+            "text_column": pytorch_state.hf_text_column if pytorch_state.is_streaming_hf else None,
             "buffered_chunks": len(pytorch_state.hf_stream_buffer),
-            "stats": pytorch_state.hf_stream_stats,
+            "stats": pytorch_state.hf_stream_stats if pytorch_state.is_streaming_hf else {},
             "hf_token_configured": bool(pytorch_state.hf_token or os.environ.get("HF_TOKEN")),
             "active_batch_preview": pytorch_state.current_batch_preview,
         }

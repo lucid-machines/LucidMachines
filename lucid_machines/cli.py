@@ -362,6 +362,14 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         version=f"%(prog)s {__version__}",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available CLI Commands")
+    hub = subparsers.add_parser("hub", help="Search, cache or activate data through Polysom; streaming is experimental")
+    hub.add_argument("action", choices=["status", "search", "cache", "activate", "stream", "disk-stream"])
+    hub.add_argument("target", nargs="?", default="")
+    hub.add_argument("--port", type=int, default=8000)
+    hub.add_argument("--rows", type=int)
+    hub.add_argument("--split")
+    hub.add_argument("--subset")
+    hub.add_argument("--text-column")
     engine = subparsers.add_parser("engine", help="Use the running Polysom engine without loading a second model")
     engine.add_argument("operation", nargs="?", default="list", help="list, describe, chat, get, post, put, patch or delete")
     engine.add_argument("target", nargs="?", help="Filter, route (e.g. training/status), or quoted chat prompt")
@@ -1263,6 +1271,18 @@ def main() -> None:
                 print("Run kcx update --apply to upgrade a wheel installation.")
         except (OSError, ValueError, RuntimeError, KeyError, update_process.CalledProcessError) as exc:
             _cli_fail(str(exc), code=1, use_json=args.json, command="update")
+        return
+
+    if args.command == "hub":
+        import json as hub_json
+
+        from lucid_machines.engine_client import Hub
+
+        options = {"rows": args.rows, "split": args.split, "config": args.subset, "text_column": args.text_column}
+        try:
+            print(hub_json.dumps(Hub(args.port).call(args.action, args.target, **{k: v for k, v in options.items() if v is not None}), indent=2))
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
         return
 
     if args.command == "engine":
