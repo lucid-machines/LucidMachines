@@ -20,7 +20,7 @@ This inaugural release delivers five core engineering pillars (**R1–R5**):
 2. **R2 — Multi-Directional CentroidSteer Optimizer & Controlled 5-Seed Scientific Baseline Validation** (compared against `No-Steer Low-Rank`, `Memory-Matched Random Subspace`, and `Full-Rank AdamW`)
 3. **R3 — Core Package, Native C/AVX2/CUDA Engine, `.NET 10` Polysom Studio v1.0.0 Build, Cloud Colab L4 Kit & Asset Preservation Guardrails**
 4. **R4 — Defense-in-Depth Security Hardening & Regression Suite**
-5. **R5 — Project Website (`website/`), Local Launch Kit (`launch_kit/`) & `v1.0.0` Distribution Packaging**
+5. **R5 — Project Website (`website/`) & `v1.0.0` Distribution Packaging**
 
 ---
 
@@ -116,6 +116,5 @@ All performance metrics are verified and reported under the strict **5-Tier Benc
 | `dist/SHA256SUMS.txt` | Consolidated SHA-256 Checksum Manifest |
 | `cloud/lucid_machines_colab_runner.ipynb` | Colab Pro Runner (`Junkie-3B` L4 FP8 200-CU Sweet Spot + 3-Stage Curriculum) |
 | `website/` | React/Vite Project Website (`index.html`, `src/*`, `public/*`, `dist/*`) |
-| `launch_kit/` | Local Launch & Advertising Kit (`README.md`, `HERO_MESSAGING.md`, `LAUNCH_BLOG.md`, `SOCIAL_POSTS.md`, `AD_COPY_VARIANTS.md`, SVG cards) |
 | `docs/RELEASE_NAME_REPORT.md` & `docs/WORKFLOW_2.md` | R1 Conflict-Check Matrix, Non-Legal Disclaimer & Workflow 2 Compliance Guide |
 | `benchmarks/CENTROIDSTEER_UPGRADE_VALIDATION_REPORT.md` | Multi-Directional CentroidSteer 5-Seed Scientific Baseline Validation Report |

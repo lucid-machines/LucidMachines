@@ -65,7 +65,6 @@ LucidMachines/
 ├── studio/                     # Polysom Studio Frontend (studio/src/), .NET 10 WPF Host (studio/windows/) & Installers
 ├── models/                     # Triune architecture size templates (`models/configs/triune-*.json`) & `junkie.json` flagship model target
 ├── website/                    # React/Vite Project Website (index.html, src/, public/, SVG assets)
-├── launch_kit/                 # Local Launch & Advertising Kit (messaging, blog, social drafts, SVG cards)
 ├── benchmarks/                 # Hardware-verified empirical benchmark reports + M1 CentroidSteer validation report
 ├── papers/                     # Companion LaTeX manuscripts & compiled PDFs (Paper 1: CentroidSteer, Paper 2: Systems)
 ├── tests/                      # Unit, mathematical invariant, security regression, and Tiers 1–4 E2E suites (tests/e2e/)

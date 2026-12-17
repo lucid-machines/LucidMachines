@@ -504,7 +504,7 @@ def test_r4_gemini_header_only_key_and_untrusted_plugins_and_vllm(repo_root: Pat
 
 
 # ============================================================================
-# R5: Website, Local Launch Kit, Release Notes, Deployment Guide & Studio UI
+# R5: Website, Release Notes, Deployment Guide & Studio UI
 # ============================================================================
 
 
@@ -634,27 +634,11 @@ def test_r5_website_integrity_relative_links_and_live_http(repo_root: Path) -> N
 
 
 @pytest.mark.e2e
-def test_r5_launch_kit_release_notes_and_deployment_guide(repo_root: Path) -> None:
-    launch_dir = repo_root / "launch_kit"
-    assert launch_dir.is_dir(), "Missing launch_kit/ directory"
-    required_kit_files = (
-        "README.md",
-        "HERO_MESSAGING.md",
-        "LAUNCH_BLOG.md",
-        "SOCIAL_POSTS.md",
-        "AD_COPY_VARIANTS.md",
-    )
-    for fname in required_kit_files:
-        fpath = launch_dir / fname
-        assert fpath.is_file() and fpath.stat().st_size > 200, f"Missing or empty launch_kit/{fname}"
-
-    social_text = (launch_dir / "SOCIAL_POSTS.md").read_text(encoding="utf-8").lower()
-    for platform in ("linkedin", "hacker news", "reddit"):
-        assert platform in social_text, f"launch_kit/SOCIAL_POSTS.md missing draft for {platform}"
-    assert "x " in social_text or "twitter" in social_text or "x/" in social_text
-
-    kit_svgs = list(launch_dir.rglob("*.svg"))
-    assert len(kit_svgs) >= 1, "Expected SVG benchmark/architecture visual cards in launch_kit/"
+def test_r5_website_identity_release_notes_and_deployment_guide(repo_root: Path) -> None:
+    website = repo_root / "website"
+    for name in ("lucid-machines.png", "lucid-symbol.svg", "favicon.png", "apple-touch-icon.png", "og-image.png"):
+        asset = website / "public" / name
+        assert asset.is_file() and asset.stat().st_size > 0 and not asset.is_symlink(), name
 
     # RELEASE_NOTES.md and DEPLOYMENT_GUIDE.md
     rel_notes = repo_root / "RELEASE_NOTES.md"

@@ -93,6 +93,10 @@ cutlass/
 # Website
 website/node_modules/
 
+# Local design exports and campaign drafts. Deployed assets live in website/public.
+/brand/
+/launch_kit/
+
 # Agentic / Workspace private directives
 WORKSPACE_RULES.md
 AGENTIC_RULES.md
