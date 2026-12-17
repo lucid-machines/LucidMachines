@@ -1,0 +1,2133 @@
+{
+  "signature": "b669cbc13f9af22fde48625753819ac209dcd9c7d5f623d23cc85c5868d17c9f",
+  "trials": {
+    "sweep/adamw/0.0001/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.90433,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13080.5,
+      "elapsed_s": 31.314,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/adamw/0.0003/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.20812,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14679.6,
+      "elapsed_s": 27.903,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/adamw/0.0006/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.96085,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13457.8,
+      "elapsed_s": 30.436,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/adamw/0.001/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.89438,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13554.5,
+      "elapsed_s": 30.219,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/adamw/0.002/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.801,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14216.5,
+      "elapsed_s": 28.812,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/adamw_8bit/0.0001/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.8866,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14772.3,
+      "elapsed_s": 27.728,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "sweep/adamw_8bit/0.0003/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.21207,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14810.4,
+      "elapsed_s": 27.656,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "sweep/adamw_8bit/0.0006/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.99558,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14560.4,
+      "elapsed_s": 28.131,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "sweep/adamw_8bit/0.001/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.92146,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12844.1,
+      "elapsed_s": 31.89,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "sweep/adamw_8bit/0.002/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.84442,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12684.8,
+      "elapsed_s": 32.291,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "sweep/muon_adamw/0.0001/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.96456,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13421.3,
+      "elapsed_s": 30.519,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/muon_adamw/0.0003/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.0392,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12598.9,
+      "elapsed_s": 32.511,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/muon_adamw/0.0006/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.72575,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13014.6,
+      "elapsed_s": 31.472,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/muon_adamw/0.001/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.68592,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13812.2,
+      "elapsed_s": 29.655,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/muon_adamw/0.002/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.71692,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 14512.7,
+      "elapsed_s": 28.224,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "sweep/lion/3e-05/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 3e-05,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 8.92305,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 13324.8,
+      "elapsed_s": 30.74,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "sweep/lion/0.0001/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.55521,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12716.3,
+      "elapsed_s": 32.211,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "sweep/lion/0.0003/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.90679,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10252.6,
+      "elapsed_s": 39.951,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "sweep/lion/0.0006/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.82749,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 11252.2,
+      "elapsed_s": 36.402,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "sweep/lion/0.001/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.71534,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 15295.1,
+      "elapsed_s": 26.78,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "sweep/adafactor/0.0001/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 10.26153,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 9958.4,
+      "elapsed_s": 41.131,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "sweep/adafactor/0.0003/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 9.94065,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10083.4,
+      "elapsed_s": 40.621,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "sweep/adafactor/0.001/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 9.29014,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10714.9,
+      "elapsed_s": 38.227,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "sweep/adafactor/0.003/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 8.10087,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10446.6,
+      "elapsed_s": 39.209,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "sweep/adafactor/0.006/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.33129,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10064.6,
+      "elapsed_s": 40.697,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "sweep/galore_r16/0.0001/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.92896,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10448.8,
+      "elapsed_s": 39.201,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "sweep/galore_r16/0.0003/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.2104,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10749.0,
+      "elapsed_s": 38.106,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "sweep/galore_r16/0.0006/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.95453,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 11174.8,
+      "elapsed_s": 36.654,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "sweep/galore_r16/0.001/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.86458,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 11587.1,
+      "elapsed_s": 35.35,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "sweep/galore_r16/0.002/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.76098,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 10899.4,
+      "elapsed_s": 37.58,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "sweep/centroid_steer/0.0001/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.0001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.8745,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12231.7,
+      "elapsed_s": 33.487,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    },
+    "sweep/centroid_steer/0.0003/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.0003,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 7.13582,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12332.1,
+      "elapsed_s": 33.214,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    },
+    "sweep/centroid_steer/0.0006/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.0006,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.92394,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12372.0,
+      "elapsed_s": 33.107,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    },
+    "sweep/centroid_steer/0.001/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.86777,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12383.5,
+      "elapsed_s": 33.076,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    },
+    "sweep/centroid_steer/0.002/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44331,
+      "final_val_loss": 6.78736,
+      "diverged": false,
+      "tokens_trained": 409600,
+      "tok_per_s": 12319.1,
+      "elapsed_s": 33.249,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    },
+    "eval/adamw/0.002/42": {
+      "optimizer": "adamw",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.31128,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14261.6,
+      "elapsed_s": 71.801,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/adamw/0.002/1337": {
+      "optimizer": "adamw",
+      "seed": 1337,
+      "lr": 0.002,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.28873,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13105.3,
+      "elapsed_s": 78.136,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/adamw/0.002/2026": {
+      "optimizer": "adamw",
+      "seed": 2026,
+      "lr": 0.002,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.30771,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13356.4,
+      "elapsed_s": 76.668,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/adamw/0.002/777": {
+      "optimizer": "adamw",
+      "seed": 777,
+      "lr": 0.002,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.34904,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14460.3,
+      "elapsed_s": 70.815,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/adamw/0.002/1024": {
+      "optimizer": "adamw",
+      "seed": 1024,
+      "lr": 0.002,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.31198,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14807.0,
+      "elapsed_s": 69.157,
+      "peak_vram_mb": 2760.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 725520264,
+        "total_state_mb": 691.91,
+        "total_bytes_per_param": 7.9913,
+        "state_bytes_by_dtype": {
+          "float32": 725520264
+        },
+        "total_weight_plus_state_bytes_per_param": 11.9913,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/adamw_8bit/0.002/42": {
+      "optimizer": "adamw_8bit",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.34199,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13476.4,
+      "elapsed_s": 75.984,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "eval/adamw_8bit/0.002/1337": {
+      "optimizer": "adamw_8bit",
+      "seed": 1337,
+      "lr": 0.002,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.31908,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13122.2,
+      "elapsed_s": 78.036,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "eval/adamw_8bit/0.002/2026": {
+      "optimizer": "adamw_8bit",
+      "seed": 2026,
+      "lr": 0.002,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.39016,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13327.3,
+      "elapsed_s": 76.835,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "eval/adamw_8bit/0.002/777": {
+      "optimizer": "adamw_8bit",
+      "seed": 777,
+      "lr": 0.002,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.39448,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 13914.2,
+      "elapsed_s": 73.594,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "eval/adamw_8bit/0.002/1024": {
+      "optimizer": "adamw_8bit",
+      "seed": 1024,
+      "lr": 0.002,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.43185,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14027.0,
+      "elapsed_s": 73.002,
+      "peak_vram_mb": 2244.4,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 184740976,
+        "total_state_mb": 176.183,
+        "total_bytes_per_param": 2.0348,
+        "state_bytes_by_dtype": {
+          "uint8": 181203968,
+          "float32": 3537008
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0348,
+        "expert_state_bytes": 72316928,
+        "expert_state_mb": 68.967,
+        "expert_bytes_per_param": 2.0404
+      }
+    },
+    "eval/muon_adamw/0.001/42": {
+      "optimizer": "muon_adamw",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.24133,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 15498.9,
+      "elapsed_s": 66.069,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/muon_adamw/0.001/1337": {
+      "optimizer": "muon_adamw",
+      "seed": 1337,
+      "lr": 0.001,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.17092,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 12960.9,
+      "elapsed_s": 79.007,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/muon_adamw/0.001/2026": {
+      "optimizer": "muon_adamw",
+      "seed": 2026,
+      "lr": 0.001,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.21845,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14282.6,
+      "elapsed_s": 71.696,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/muon_adamw/0.001/777": {
+      "optimizer": "muon_adamw",
+      "seed": 777,
+      "lr": 0.001,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.19626,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14496.7,
+      "elapsed_s": 70.637,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/muon_adamw/0.001/1024": {
+      "optimizer": "muon_adamw",
+      "seed": 1024,
+      "lr": 0.001,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.22042,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 14584.3,
+      "elapsed_s": 70.212,
+      "peak_vram_mb": 2596.6,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 554077856,
+        "total_state_mb": 528.41,
+        "total_bytes_per_param": 6.1029,
+        "state_bytes_by_dtype": {
+          "float32": 554077856
+        },
+        "total_weight_plus_state_bytes_per_param": 10.1029,
+        "expert_state_bytes": 283545920,
+        "expert_state_mb": 270.41,
+        "expert_bytes_per_param": 8.0
+      }
+    },
+    "eval/lion/0.001/42": {
+      "optimizer": "lion",
+      "seed": 42,
+      "lr": 0.001,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.51225,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 25527.9,
+      "elapsed_s": 40.113,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "eval/lion/0.001/1337": {
+      "optimizer": "lion",
+      "seed": 1337,
+      "lr": 0.001,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.40134,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 16874.7,
+      "elapsed_s": 60.683,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "eval/lion/0.001/2026": {
+      "optimizer": "lion",
+      "seed": 2026,
+      "lr": 0.001,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.50089,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 24956.1,
+      "elapsed_s": 41.032,
+      "peak_vram_mb": 2393.0,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "eval/lion/0.001/777": {
+      "optimizer": "lion",
+      "seed": 777,
+      "lr": 0.001,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.36635,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 16424.4,
+      "elapsed_s": 62.346,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "eval/lion/0.001/1024": {
+      "optimizer": "lion",
+      "seed": 1024,
+      "lr": 0.001,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.68049,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 18031.2,
+      "elapsed_s": 56.79,
+      "peak_vram_mb": 2414.1,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 362759760,
+        "total_state_mb": 345.955,
+        "total_bytes_per_param": 3.9956,
+        "state_bytes_by_dtype": {
+          "float32": 362759760
+        },
+        "total_weight_plus_state_bytes_per_param": 7.9956,
+        "expert_state_bytes": 141772800,
+        "expert_state_mb": 135.205,
+        "expert_bytes_per_param": 4.0
+      }
+    },
+    "eval/adafactor/0.006/42": {
+      "optimizer": "adafactor",
+      "seed": 42,
+      "lr": 0.006,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.64673,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10829.3,
+      "elapsed_s": 94.559,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "eval/adafactor/0.006/1337": {
+      "optimizer": "adafactor",
+      "seed": 1337,
+      "lr": 0.006,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.67871,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10309.3,
+      "elapsed_s": 99.328,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "eval/adafactor/0.006/2026": {
+      "optimizer": "adafactor",
+      "seed": 2026,
+      "lr": 0.006,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.6268,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 9809.8,
+      "elapsed_s": 104.385,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "eval/adafactor/0.006/777": {
+      "optimizer": "adafactor",
+      "seed": 777,
+      "lr": 0.006,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.64417,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10046.2,
+      "elapsed_s": 101.929,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "eval/adafactor/0.006/1024": {
+      "optimizer": "adafactor",
+      "seed": 1024,
+      "lr": 0.006,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.66182,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10351.4,
+      "elapsed_s": 98.924,
+      "peak_vram_mb": 2069.8,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 1680776,
+        "total_state_mb": 1.603,
+        "total_bytes_per_param": 0.0185,
+        "state_bytes_by_dtype": {
+          "float32": 1680776
+        },
+        "total_weight_plus_state_bytes_per_param": 4.0185,
+        "expert_state_bytes": 645440,
+        "expert_state_mb": 0.616,
+        "expert_bytes_per_param": 0.0182
+      }
+    },
+    "eval/galore_r16/0.002/42": {
+      "optimizer": "galore_r16",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.25165,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10935.3,
+      "elapsed_s": 93.642,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "eval/galore_r16/0.002/1337": {
+      "optimizer": "galore_r16",
+      "seed": 1337,
+      "lr": 0.002,
+      "init_val_loss": 10.46108,
+      "final_val_loss": 6.27305,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10311.9,
+      "elapsed_s": 99.303,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "eval/galore_r16/0.002/2026": {
+      "optimizer": "galore_r16",
+      "seed": 2026,
+      "lr": 0.002,
+      "init_val_loss": 10.44083,
+      "final_val_loss": 6.26751,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10739.2,
+      "elapsed_s": 95.352,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "eval/galore_r16/0.002/777": {
+      "optimizer": "galore_r16",
+      "seed": 777,
+      "lr": 0.002,
+      "init_val_loss": 10.46755,
+      "final_val_loss": 6.31623,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10630.0,
+      "elapsed_s": 96.331,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "eval/galore_r16/0.002/1024": {
+      "optimizer": "galore_r16",
+      "seed": 1024,
+      "lr": 0.002,
+      "init_val_loss": 10.41567,
+      "final_val_loss": 6.29924,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 10932.6,
+      "elapsed_s": 93.664,
+      "peak_vram_mb": 2502.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 455183520,
+        "total_state_mb": 434.097,
+        "total_bytes_per_param": 5.0136,
+        "state_bytes_by_dtype": {
+          "float32": 455183520
+        },
+        "total_weight_plus_state_bytes_per_param": 9.0136,
+        "expert_state_bytes": 13209600,
+        "expert_state_mb": 12.598,
+        "expert_bytes_per_param": 0.3727
+      }
+    },
+    "eval/centroid_steer/0.002/42": {
+      "optimizer": "centroid_steer",
+      "seed": 42,
+      "lr": 0.002,
+      "init_val_loss": 10.44721,
+      "final_val_loss": 6.39162,
+      "diverged": false,
+      "tokens_trained": 1024000,
+      "tok_per_s": 11080.9,
+      "elapsed_s": 92.411,
+      "peak_vram_mb": 2202.2,
+      "memory": {
+        "total_params": 90789271,
+        "expert_params": 35443200,
+        "weight_bytes": 363157084,
+        "weight_mb": 346.334,
+        "weight_bytes_per_param": 4.0,
+        "weight_bytes_by_dtype": {
+          "float32": 363157084
+        },
+        "total_state_bytes": 135425136,
+        "total_state_mb": 129.151,
+        "total_bytes_per_param": 1.4916,
+        "state_bytes_by_dtype": {
+          "uint8": 98628608,
+          "float32": 36796528
+        },
+        "total_weight_plus_state_bytes_per_param": 5.4916,
+        "expert_state_bytes": 11386880,
+        "expert_state_mb": 10.859,
+        "expert_bytes_per_param": 0.3213
+      }
+    }
+  }
+}
