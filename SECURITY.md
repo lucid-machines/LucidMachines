@@ -6,7 +6,8 @@ The following versions of **Lucid Machines** (`lucid-machines` / the **Triune** 
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
+| 1.1.x   | :white_check_mark: |
+| 1.0.x   | :x:                |
 | < 1.0   | :x:                |
 
 ---
@@ -16,7 +17,7 @@ The following versions of **Lucid Machines** (`lucid-machines` / the **Triune** 
 We take the security of Lucid Machines, its model architecture, and Polysom Studio very seriously. If you discover a security vulnerability, please do **NOT** open a public issue.
 
 Instead, please send a private report to the maintainers:
-- **GitHub Security Advisories**: [`https://github.com/lucid-machines/triune/security/advisories`](https://github.com/lucid-machines/triune/security/advisories) (or `security@lucid-machines.org`)
+- **GitHub Security Advisories**: [`https://github.com/lucid-machines/LucidMachines/security/advisories`](https://github.com/lucid-machines/LucidMachines/security/advisories) (or `contact@lucidmachines.co`)
 - **Project Website**: `https://lucidmachines.co`
 - **Response Time**: We acknowledge receipt of vulnerability reports within 48 hours and strive to issue security advisories and patches within 7 business days.
 

@@ -1,7 +1,7 @@
 ﻿# Lucid Machines — Frontier Research & Architecture Roadmap (2024–2026)
 **Author**: `frontier_researcher` (Lucid Machines Research Collective)  
-**Date**: November 2026  
-**Status**: Formal Architectural Recommendation & Technical Specification  
+**Date**: November 2026 (status note added December 2026)
+**Status**: Formal Architectural Recommendation & Technical Specification — **mostly aspirational**; see [`ROADMAP.md`](ROADMAP.md) for what actually shipped in `v1.1.0` and what remains unimplemented (MLA in Cortex, radix/constant-state prompt cache, auxiliary-loss-free routing, full JEV predictive objective).
 **Target Systems**: `lucid_machines/model/`, `lucid_machines/ops/`, `lucid_machines/kernels/`, `lucid_machines/runtime/`, `lucid_machines/trainer/`
 
 ---

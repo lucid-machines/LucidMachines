@@ -1,6 +1,8 @@
-﻿# Lucid Machines v1.0.0 — Installation & Setup Guide
+﻿# Lucid Machines v1.1.0 — Installation & Setup Guide
 
-**Lucid Machines** (`lucid-machines` / `lucid_machines`) supports Windows, Linux, WSL2, and macOS. It includes both a Python SDK, unified **`kcx`** (**Polysom KCX**) CLI (with `polysom` / `lucid-machines` compatibility aliases), and a self-contained native Windows desktop workbench (**Polysom Studio v1.0.0**).
+**Lucid Machines** (`lucid-machines` / `lucid_machines`) supports Windows, Linux, WSL2, and macOS. It includes both a Python SDK, unified **`kcx`** (**Polysom KCX**) CLI (with `polysom` / `lucid-machines` compatibility aliases), and a self-contained native Windows desktop workbench (**Polysom Studio v1.1.0**).
+
+> **Release downloads (v1.1.0):** install the published `PolysomStudioSetup.exe`, Windows portable ZIP, Linux/macOS bundles, or Python wheel from [GitHub Releases](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.0). v1.1.0 Windows builds are unsigned; verify every asset against [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.0/SHA256SUMS.txt) before running it. Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0.
 
 ---
 
@@ -34,7 +36,7 @@ Requires the `.NET 10 SDK` and a C++17 compiler (MSVC / Clang / GCC) for the nat
 .\studio\studio_env\Scripts\python.exe csrc/build_native.py
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windows.ps1
 ```
-This publishes self-contained single-file executables to `studio/publish/` and produces `dist/PolysomStudio-1.0.0-win-x64.zip` along with a `.sha256` checksum manifest.
+This publishes self-contained single-file executables to `studio/publish/` and produces `dist/PolysomStudio-1.1.0-win-x64.zip` along with a `.sha256` checksum manifest.
 
 ---
 

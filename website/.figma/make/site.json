@@ -1,5 +1,5 @@
 {
-  "description": "Lucid Machines builds the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie model family, and Polysom Studio v1.0.0.",
+  "description": "Lucid Machines builds the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie research model family, and Polysom Studio 1.1.0.",
   "robots": {
     "index": true
   },

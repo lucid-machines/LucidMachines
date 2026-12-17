@@ -32,9 +32,20 @@ function requireReleaseArtifact(
   return artifact;
 }
 
+const windowsInstaller = releaseArtifacts.find(
+  (artifact) => artifact.filename === "PolysomStudioSetup.exe",
+);
 const windowsPortable = requireReleaseArtifact(
   (artifact) => artifact.os === "windows" && artifact.filename.endsWith(".zip"),
   "a Windows portable bundle",
+);
+const macosBundle = requireReleaseArtifact(
+  (artifact) => artifact.os === "macos" && artifact.filename.endsWith(".tar.gz"),
+  "a macOS application bundle",
+);
+const linuxBundle = requireReleaseArtifact(
+  (artifact) => artifact.os === "linux" && artifact.filename.endsWith(".tar.gz"),
+  "a Linux application bundle",
 );
 const pythonWheel = requireReleaseArtifact(
   (artifact) => artifact.filename.endsWith(".whl"),
@@ -81,8 +92,8 @@ const systems = [
     name: "Polysom Studio",
     category: "The workspace",
     description:
-      "From an architecture on a canvas to a model running on your machine. A native environment for training, fine-tuning, inspecting, and serving language models—with an interactive Triune Neural Atlas and 6 perceptual themes.",
-    features: ["Visual model builder", "Triune Neural Atlas", "6 perceptual themes"],
+      "From an architecture on a canvas to a model running on your machine. A native environment for training, fine-tuning, inspecting, and serving language models — with Hub dataset search, cache and activation, conversation search, and 6 perceptual themes.",
+    features: ["Visual model builder", "Hub dataset cache", "6 perceptual themes"],
     command: "kcx studio",
     link: releaseTag,
     action: `Download ${releaseManifest.tag}`,
@@ -725,7 +736,7 @@ export default function App() {
               className="dream-seal"
               data-magnetic=""
               href="#junkie"
-              aria-label="Discover Junkie, our upcoming model"
+              aria-label="Discover Junkie, our flagship research model"
             >
               <svg viewBox="0 0 140 140" aria-hidden="true">
                 <defs>
@@ -765,9 +776,11 @@ export default function App() {
 
           <a className="announcement page-gutter" href="#junkie">
             <span className="announcement-label">
-              <span className="status-dot" /> Live 1.57B phase
+              <span className="status-dot" /> v1.1.0 released
             </span>
-            <span>Junkie v2: 500M hit 28.23 PPL on RTX 5070 — now upcycled to 1.57B.</span>
+            <span>
+              Junkie v5: 2.35B NVFP4 MoE resident on one 8 GB RTX 5070 — evaluation in progress.
+            </span>
             <span className="announcement-action">
               Meet Junkie <Arrow />
             </span>
@@ -776,31 +789,31 @@ export default function App() {
 
         <section id="junkie" className="model-section">
           <div className="model-top page-gutter">
-            <SectionLabel number="01">The next model</SectionLabel>
+            <SectionLabel number="01">The research model</SectionLabel>
             <span className="model-status">
-              <i /> 500M Verified · 1.57B Active
+              <i /> 2.35B NVFP4 MoE · Evaluation in progress
             </span>
           </div>
           <div className="model-gallery page-gutter">
             <div className="model-content" data-reveal="">
               <div className="model-heading">
-                <span className="model-preface">Introducing</span>
+                <span className="model-preface">Research model</span>
                 <h2>
                   Junkie<span>01</span>
                 </h2>
                 <p>
-                  Our next step in
+                  Our flagship model
                   <br />
-                  machine intelligence.
+                  family, in the open.
                 </p>
               </div>
               <div className="model-description">
                 <p>
-                  Looped Split-Plasticity MoE trained end-to-end on a single 8 GB RTX 5070 (SM120):
-                  500M hit 28.23 PPL (up to 5,158 tok/s), reached 96.26% Conformal CALM+JEV exit
-                  agreement (2.5 loops saved), improved via zero-forgetting self-mutation
-                  (anchor_delta=0.0), and compressed 2.035x into 248,295 Hash Engrams before
-                  upcycling to 1.57B (397.28M active).
+                  Looped Split-Plasticity MoE trained on a single 8 GB RTX 5070 (SM120). The
+                  active v5 usable campaign runs a full 2.35B NVFP4 Mixture-of-Experts with 640
+                  experts resident in ~6.9 GB: dense-core CPT reached 3.4140 validation loss,
+                  NVFP4 MoE co-adaptation 3.4289, and chat SFT 1.7526. Downstream evaluation is
+                  still in progress; v1.1.0 does not include trained Junkie weights.
                 </p>
                 <button
                   ref={modalTrigger}
@@ -999,13 +1012,18 @@ export default function App() {
             {selectedOs === "windows" && (
               <div className="release-os-panel">
                 <div className="release-primary-actions">
-                  {releaseArtifacts.some(a => a.filename === "PolysomStudioSetup.exe") && (
-                    <a className="release-cta-link" href={`${releaseDownloadBase}/PolysomStudioSetup.exe`}>
+                  {windowsInstaller && (
+                    <a
+                      className="release-cta-link"
+                      href={`${releaseDownloadBase}/${windowsInstaller.filename}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
                       Install or update Windows Studio <Arrow />
                     </a>
                   )}
                   <a
-                    className="release-cta-link"
+                    className="release-cta-link secondary"
                     href={`${releaseDownloadBase}/${windowsPortable.filename}`}
                     target="_blank"
                     rel="noreferrer"
@@ -1014,9 +1032,10 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  For the portable Windows bundle, extract the ZIP to
-                  a user-writable folder, use the included launcher, and verify the SHA-256 digest
-                  below against{" "}
+                  v1.1.0 Windows builds are not code-signed yet; free SignPath Foundation
+                  signing and a Microsoft Store MSIX package are planned for v1.2.0. Until then
+                  SmartScreen may warn. Extract the portable ZIP to a user-writable folder, use
+                  the included launcher, and verify the SHA-256 digest against{" "}
                   <a
                     href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
@@ -1024,8 +1043,7 @@ export default function App() {
                   >
                     {releaseManifest.checksumFilename}
                   </a>
-                  . Windows may flag unsigned community software; only continue when the published
-                  digest matches the file you downloaded.
+                  . Only continue when the published digest matches the file you downloaded.
                 </p>
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
@@ -1052,6 +1070,14 @@ export default function App() {
                 <div className="release-primary-actions">
                   <a
                     className="release-cta-link"
+                    href={`${releaseDownloadBase}/${macosBundle.filename}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Download macOS Apple Silicon bundle <Arrow />
+                  </a>
+                  <a
+                    className="release-cta-link secondary"
                     href={releaseInstallerScript}
                     target="_blank"
                     rel="noreferrer"
@@ -1068,17 +1094,17 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  Build a standalone macOS <code>PolysomStudio.app</code> bundle with{" "}
-                  <code>kcx build-native</code>, or launch directly after installing. Verify the
-                  release artifacts against{" "}
+                  macOS builds are not notarized; Gatekeeper may require right-click &gt; Open or
+                  clearing the quarantine flag on the extracted app. Alternatively install the
+                  Python wheel in a fresh environment. Verify every download against{" "}
                   <a
                     href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
                     {releaseManifest.checksumFilename}
-                  </a>{" "}
-                  (SmartScreen only applies on Windows).
+                  </a>
+                  .
                 </p>
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
@@ -1107,6 +1133,14 @@ export default function App() {
                 <div className="release-primary-actions">
                   <a
                     className="release-cta-link"
+                    href={`${releaseDownloadBase}/${linuxBundle.filename}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Download Linux x86-64 bundle <Arrow />
+                  </a>
+                  <a
+                    className="release-cta-link secondary"
                     href={releaseInstallerScript}
                     target="_blank"
                     rel="noreferrer"
@@ -1123,9 +1157,10 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  Generate a portable Linux <code>AppDir</code> with <code>kcx build-native</code>{" "}
-                  or install the Python package directly. Verify integrity with{" "}
-                  <code>sha256sum -c {releaseManifest.checksumFilename}</code> before launching.
+                  Extract the portable Linux AppDir bundle, run the installer script, or install
+                  the Python wheel directly. Linux builds are also unsigned; verify integrity
+                  with <code>sha256sum -c {releaseManifest.checksumFilename}</code> before
+                  launching.
                 </p>
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
@@ -1570,7 +1605,7 @@ export default function App() {
               <span />
             </button>
           </div>
-          <p className="eyebrow">Frontier model / 500M Verified · 1.57B Active</p>
+          <p className="eyebrow">Frontier model / Junkie v5 usable campaign</p>
           <h2 id="model-dialog-title">
             Junkie<span>Model brief</span>
           </h2>
@@ -1578,24 +1613,33 @@ export default function App() {
             Looped Split-Plasticity MoE trained on consumer Blackwell 8 GB VRAM.
           </p>
           <p>
-            Junkie v2 combines adaptive recurrence (T=2..4), Conformal CALM+JEV early exiting
-            (96.26% certified agreement, 2.5 loops saved), Sleep Consolidation, DynamicTokenizer
-            2.035x Hash-Engram memory ingestion (248,295 engrams), and zero-forgetting
-            SelfMutationEngine evolution before upcycling from 500M (28.23 PPL) to 1.57B (397.28M
-            active) via LayerStreamingEngine.
+            Junkie v5 trains a full 2.35B NVFP4 Mixture-of-Experts (293.5M dense core +
+            2,015.2M routed experts across 640 experts) resident on one 8 GB RTX 5070: dense-core
+            CPT, NVFP4 MoE co-adaptation, balanced chat/copy/TIR SFT with pointer-copy
+            supervision, and self-play RLVR. Earlier v2 work established the 500M 10k-step base
+            (28.23 PPL), conformal CALM+JEV exits and the 500M to 1.57B upcycle.
           </p>
           <dl>
             <div>
               <dt>Current stage</dt>
-              <dd>500M 10k-step base complete (28.23 PPL) · 1.57B streaming phase active</dd>
+              <dd>
+                v5 usable campaign: 18d downstream MC/TIR evaluation in progress (partial;
+                adaptive-CALM comparison pending)
+              </dd>
             </div>
             <div>
               <dt>Technical foundation</dt>
-              <dd>Junkie v2 Looped MoE · CentroidSteer + Muon · DynamicTokenizer · Polysom KCX</dd>
+              <dd>
+                Junkie v5 Looped MoE · CentroidSteer + Muon · NVFP4 + LayerStreamingEngine ·
+                Polysom Hub / KCX
+              </dd>
             </div>
             <div>
               <dt>Release information</dt>
-              <dd>v1.0.0 training substrate open-source; 500M evolved &amp; 1.57B in training</dd>
+              <dd>
+                v1.1.0 (Dec 2026) is open source and unsigned; no trained weights included.
+                v1.2.0 plans SignPath signing, Store MSIX, PyPI and winget.
+              </dd>
             </div>
           </dl>
           <p className="dialog-note">
@@ -1604,11 +1648,11 @@ export default function App() {
           </p>
           <a
             className="primary-button"
-            href={`${repository}/tree/main/cloud`}
+            href={`${repository}/blob/main/docs/ROADMAP.md`}
             target="_blank"
             rel="noreferrer"
           >
-            Explore Junkie configs & Colab kit <Arrow />
+            Read the live roadmap <Arrow />
           </a>
         </div>
       </dialog>

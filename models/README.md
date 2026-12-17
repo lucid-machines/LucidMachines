@@ -1,6 +1,6 @@
-﻿# Lucid Machines — Triune Architecture Presets & Inaugural `Junkie` Configurations (`v1.0.0`)
+﻿# Lucid Machines — Triune Architecture Presets & Inaugural `Junkie` Configurations
 
-This directory contains architecture specifications and configuration files for the **Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` inside the `lucid_machines` package, plus `UniversalTransformer`), including the 12 `triune-*` architecture scale templates (`models/configs/triune-*.json`) and the dedicated configurations for **Junkie** (`models/configs/junkie-mini.json`, `junkie-1b.json`, `junkie-3b.json`, `junkie-7b.json`, and `junkie.json`), Lucid Machines' inaugural flagship model to be trained on the Triune architecture.
+This directory contains architecture specifications and configuration files for the **Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` inside the `lucid_machines` package, plus `UniversalTransformer`), including the 12 `triune-*` architecture scale templates (`models/configs/triune-*.json`) and the dedicated configurations for **Junkie** (`models/configs/junkie-mini.json`, `junkie-1b.json`, `junkie-3b.json`, `junkie-7b.json`, and `junkie.json`), Lucid Machines' inaugural flagship model family. Current training and evaluation status is tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ## Architecture Overview
 
@@ -24,7 +24,7 @@ This directory contains architecture specifications and configuration files for 
 
 ## Triune Architecture Size Templates (`models/configs/triune-*.json`)
 
-| Template Preset (`v1.0.0`) | Legacy Alias | Layers | Hidden Dim | Heads | Experts | Exit Layers | Target Tier |
+| Template Preset (introduced `v1.0.0`) | Legacy Alias | Layers | Hidden Dim | Heads | Experts | Exit Layers | Target Tier |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | `triune-tiny` | `triune-micro` | 4 | 192 | 3 | 2 + 1 shared | L2, L3 | Ultra-Light Edge / CI |
 | `triune-edge` | — | 6 | 256 | 4 | 4 + 1 shared | L2, L4 | Compact Edge / Laptop |
@@ -41,7 +41,7 @@ This directory contains architecture specifications and configuration files for 
 
 JSON configurations live in `models/configs/` (`triune-*.json` + `junkie.json`, all with `"architecture": "TriuneTransformer"` and `"model_type": "triune"`).
 
-> **Evaluated 90.79M Baseline Checkpoint**: All current end-to-end benchmarks evaluate the existing `90.79M` checkpoint (`checkpoints/triune_studio_step_36500_rescued.pt`, `step_40555`, **90,789,271** total / **64,206,871** active parameters per token), the 5-seed FineWeb-Edu cold-start LM benchmark (`Suite 3`, `0.264 B/p`, `2.2012` vs. `2.2472` `nosteer`, `p = 0.0112`, and `2.2585` `random_same_mem`, `p = 0.0006`), and the `75.8M` FineWeb-Edu continuation benchmark (`Suite 4`, `0.201 B/p`, `4.9934` vs. `4.9945` `nosteer`, `p = 0.0004`, `4.9945` `random_same_mem`, `p = 0.0005`, and `4.9954` `adamw`, `p = 0.0038`). **Junkie** (`models/configs/junkie*.json`) is Lucid Machines' inaugural flagship model prepared for training on the Triune architecture.
+> **Evaluated 90.79M Baseline Checkpoint**: All current end-to-end benchmarks evaluate the existing `90.79M` checkpoint (`checkpoints/triune_studio_step_36500_rescued.pt`, `step_40555`, **90,789,271** total / **64,206,871** active parameters per token), the 5-seed FineWeb-Edu cold-start LM benchmark (`Suite 3`, `0.264 B/p`, `2.2012` vs. `2.2472` `nosteer`, `p = 0.0112`, and `2.2585` `random_same_mem`, `p = 0.0006`), and the `75.8M` FineWeb-Edu continuation benchmark (`Suite 4`, `0.201 B/p`, `4.9934` vs. `4.9945` `nosteer`, `p = 0.0004`, `4.9945` `random_same_mem`, `p = 0.0005`, and `4.9954` `adamw`, `p = 0.0038`). **Junkie** (`models/configs/junkie*.json`) defines the inaugural flagship target presets. The active **Junkie v5 usable** research campaign trains a separate **2.35B NVFP4 MoE** (`293.5M` dense core + `2,015.2M` routed experts across `640` experts) on one 8 GB RTX 5070; it is not yet a usable model, the `v1.1.0` release ships no trained Junkie weights, and 18d evaluation is incomplete. See [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ## Loading Models
 

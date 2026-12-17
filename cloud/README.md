@@ -1,6 +1,6 @@
-# Lucid Machines `v1.0.0` — Cloud GPU Runner Guide (`Junkie-3B` Colab L4 Sweet Spot, `Junkie-1B`, `Junkie-Mini` & Flagship `Junkie-7B`)
+# Lucid Machines `v1.1.0` — Cloud GPU Runner Guide (`Junkie-3B` Colab L4 Sweet Spot, `Junkie-1B`, `Junkie-Mini` & Flagship `Junkie-7B`)
 
-This directory provides turnkey cloud-GPU training, curriculum orchestration, and **Polysom Studio v1.0.0** remote inspection workflows for **Lucid Machines** (`TriuneTransformer` architecture, `CentroidSteer` optimizer, and inaugural `Junkie` models; [https://lucidmachines.co](https://lucidmachines.co) · [https://github.com/lucid-machines/triune](https://github.com/lucid-machines/triune)).
+This directory provides turnkey cloud-GPU training, curriculum orchestration, and **Polysom Studio v1.1.0** remote inspection workflows for **Lucid Machines** (`TriuneTransformer` architecture, `CentroidSteer` optimizer, and inaugural `Junkie` models; [https://lucidmachines.co](https://lucidmachines.co) · [https://github.com/lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines)). Current Junkie v5 research status is tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ---
 
@@ -47,13 +47,13 @@ To maximize reasoning, coding, and mathematical density per compute unit without
 Open **`cloud/lucid_machines_colab_runner.ipynb`** in Google Colab Pro (`L4 24GB` or `A100 80GB`):
 
 1. **Cell 1 — Hardware & Google Drive Mount:** Verifies CUDA/BF16/FP8 capability and mounts Google Drive at `/content/drive/MyDrive/LucidMachines/checkpoints` for persistent checkpoints across sessions.
-2. **Cell 2 — Install `lucid-machines` (`v1.0.0`):** Clones `release/lucid-machines-v1.0.0`, installs dependencies, and runs dry-run memory verification on `junkie-3b` and `junkie-1b`.
+2. **Cell 2 — Install `lucid-machines` (`v1.1.0`):** Clones the `v1.1.0` tag (override with `LUCID_MACHINES_BRANCH`), installs dependencies, and runs dry-run memory verification on `junkie-3b` and `junkie-1b`.
 3. **Cell 3 — #1 Sweet Spot: Train `Junkie-3B` on Colab L4 (`--use_fp8 --depth_mode dynamic`):** Runs the 16-expert `2.99B` sparse MoE (`206.73M` dynamic active, `10.10 GiB` FP8 static) with automatic Drive checkpoint resume.
 4. **Cell 4 — Train `Junkie-1B` (`1.16B` Total / `374.99M` Expected Active):** Runs `models/configs/junkie-1b.json` (`4.79 GiB` FP8 / `5.87 GiB` BF16 static).
 5. **Cell 5 — Train `Junkie-Mini` (`535.10M` Total / `230.81M` Expected Active):** Fast single-GPU training on L4 / T4 / A100 (`3.12 GiB` BF16 static).
 6. **Cell 6 — Train Flagship `Junkie-7B` (`7.40B` Total / `1.95B` Expected Active):** Runs `models/configs/junkie-7b.json` on A100-80GB (`34.49 GiB` BF16 static; automatically enables `--streaming` on `< 45 GiB` GPUs).
 7. **Cell 7 — CentroidSteer 5-Seed Scaling Validation:** Runs `benchmarks/validate_centroid_steer_upgrade.py` across 5 seeds (`42 1337 2026 777 1024`) against `No-Steer Low-Rank`, `Memory-Matched Random Subspace`, and `Full-Rank AdamW`.
-8. **Cell 8 — Live Polysom Studio v1.0.0 Inside Colab:** Starts `kcx serve --host 127.0.0.1 --port 8000` (or `lucid-machines serve`) and exposes Polysom Studio via `google.colab.output.serve_kernel_port_as_window(8000)`, `serve_kernel_port_as_iframe(8000)`, and `google.colab.kernel.proxyPort(8000)`.
+8. **Cell 8 — Live Polysom Studio v1.1.0 Inside Colab:** Starts `kcx serve --host 127.0.0.1 --port 8000` (or `lucid-machines serve`) and exposes Polysom Studio via `google.colab.output.serve_kernel_port_as_window(8000)`, `serve_kernel_port_as_iframe(8000)`, and `google.colab.kernel.proxyPort(8000)`.
 
 ---
 

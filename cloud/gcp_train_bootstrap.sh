@@ -17,8 +17,8 @@ CHECKPOINT_DIR="${HOME}/lucid_checkpoints"
 GCS_BUCKET=""
 PORT=8000
 REPO_DIR="${HOME}/TriuneTransformer"
-REPO_URL="${LUCID_MACHINES_REPO_URL:-https://github.com/lucid-machines/triune.git}"
-BRANCH="release/lucid-machines-v1.0.0"
+REPO_URL="${LUCID_MACHINES_REPO_URL:-https://github.com/lucid-machines/LucidMachines.git}"
+BRANCH="${LUCID_MACHINES_BRANCH:-v1.1.0}"
 
 usage() {
   cat <<'EOF'

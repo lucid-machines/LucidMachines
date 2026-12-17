@@ -1,4 +1,4 @@
-# Lucid Machines (`v1.0.0`) — Publication Readiness Checklist
+# Lucid Machines (`v1.1.0`) — Publication Readiness Checklist
 
 > **SAFETY BANNER — NO UNAUTHORIZED EXTERNAL SUBMISSION**
 > Do **NOT** submit manuscripts to arXiv, OpenReview, conferences, workshops, Zenodo, or email, and do **NOT** execute `git push` or modify live release/website deployments without explicit user confirmation. All build, verification, and tarball staging workflows in `papers/` are strictly local until authorized.
@@ -24,7 +24,7 @@ Verify every gate criterion passes:
   - Verify split licensing notice is intact: **CC BY 4.0** (manuscripts & figures) and **Apache 2.0** (code & benchmark drivers in `lucid_machines/`, matching root `LICENSE`).
   - Verify `Ethics, Broader Impact, & Compute Disclosure` section is intact (`NVIDIA GeForce RTX 5070 Laptop GPU, 7.93 GiB VRAM`, `<2` GPU-hours / sub-hour microbenchmarks + `61.04 s` KL rescue, public `HuggingFaceFW/fineweb-edu` `sample-10BT` provenance, zero PII/human-subjects collection).
 - [ ] **Staged arXiv tarballs**: `papers/dist/arxiv/paper1_centroidsteer-arxiv.tar.gz` and `papers/dist/arxiv/paper2_triune_systems-arxiv.tar.gz` (gitignored via `.gitignore:20:dist/`) contain ONLY `main.tex` (with generated `.bbl` bibliography inlined for `pdflatex` + Tectonic compatibility) and referenced `figures/*.pdf`, with self-compile verification passing at exit `0`.
-- [ ] **Website artifact sync**: `website/papers/{centroidsteer.pdf, triune_architecture.pdf, paper1_centroidsteer.tex, paper2_triune_systems.tex}` match `papers/` SHA-256 hashes identically.
+- [ ] **Website artifact sync**: `website/papers/{centroidsteer.pdf, triune_architecture.pdf, paper1_centroidsteer.tex, paper2_triune_systems.tex}` and `website/public/papers/{centroidsteer.pdf, triune_architecture.pdf}` match the published `papers/` sources (or the `v1.1.0` release PDFs) by SHA-256.
 
 ---
 
@@ -59,7 +59,7 @@ Submit **Paper 1 before Paper 2** so Paper 2 can cite Paper 1's real arXiv ident
 - **Template Migration**:
   1. Replace `\documentclass[10pt,twocolumn,letterpaper]{article}` and `geometry` with target venue style (`icml2026.sty`, `neurips_2026.sty`, or `iclr2027_conference.sty`).
   2. Switch `\usepackage{cite}` + `\bibliographystyle{IEEEtran}` to `natbib` (`\citep`/`\citet`) + venue `.bst` (`icml2026.bst`, `plainnat`, `iclr2027_conference.bst`) pointing directly to `papers/paper1_centroidsteer/references.bib`.
-  3. **Double-blind anonymization**: Remove/redact `Yash Bhardwaj`, `Lucid Machines`, `founder@lucidmachines.co`, `lucidmachines.co`, `github.com/lucid-machines/triune`, and identifying `Junkie` / `lucid_machines` paths during anonymous review (restore for camera-ready).
+  3. **Double-blind anonymization**: Remove/redact `Yash Bhardwaj`, `Lucid Machines`, `founder@lucidmachines.co`, `lucidmachines.co`, `github.com/lucid-machines/LucidMachines`, and identifying `Junkie` / `lucid_machines` paths during anonymous review (restore for camera-ready).
   4. Verify main-text page budget (typically 8–9 pages; move secondary proof details or per-seed tables to Appendix).
 
 ### Paper 2 (`Triune`)
@@ -75,7 +75,7 @@ Submit **Paper 1 before Paper 2** so Paper 2 can cite Paper 1's real arXiv ident
 
 ## Gate 4 — Reproducibility & Artifact Release Alignment
 
-Ensure the `v1.0.0` release tag (`pyproject.toml`, `dist/SHA256SUMS.txt`) aligns with all cited experimental artifacts:
+Ensure the `v1.1.0` release tag (`pyproject.toml`, published `SHA256SUMS.txt`) aligns with all cited experimental artifacts. The `v1.1.0` release contains no trained Junkie weights; Junkie claims must cite the separate research artifacts/checkpoints once released:
 - **Core Benchmark JSONs (`benchmarks/`)**:
   - Paper 1: `centroidsteer_upgrade_results.json`, `CENTROIDSTEER_UPGRADE_VALIDATION_REPORT.md`, `optimizer_benchmark_results.json`, `convergence_100_steps_results.json`, `moe_convergence_100_steps_results.json`, `triangular_qr_residual_results.json`
   - Paper 2: `checkpoint_rescue_results.json`, `calm_calibration.json`, `full_model_e2e.json`, `layer_streaming_results.json`, `genuine_unsloth_vs_triune_results.json`, `benchmark_results.json`, `long_context_results.json`, `parallelism_benchmark_results.json`, `moe_ffn_sparse_vs_dense.json`, `mqar_associative_recall_results.json`
@@ -84,7 +84,7 @@ Ensure the `v1.0.0` release tag (`pyproject.toml`, `dist/SHA256SUMS.txt`) aligns
   - Preserved checkpoints: `checkpoints/triune_studio_step_36500_rescued.pt` (`step_40555`), `checkpoints/session_state.json`.
 - **Verified Software & Hardware Environment**:
   - `NVIDIA GeForce RTX 5070 Laptop GPU` (`7.93 GiB` VRAM, CC `12.0`), `Python 3.14.7`, `PyTorch 2.14.1+cu132`, `CUDA 13.2`.
-- **Archival DOI (Optional)**: Mint a Zenodo archival DOI tied to the tagged GitHub Release `v1.0.0` after external authorization.
+- **Archival DOI (Optional)**: Mint a Zenodo archival DOI tied to the tagged GitHub Release `v1.1.0` after external authorization.
 
 ---
 
@@ -122,7 +122,7 @@ M6 copies the rebuilt PDFs from `website/papers/` into `website/public/papers/` 
   title={CentroidSteer: Activation-Guided Low-Rank Subspace Optimization on the Stiefel Manifold for Sparse Mixture-of-Experts},
   author={Bhardwaj, Yash},
   note={Lucid Machines Preprint (CC BY 4.0)},
-  url={https://github.com/lucid-machines/triune},
+  url={https://github.com/lucid-machines/LucidMachines},
   year={2026}
 }
 ```
@@ -147,7 +147,7 @@ M6 copies the rebuilt PDFs from `website/papers/` into `website/public/papers/` 
   title={Triune: A Memory-Virtualizing and Constant-State Transformer Architecture for Long-Context Autoregressive Models},
   author={Bhardwaj, Yash},
   note={Lucid Machines Preprint (CC BY 4.0)},
-  url={https://github.com/lucid-machines/triune},
+  url={https://github.com/lucid-machines/LucidMachines},
   year={2026}
 }
 ```

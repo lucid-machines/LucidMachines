@@ -39,7 +39,7 @@ Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run
 - **Core architecture and kernels (`v1.0.0`, Nov 2026):** Triune 3-tier architecture (`TriuneTransformer`, `VectorisedGLA`, `MoE_FFN`, 3-exit CALM), native C/AVX2/CUDA/Triton operator engine, `LayerStreamingEngine`, 3-tier `CentroidSteerOptimizer` (Muon + CentroidSteer + AdamW), NVFP4/FP8 quantization, self-speculative decoding, `compress_mode`, Polysom Studio desktop app + WPF/Inno installer, KCX CLI.
 - **Junkie scale-up so far:** `494.08M` looped MoE pretrain (10,000 steps) upcycled to `2.35B` (`293.5M` dense core + `2,015.2M` across 640 NVFP4 experts) resident in ~6.9 GB.
 - **v1.1.0 (Dec 2026):** Hub search/cache/activate across Polysom Studio, KCX, and Python (`engine_client.Hub`, `/v1/datasets/*`), shared Hub cache + selection, Studio conversation search and command palette, agent approval checkpoints, pointer-copy supervision preservation and best-checkpoint healing, resumable optimizer sweeps, offline eval isolation, native-engine ARM guard (`engine.cpp`), CI green on Python 3.10-3.13 + Windows packaging + website + papers.
-- **Release engineering:** release workflow builds Python wheel/sdist, Windows installer/ZIP, Linux AppDir, macOS app bundle, papers PDFs, and `SHA256SUMS.txt`, then stages a draft GitHub release. v1.1.0 release run is waiting on a macOS arm64 GitHub runner.
+- **Release engineering:** release workflow builds Python wheel/sdist, Windows installer/ZIP, Linux AppDir, macOS app bundle, papers PDFs, and `SHA256SUMS.txt`, then stages a draft GitHub release. `v1.1.0` was published on 2026-12-17 with 8 assets + `SHA256SUMS.txt` (Windows unsigned; no trained Junkie weights); PyPI publishing (OIDC Trusted Publishing), winget manifest generation/submission, and the website manifest are wired and gated where noted.
 
 ---
 
@@ -83,10 +83,10 @@ Preprints live in `papers/` (CC BY 4.0), software in the repo (Apache-2.0). Plan
 
 ### Now (v1.1.x)
 - [x] CI green on Python 3.10-3.13, Windows packaging, website, papers for `v1.1.0`.
-- [ ] Publish `v1.1.0` GitHub release from the draft workflow.
+- [x] Publish `v1.1.0` [GitHub release](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.0) with checksums; update website release manifest.
 - [ ] Add per-task checkpointing/resume to `scripts/eval_downstream.py`; relaunch 18d under a supervisor.
 - [ ] Complete 18d: track 1 + track 2 MC evals, GSM8K TIR, `release/hf_junkie_v5_usable`, leaderboard kit, and per-task deltas (`adaptive_calm` vs `loops_2`).
-- [ ] Add "Verify this download / unsigned until v1.2.0" section to `docs/releases/v1.1.0.md` and README.
+- [x] Add "Download verification (this release is unsigned)" section to `docs/releases/v1.1.0.md` and README/website docs.
 - [ ] Submit SignPath Foundation application.
 
 ### v1.2.0 (distribution + visibility)
