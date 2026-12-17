@@ -40,7 +40,7 @@ kcx serve --port 8000
 ### Release & verification
 
 - v1.1.0 ships Windows installer/portable ZIP (unsigned; no code signing yet), Linux x86-64 AppDir bundle, macOS Apple Silicon bundle (not notarized), Python wheel/sdist, and papers PDFs.
-- Verify downloads against [SHA256SUMS.txt](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.0/SHA256SUMS.txt) or the [release manifest](https://lucidmachines.co/release-manifest.json).
+- Verify downloads against [SHA256SUMS.txt](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.0/SHA256SUMS.txt) or the [website release manifest](https://github.com/lucid-machines/LucidMachines/blob/main/website/release-manifest.json).
 - PyPI Trusted Publishing and winget manifest submission are wired in CI but pending external account/secret setup. v1.2.0 plans free SignPath Foundation Windows signing and a Microsoft Store MSIX package.
 
 ## Research & Artifacts
