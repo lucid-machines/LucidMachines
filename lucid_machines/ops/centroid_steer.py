@@ -50,10 +50,12 @@ def batched_qr(
         L2, info2 = torch.linalg.cholesky_ex(Gram2)
         cholesky_fail_mask = (info1 != 0) | (info2 != 0)
 
-        # Condition ratio monitoring on refined Cholesky factor: kappa(A_2) approx max(L2_ii^2) / min(L2_ii^2)
-        L2_diag = L2.diagonal(dim1=1, dim2=2)
-        L2_diag_sq = L2_diag * L2_diag
-        cond_ratio = L2_diag_sq.max(dim=-1).values / L2_diag_sq.min(dim=-1).values.clamp_min(1e-12)
+        # Condition ratio monitoring on the preconditioning factor of the column-normalized input:
+        # kappa(Y) approx max(L1_ii^2) / min(L1_ii^2). The refined factor L2 is near identity by
+        # construction (sCholQR2), so monitoring it cannot reveal rank-deficient inputs.
+        L1_diag = L1.diagonal(dim1=1, dim2=2)
+        L1_diag_sq = L1_diag * L1_diag
+        cond_ratio = L1_diag_sq.max(dim=-1).values / L1_diag_sq.min(dim=-1).values.clamp_min(1e-12)
         cond_fail_mask = cond_ratio >= cond_threshold
 
         # Solve triangular system L2 Q^T = Q1_norm^T

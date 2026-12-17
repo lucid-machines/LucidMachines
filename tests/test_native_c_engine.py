@@ -44,7 +44,7 @@ def test_native_c_direct_entrypoints_when_loaded():
     if not is_native_c_available():
         return
     info = get_native_c_info()
-    assert any(v in str(info["version"]) for v in ("1.0.0", "3.0.0"))
+    assert str(info["version"]).startswith(lucid_machines.__version__)
 
     # 1. Native C AVX2 CentroidSteer update
     P = torch.ones((8, 64), dtype=torch.float32)

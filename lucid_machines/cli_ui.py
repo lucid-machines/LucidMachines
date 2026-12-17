@@ -551,6 +551,7 @@ COMMAND_GROUPS = {
     "Studio and workspace": {
         "studio": "Open Polysom Studio",
         "engine": "Use the running Studio engine",
+        "hub": "Search, cache or activate datasets",
         "serve": "Start the API and web interface",
         "agent": "Run a workspace agent",
         "workspace": "Search files, Git and the index",
