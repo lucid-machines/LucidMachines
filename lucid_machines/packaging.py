@@ -35,7 +35,7 @@ def _bundle_workspace_runtime(bundle_root: Path, workspace: Path) -> None:
     bundle_root.mkdir(parents=True, exist_ok=True)
     ignore_patterns = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", "studio_env", ".venv", ".git")
 
-    for dir_rel in ("lucid_machines", "studio/src", "studio/installer", "models", "docs"):
+    for dir_rel in ("lucid_machines", "studio/src", "studio/installer", "models", "docs", "scripts"):
         src_dir = workspace / dir_rel
         dst_dir = bundle_root / dir_rel
         if src_dir.is_dir():
@@ -47,8 +47,6 @@ def _bundle_workspace_runtime(bundle_root: Path, workspace: Path) -> None:
         "pyproject.toml",
         "README.md",
         "requirements.txt",
-        "scripts/launch_studio.py",
-        "scripts/benchmark_inference.py",
     ):
         src_file = workspace / file_rel
         if src_file.is_file():
@@ -302,9 +300,9 @@ def build_macos_native(workspace: Path = WORKSPACE_ROOT) -> Dict[str, Any]:
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>

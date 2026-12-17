@@ -1,4 +1,12 @@
-# Deployment & Release Publishing Guide — Lucid Machines `v1.0.0`
+# Release workflow for v1.1.0 and later
+
+1. Match package, Studio and website versions. Write `docs/releases/vX.Y.Z.md` before tagging. Run the release workflow manually for a build-only check.
+2. After CI succeeds, push the matching tag to create a draft. Verify the downloaded files against SHA256SUMS.txt and test an upgrade from the previous version before publishing the draft on GitHub.
+3. Publishing triggers `packages.yml`, which verifies the published distributions and builds GHCR images tagged `X.Y.Z-cpu` and `X.Y.Z-cu128`. They are separate runtime targets, not universal GPU images.
+4. For PyPI, configure a trusted publisher for `lucid-machines/LucidMachines`, workflow `packages.yml`, environment `pypi`, project `lucid-machines`. Enable repository variable `PYPI_ENABLED=true` after setup. For a previously published release, dispatch the workflow with the tag and destination `pypi`.
+5. Update `website/release-manifest.json` using the published filenames and SHA-256 digests. Verify with `npm --prefix website run check:release-manifest` and build before deploying the new links.
+
+## Archived v1.0.0 deployment guide
 
 This guide provides step-by-step, reproducible instructions for building, verifying, signing, and deploying all **Lucid Machines v1.0.0** (the **Triune** architecture **`TriuneTransformer`**, inaugural flagship model configurations **`Junkie` / `Junkie-7B` / `Junkie-3B` / `Junkie-1B` / `Junkie-Mini`**, **`kcx`** CLI, & **Polysom Studio v1.0.0**) release artifacts across **GitHub Releases**, **GitHub Pages**, **PyPI**, **Vercel / Netlify / Cloudflare Pages**, **Hugging Face Hub**, **Google Colab Pro**, and the **Windows Native Polysom Studio Installer**.
 

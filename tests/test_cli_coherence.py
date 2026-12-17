@@ -57,6 +57,7 @@ def test_cli_version_flag_and_dynamic_prog() -> None:
 def test_cli_train_help_and_dry_run_forwarding() -> None:
     proc_help = subprocess.run(
         [sys.executable, "-m", "lucid_machines", "train", "--help"],
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -68,6 +69,7 @@ def test_cli_train_help_and_dry_run_forwarding() -> None:
 
     proc_dry = subprocess.run(
         [sys.executable, "-m", "lucid_machines", "train", "--model_config", "junkie-3b", "--dry-run"],
+        encoding="utf-8",
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,

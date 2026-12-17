@@ -422,9 +422,9 @@ def test_frontend_themes_ps_classes_and_hygiene_invariants():
     for cls_name in ps_classes:
         assert cls_name in APP_JS, f"CSS class {cls_name} is not wired in studio/src/app.js"
 
-    # Inaugural v1.0.0 framing (no stale v3.0.0 or CentroidSteer v3 copy)
-    assert "Polysom Studio v1.0.0" in APP_JS
-    assert "v=1.0.0" in INDEX_HTML
+    from lucid_machines import __version__
+    assert f"Polysom Studio v{__version__}" in APP_JS
+    assert f"v={__version__}" in INDEX_HTML
     assert "3.0.0" not in APP_JS
     assert "3.0.0" not in INDEX_HTML
     assert "CentroidSteer v3" not in APP_JS

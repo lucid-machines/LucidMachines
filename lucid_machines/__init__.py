@@ -7,7 +7,7 @@ import os
 import sys
 from typing import Any
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Ensure UTF-8 standard streams on Windows pipes/consoles so Unicode log symbols never raise UnicodeEncodeError
 os.environ.setdefault("PYTHONUTF8", "1")

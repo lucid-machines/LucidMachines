@@ -1,0 +1,90 @@
+name: Publish stable packages
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable tag, e.g. v1.1.0
+        required: true
+      destination:
+        type: choice
+        options: [ghcr, pypi]
+        required: true
+permissions:
+  contents: read
+jobs:
+  fetch:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.assets.outputs.version }}
+    steps:
+      - id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          version=${TAG#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          jq -e '.draft == false and .prerelease == false' release.json
+          mkdir dist
+          for name in "lucid_machines-$version-py3-none-any.whl" "lucid_machines-$version.tar.gz"; do
+            digest=$(jq -er --arg name "$name" '.assets[] | select(.name==$name) | .digest' release.json)
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 1
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$name" -D dist
+            echo "${digest#sha256:}  dist/$name" | sha256sum -c -
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+  pypi:
+    needs: fetch
+    if: inputs.destination == 'pypi' || (github.event_name == 'release' && vars.PYPI_ENABLED == 'true')
+    environment: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+  ghcr:
+    needs: fetch
+    if: inputs.destination == 'ghcr' || github.event_name == 'release'
+    strategy:
+      matrix:
+        runtime: [cpu, cu128]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+          path: dist/
+      - name: Build and verify KCX
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          VERSION: ${{ needs.fetch.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION-$RUNTIME"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          docker build -f Dockerfile --build-arg RUNTIME="$RUNTIME" -t "$image" dist
+          docker run --rm "$image" --version | grep -F "$VERSION"
+          docker run --rm --entrypoint python "$image" -c "import torch; assert bool(torch.version.cuda) == ('$RUNTIME' != 'cpu')"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - run: docker push "$IMAGE"

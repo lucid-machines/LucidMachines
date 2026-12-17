@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -221,6 +222,7 @@ def test_train_cli_help_and_parser_flags() -> None:
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
@@ -348,10 +350,9 @@ def test_cloud_artifacts_structure_and_hygiene() -> None:
         assert token in sh_text
     assert 'STEER_MODE="centroid"' in sh_text
     bash_bin = shutil.which("bash")
-    if bash_bin:
+    if bash_bin and os.name != "nt":  # Windows' WSL launcher cannot parse native paths.
         chk = subprocess.run([bash_bin, "-n", str(sh_path)], capture_output=True, text=True, check=False)
-        if chk.returncode == 0:
-            assert chk.returncode == 0
+        assert chk.returncode == 0, chk.stderr
 
     # 3. README: Colab Pro primary, exact measured params/VRAM, 3-stage curriculum, GCP optional templates
     readme_text = readme_path.read_text(encoding="utf-8")

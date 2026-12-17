@@ -740,15 +740,20 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     install_parser.add_argument(
         "--cuda",
         default="auto",
-        choices=("auto", "13.2", "13.0", "12.6", "12.4", "12.1", "11.8", "cpu"),
+        choices=("auto", "13.2", "13.0", "12.8", "12.6", "12.4", "12.1", "11.8", "cpu"),
         help="CUDA wheel target",
     )
     install_parser.add_argument("--verify", action="store_true", help="Verify existing installation health only")
+    install_parser.add_argument("--runtime-only", action="store_true", help="Verify or repair PyTorch in KCX's current environment")
     install_parser.add_argument("--skip-torch", action="store_true", help="Skip PyTorch wheel installation")
     install_parser.add_argument("--no-launch", action="store_true", help="Do not launch Studio after installation")
     install_parser.add_argument("-y", "--yes", action="store_true", help="Run unattended without GUI prompt")
 
     # 16. Doctor / Info command
+    update_parser = subparsers.add_parser("update", help="Check for a stable release or upgrade KCX")
+    update_parser.add_argument("--apply", action="store_true", help="Install the verified wheel in this Python environment")
+    update_parser.add_argument("--json", action="store_true", help="Print release metadata")
+
     doctor_parser = subparsers.add_parser(
         "doctor",
         aliases=["info"],
@@ -1235,6 +1240,30 @@ def main() -> None:
 
     parser = build_cli_parser(prog=prog)
     args = parser.parse_args(argv)
+
+    if args.command == "update":
+        import subprocess as update_process
+
+        from lucid_machines.updates import check_update, install_update
+
+        try:
+            info = check_update()
+            if args.apply and args.json:
+                parser.error("--json is for update checks only")
+            if args.json:
+                import json as update_json
+                print(update_json.dumps(info))
+            elif not info["available"]:
+                print(f"KCX {info['current']} · No newer stable release.")
+            elif args.apply:
+                install_update(info)
+                print(f"Installed {info['latest']}. Restart KCX to use it.")
+            else:
+                print(f"KCX {info['current']} -> {info['latest']}  {info['release']}")
+                print("Run kcx update --apply to upgrade a wheel installation.")
+        except (OSError, ValueError, RuntimeError, KeyError, update_process.CalledProcessError) as exc:
+            _cli_fail(str(exc), code=1, use_json=args.json, command="update")
+        return
 
     if args.command == "engine":
         from lucid_machines.engine_client import run
@@ -2820,7 +2849,22 @@ def main() -> None:
             if setup_exe is not None
             else (installer_script.parents[2] if installer_script else Path.cwd())
         )
-        if sys.platform == "win32" and setup_exe is not None and not args.yes and not args.verify:
+        if args.runtime_only:
+            from lucid_machines.runtime_setup import probe, provision, target
+            if args.skip_torch:
+                parser.error("--runtime-only cannot be used with --skip-torch")
+            try:
+                if args.verify:
+                    result = probe(sys.executable, target(args.cuda), args.cuda)
+                    if result.returncode:
+                        raise RuntimeError(result.stderr.strip() or "PyTorch does not match the selected device")
+                    print(result.stdout.strip())
+                else:
+                    provision(sys.executable, args.cuda)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                _cli_fail(str(exc), code=1, use_json=False, command="install")
+            return
+        if sys.platform == "win32" and setup_exe is not None and not args.yes and not args.verify and args.cuda == "auto" and not args.skip_torch and not args.no_launch:
             render_notice(f"Launching Native Windows Setup Wizard: {setup_exe}", level="info")
             subprocess.Popen([str(setup_exe)], cwd=str(workspace))
         elif installer_script is not None:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lucid-machines"
-version = "1.0.0"
+version = "1.1.0"
 description = "LucidMachines — High-performance framework for Triune multi-exit Mixture-of-Experts language models, native C/CUDA/Triton operators, layer streaming, and 3-tier optimization"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -80,9 +80,9 @@ all = [
 
 [project.urls]
 Homepage = "https://lucidmachines.co"
-Documentation = "https://github.com/lucid-machines/triune#readme"
-Repository = "https://github.com/lucid-machines/triune"
-Issues = "https://github.com/lucid-machines/triune/issues"
+Documentation = "https://github.com/lucid-machines/LucidMachines#readme"
+Repository = "https://github.com/lucid-machines/LucidMachines"
+Issues = "https://github.com/lucid-machines/LucidMachines/issues"
 
 [project.scripts]
 kcx = "lucid_machines.cli:main"
@@ -95,9 +95,12 @@ include = ["lucid_machines", "lucid_machines.*", "scripts", "scripts.*", "studio
 exclude = ["tests*", "studio.windows*", "studio.studio_env*", "studio.publish*", "studio.installer*", "models*", "triune_fast*"]
 
 [tool.setuptools.package-data]
-"lucid_machines.ops" = ["*.dll", "*.so", "*.dylib", "*.h", "*.def"]
+"lucid_machines.ops" = ["*.h", "*.def"]
 "lucid_machines" = ["*.json"]
 "studio.src" = ["*", "*/*", "*/*/*"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.so", "*.dll", "*.dylib", "*.pyc"]
 
 
 [tool.ruff]

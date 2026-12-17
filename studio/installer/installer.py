@@ -47,7 +47,7 @@ RESET = "\033[0m" if USE_COLOR else ""
 def print_banner() -> None:
     banner = rf"""{CYAN}{BOLD}
 ================================================================================
-              LUCID_MACHINES AI ENGINE & STUDIO RESEARCH IDE (v1.0.0)
+              LUCID_MACHINES AI ENGINE & STUDIO RESEARCH IDE (v1.1.0)
 ================================================================================{RESET}"""
     try:
         print(banner)
@@ -180,9 +180,6 @@ class HardwareProfile:
                     )
                     if wsl_smi.returncode == 0 and wsl_smi.stdout.strip():
                         self.wsl_has_gpu = True
-                        if not self.has_nvidia:
-                            self.gpu_name = f"WSL2 GPU: {wsl_smi.stdout.strip()}"
-                            self.has_nvidia = True
                     # Check for existing venv in WSL dynamically via $HOME
                     wsl_cands = [
                         "/root/venvs/lucid_machines/bin/python",
@@ -287,92 +284,17 @@ def setup_venv(venv_path: Path, python_base: str = sys.executable) -> Tuple[Path
 # PyTorch Wheel Selection
 # ---------------------------------------------------------------------------
 def install_pytorch(py_bin: Path, hw: HardwareProfile, cuda_choice: str = "auto") -> bool:
-    """Select and install optimal PyTorch build for the hardware profile."""
-    log_info(f"Resolving PyTorch distribution for {hw.gpu_name}...")
-
-    install_cmd = [str(py_bin), "-m", "pip", "install"]
-
-    if hw.has_nvidia:
-        # Python 3.14 Windows wheels are available from the newer CUDA index.
-        # This app launches the native Windows interpreter, so a WSL-only CUDA
-        # environment is not a usable backend for this installation.
-        index_url = "https://download.pytorch.org/whl/cu124"
-        effective_cuda = cuda_choice
-        if effective_cuda == "cpu":
-            log_info("CPU-only PyTorch explicitly selected despite NVIDIA hardware.")
-            install_cmd.extend(["torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])
-            code = run_command(install_cmd, show_output=True)
-            return code == 0
-        try:
-            target_version = subprocess.run(
-                [str(py_bin), "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-            )
-            py_major, py_minor = (int(part) for part in target_version.stdout.strip().split(".", 1))
-        except (OSError, subprocess.SubprocessError, ValueError):
-            py_major, py_minor = sys.version_info[:2]
-        if effective_cuda == "auto" and hw.is_windows and py_major == 3 and py_minor >= 14:
-            effective_cuda = "13.2"
-        if effective_cuda == "13.2":
-            index_url = "https://download.pytorch.org/whl/cu132"
-        elif effective_cuda == "13.0":
-            index_url = "https://download.pytorch.org/whl/cu130"
-        elif effective_cuda == "12.6":
-            index_url = "https://download.pytorch.org/whl/cu126"
-        elif cuda_choice == "12.1":
-            index_url = "https://download.pytorch.org/whl/cu121"
-        elif cuda_choice == "11.8":
-            index_url = "https://download.pytorch.org/whl/cu118"
-
-        log_info(f"Targeting NVIDIA CUDA acceleration ({index_url})...")
-        install_cmd.extend(["torch", "torchvision", "--index-url", index_url])
-
-    elif hw.has_rocm:
-        log_info("Targeting AMD ROCm acceleration (https://download.pytorch.org/whl/rocm6.1)...")
-        install_cmd.extend(["torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/rocm6.1"])
-
-    elif hw.has_mps:
-        log_info("Targeting Apple Silicon Metal MPS acceleration...")
-        install_cmd.extend(["torch", "torchvision"])
-
-    else:
-        log_info("Targeting CPU execution build...")
-        install_cmd.extend(["torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cpu"])
-
-    code = run_command(install_cmd, show_output=True)
-    if code != 0:
-        log_warning("Selected PyTorch wheel install failed; trying the standard PyTorch index.")
-        log_info("Falling back to standard PyTorch distribution...")
-        code = run_command([str(py_bin), "-m", "pip", "install", "torch", "torchvision"], show_output=True)
-
-    if code == 0 and hw.has_nvidia and cuda_choice != "cpu":
-        # A successful pip exit is not sufficient: pip can resolve a CPU-only
-        # wheel from a fallback index, leaving Studio online but inference on
-        # CPU. Verify the actual runtime before calling GPU setup successful.
-        probe = subprocess.run(
-            [
-                str(py_bin),
-                "-c",
-                "import torch; print('CUDA_OK' if torch.cuda.is_available() else 'CUDA_UNAVAILABLE', torch.__version__, torch.version.cuda)",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30.0,
-        )
-        if "CUDA_OK" not in probe.stdout:
-            log_error(
-                "NVIDIA hardware is present, but the installed PyTorch runtime cannot initialize CUDA. "
-                "The CUDA wheel may be unavailable for this Python version or incompatible with the installed driver. "
-                "Studio setup is stopping instead of silently accepting CPU-only inference."
-            )
-            if probe.stdout.strip() or probe.stderr.strip():
-                log_info((probe.stdout + "\n" + probe.stderr).strip()[-1200:])
-            return False
-        log_success(f"CUDA runtime verified: {probe.stdout.strip()}")
-
-    return code == 0
+    # The first install runs before the target environment has the framework.
+    sys.path.insert(0, str(WORKSPACE_ROOT))
+    try:
+        from lucid_machines.runtime_setup import provision
+        provision(py_bin, cuda_choice, log_info)
+        return True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        log_error(f"PyTorch setup for {hw.gpu_name} failed: {exc}")
+        return False
+    finally:
+        sys.path.pop(0)
 
 
 # ---------------------------------------------------------------------------
@@ -704,7 +626,7 @@ def main() -> None:
     parser.add_argument(
         "--cuda",
         default="auto",
-        choices=["auto", "13.2", "13.0", "12.6", "12.4", "12.1", "11.8", "cpu"],
+        choices=["auto", "13.2", "13.0", "12.8", "12.6", "12.4", "12.1", "11.8", "cpu"],
         help="Target CUDA version",
     )
     parser.add_argument("--skip-torch", action="store_true", help="Skip PyTorch installation")
@@ -787,6 +709,12 @@ def main() -> None:
 
     if not healthy:
         raise SystemExit(1)
+
+    cpu_marker = venv_path / ".cpu-only"
+    if args.cuda == "cpu":
+        cpu_marker.touch()
+    elif not args.skip_torch:
+        cpu_marker.unlink(missing_ok=True)
 
     print("Launch commands:")
     print(f"  • Windows: Double-click {BOLD}PolysomStudio.exe{RESET} or desktop icon 'Polysom Studio'")

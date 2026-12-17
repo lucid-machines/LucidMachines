@@ -117,6 +117,7 @@ public partial class MainWindow : Window
                 throw new TimeoutException("The backend did not become ready within 105 seconds.");
 
             await ShowStudioAsync(baseUri);
+            _ = CheckForUpdatesAsync();
             _backendMonitor ??= MonitorBackendAsync();
         }
         catch (Exception ex)

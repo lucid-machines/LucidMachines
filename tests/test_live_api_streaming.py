@@ -2,7 +2,11 @@
 and zero-dummy-phrase training steps with RealPyTorchEngineState and FastAPI routes.
 """
 
+import io
+import json
 import os
+from contextlib import ExitStack
+from unittest.mock import patch
 
 os.environ["LUCID_MACHINES_TESTING"] = "1"
 import sys
@@ -14,12 +18,45 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from lucid_machines.api.routes import pytorch_state, router
+from lucid_machines.api.routes import module_manager, pytorch_state, router
 
 
 class TestLiveApiStreaming(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Do not overwrite user credentials or send them with public dataset tests.
+        stack = ExitStack()
+        cls.addClassCleanup(stack.close)
+        stack.enter_context(patch.dict(vars(pytorch_state), vars(type(pytorch_state)()), clear=True))
+        pytorch_state.reconfigure_architecture("triune-small", instantiate_model=True)
+        stack.enter_context(
+            patch.dict(os.environ, HF_TOKEN="", HUGGING_FACE_HUB_TOKEN="", HF_HUB_DISABLE_IMPLICIT_TOKEN="1")
+        )
+        stack.enter_context(patch.object(pytorch_state, "hf_token", ""))
+        stack.enter_context(patch.object(module_manager, "get_config", return_value={}))
+        stack.enter_context(patch.object(module_manager, "save_config"))
+        if os.getenv("LUCID_TEST_LIVE_HF") != "1":
+
+            def rows(request, **kwargs):
+                assert request.full_url.startswith("https://datasets-server.huggingface.co/rows?")
+                assert not request.has_header("Authorization")
+                return io.BytesIO(
+                    json.dumps(
+                        {
+                            "rows": [
+                                {
+                                    "row": {
+                                        "text": f"Page {i}. A robin flew across the garden and landed beside the pond. "
+                                        * 32
+                                    }
+                                }
+                                for i in range(100)
+                            ]
+                        }
+                    ).encode()
+                )
+
+            stack.enter_context(patch("urllib.request.urlopen", side_effect=rows))
         cls.app = FastAPI()
         cls.app.include_router(router)
         cls.client = TestClient(cls.app)
@@ -45,8 +82,7 @@ class TestLiveApiStreaming(unittest.TestCase):
         self.assertEqual(os.environ.get("HF_TOKEN"), dummy_hf_token)
 
     def test_02_stream_connect_hf_dataset(self):
-        """Verify connecting to a real Hugging Face dataset (TinyStories) streams real tokens."""
-        # We test with roneneldan/TinyStories which is fast and public
+        """Exercise the REST reader, tokenizer and buffer. Opt in to live TinyStories with LUCID_TEST_LIVE_HF=1."""
         res = self.client.post(
             "/v1/datasets/stream/connect",
             json={"dataset_name": "roneneldan/TinyStories", "split": "train", "text_column": "text"},
@@ -94,6 +130,13 @@ class TestLiveApiStreaming(unittest.TestCase):
         self.assertEqual(step_data["dataset_name"], "roneneldan/TinyStories")
         self.assertGreater(step_data["tokens_trained"], initial_tokens)
         self.assertTrue(len(step_data["batch_preview"]) > 0)
+
+    def test_05_inference_only_model_cannot_start_training(self):
+        with patch.object(pytorch_state, "optimizer", None):
+            for action in ("start", "step"):
+                response = self.client.post(f"/v1/training/{action}")
+                self.assertEqual(response.status_code, 409)
+                self.assertIn("trainable", response.json()["detail"])
 
 
 if __name__ == "__main__":

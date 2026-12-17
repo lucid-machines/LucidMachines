@@ -199,9 +199,7 @@ if (-not $SkipZip) {
         }
     }
     Copy-Item (Join-Path $repo 'studio\windows\polysom.ico') (Join-Path $package 'studio\windows') -Force
-    foreach ($script in 'launch_studio.py', 'benchmark_inference.py') {
-        Copy-Item (Join-Path $repo "scripts\$script") (Join-Path $package 'scripts') -Force
-    }
+    Copy-Item (Join-Path $repo 'scripts\*') (Join-Path $package 'scripts') -Recurse -Force -Include '*.py'
     Get-ChildItem $package -Recurse -Directory -Filter '__pycache__' -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
     Get-ChildItem $package -Recurse -File -Filter '*.pyc' -ErrorAction SilentlyContinue | Remove-Item -Force
 

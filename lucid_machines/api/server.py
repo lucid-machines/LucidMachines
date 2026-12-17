@@ -212,10 +212,11 @@ def create_app():
 
     from fastapi.responses import FileResponse, JSONResponse
 
+    from lucid_machines import __version__
     app = fastapi.FastAPI(
         title="Lucid Machines AI Server",
         description="Embedded API & Telemetry Server powering Polysom Studio",
-        version="1.0.0",
+        version=__version__,
         lifespan=lifespan,
     )
 

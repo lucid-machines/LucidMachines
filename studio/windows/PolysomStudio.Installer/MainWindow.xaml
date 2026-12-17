@@ -55,6 +55,8 @@
             <ComboBox x:Name="CudaComboBox" Grid.Column="1" SelectedIndex="0" Padding="8,5" FontSize="12.5">
               <ComboBoxItem Content="Auto-Detect Optimal CUDA / Tensor Core Wheel (Recommended)" Tag="auto" />
               <ComboBoxItem Content="NVIDIA CUDA 13.2 (Blackwell / RTX 50-Series / Python 3.14)" Tag="13.2" />
+              <ComboBoxItem Content="NVIDIA CUDA 13.0" Tag="13.0" />
+              <ComboBoxItem Content="NVIDIA CUDA 12.8 (Blackwell and newer drivers)" Tag="12.8" />
               <ComboBoxItem Content="NVIDIA CUDA 12.6 (Ada / Hopper / Ampere)" Tag="12.6" />
               <ComboBoxItem Content="NVIDIA CUDA 12.4 (Standard CUDA)" Tag="12.4" />
               <ComboBoxItem Content="CPU Only (Fallback Execution)" Tag="cpu" />

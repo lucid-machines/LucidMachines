@@ -95,15 +95,11 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install build twine
 
-      - name: Build Native Linux C ABI Engine
-        run: |
-          python csrc/build_native.py
-          test -f lucid_machines/ops/liblucid_machines_core.so
-
       - name: Build wheel and sdist
         run: |
           python -m build --sdist --wheel
           twine check dist/*.whl dist/*.tar.gz
+          python -c "import glob, zipfile; assert not any(n.endswith(('.so','.dll','.dylib')) for n in zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist())"
 
       - name: Smoke test installed wheel CLI entrypoints
         run: |
@@ -150,6 +146,16 @@ jobs:
       - name: Build Native Windows C ABI Engine
         shell: pwsh
         run: python csrc/build_native.py
+
+      - name: Require the full Windows installer for in-app upgrades
+        shell: pwsh
+        run: |
+          if (!(Get-Command iscc.exe -ErrorAction SilentlyContinue)) {
+            $inno = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6'
+            if (!(Test-Path "$inno\ISCC.exe")) { choco install innosetup -y --no-progress }
+            if (!(Test-Path "$inno\ISCC.exe")) { throw 'Inno Setup 6 unavailable' }
+            $inno >> $env:GITHUB_PATH
+          }
 
       - name: Publish, Sign (if configured) & Zip Windows Bundle
         shell: pwsh
@@ -312,6 +318,11 @@ jobs:
     needs: [verify-version, build-python, build-windows, build-posix-bundles, build-papers]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require release notes matching the version
+        run: test -s "docs/releases/${{ needs.verify-version.outputs.tag }}.md"
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -322,7 +333,10 @@ jobs:
         run: |
           cd release-assets
           rm -f SHA256SUMS.txt *.sha256
-          LC_ALL=C ls -1 | sort | while IFS= read -r f; do
+          find . -mindepth 2 -type f -exec mv -t . -- {} +
+          test -s PolysomStudioSetup.exe
+          test -s lucid_machines-${{ needs.verify-version.outputs.version }}-py3-none-any.whl
+          for f in *; do
             [ -f "$f" ] || continue
             sha256sum "$f" > "${f}.sha256"
             sha256sum "$f" >> SHA256SUMS.txt
@@ -330,16 +344,13 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Create Draft GitHub Release (tag pushes only)
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Create draft from a tag or an explicit main build
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run)
         uses: softprops/action-gh-release@v2
         with:
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ needs.verify-version.outputs.tag }}
           name: "Lucid Machines ${{ needs.verify-version.outputs.tag }}"
           draft: true
-          generate_release_notes: true
-          body: |
-            ### Verification & Support
-            - Verify all release downloads against `SHA256SUMS.txt` (`sha256sum -c SHA256SUMS.txt` on Linux/macOS/WSL, or `Get-FileHash <artifact> -Algorithm SHA256` on Windows PowerShell).
-            - Support & release inquiries: `contact@lucidmachines.co` | https://lucidmachines.co
+          body_path: docs/releases/${{ needs.verify-version.outputs.tag }}.md
           files: release-assets/*

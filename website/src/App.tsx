@@ -33,7 +33,7 @@ function requireReleaseArtifact(
 }
 
 const windowsPortable = requireReleaseArtifact(
-  (artifact) => artifact.os === "windows",
+  (artifact) => artifact.os === "windows" && artifact.filename.endsWith(".zip"),
   "a Windows portable bundle",
 );
 const pythonWheel = requireReleaseArtifact(
@@ -85,7 +85,7 @@ const systems = [
     features: ["Visual model builder", "Triune Neural Atlas", "6 perceptual themes"],
     command: "kcx studio",
     link: releaseTag,
-    action: "Download v1.0.0",
+    action: `Download ${releaseManifest.tag}`,
   },
   {
     name: "Triune Engine",
@@ -947,14 +947,14 @@ export default function App() {
           </div>
           <div className="systems-footnote">
             <span>
-              Lucid Machines v1.0.0 — Triune, CentroidSteer, Polysom Studio &amp; Polysom KCX (kcx).
+              Lucid Machines {releaseManifest.tag} — Triune, CentroidSteer, Polysom Studio &amp; Polysom KCX (kcx).
             </span>
             <div className="systems-footnote-links">
               <a href="#downloads" className="systems-downloads-jump">
                 Install &amp; checksums <span aria-hidden="true">&darr;</span>
               </a>
               <a href={releaseTag} target="_blank" rel="noreferrer">
-                GitHub v1.0.0 release <Arrow />
+                GitHub {releaseManifest.tag} release <Arrow />
               </a>
             </div>
           </div>
@@ -976,7 +976,7 @@ export default function App() {
             </h2>
             <div className="downloads-heading-meta">
               <p>
-                Polysom Studio &amp; <code>kcx</code> CLI v1.0.0 binaries, wheel, bootstrap scripts,
+                Polysom Studio &amp; <code>kcx</code> CLI {releaseManifest.tag} binaries, wheel, bootstrap scripts,
                 and SHA-256 verification digests.
               </p>
               <div className="os-switcher" role="group" aria-label="Target operating system">
@@ -999,6 +999,11 @@ export default function App() {
             {selectedOs === "windows" && (
               <div className="release-os-panel">
                 <div className="release-primary-actions">
+                  {releaseArtifacts.some(a => a.filename === "PolysomStudioSetup.exe") && (
+                    <a className="release-cta-link" href={`${releaseDownloadBase}/PolysomStudioSetup.exe`}>
+                      Install or update Windows Studio <Arrow />
+                    </a>
+                  )}
                   <a
                     className="release-cta-link"
                     href={`${releaseDownloadBase}/${windowsPortable.filename}`}
@@ -1009,7 +1014,7 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  Version 1.0.0 publishes a portable Windows bundle, not an installer. Extract it to
+                  For the portable Windows bundle, extract the ZIP to
                   a user-writable folder, use the included launcher, and verify the SHA-256 digest
                   below against{" "}
                   <a

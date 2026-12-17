@@ -66,6 +66,17 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", conte
             "completion-menu.meta.completion.current": "bg:#d98660 #171310",
         }),
     )
+    from threading import Thread
+    from lucid_machines.updates import notify
+
+    notice = []
+
+    def announce(latest):
+        notice.append(("bold #d98660", f"  KCX {latest} available   /update --apply   Restart after installing\n"))
+        session.app.invalidate()
+
+    Thread(target=notify, args=(announce,), daemon=True).start()
+
     def message():
         prefix = []
         if show_cover and not session.app.is_done:
@@ -74,7 +85,7 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", conte
             size = session.app.output.get_size()
             pos = session.default_buffer.cursor_position if "NO_ANIMATION" not in os.environ else 0
             prefix = cover(size.columns, size.rows, *context(), pos)
-        return prefix + [("class:prompt", "  >  ")]
+        return prefix + notice + [("class:prompt", "  >  ")]
 
     def read():
         nonlocal show_cover

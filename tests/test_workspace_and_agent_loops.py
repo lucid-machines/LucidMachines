@@ -249,7 +249,7 @@ class TestWorkspaceAndAgentLoops(unittest.TestCase):
         if shutil.which("git"):
             # Use a fresh subdir inside ws? No, ws has an empty dummy .git dir; remove dummy .git and git init
             shutil.rmtree(self.ws / ".git")
-            subprocess.run(["git", "init"], shell=False, cwd=str(self.ws), check=True, capture_output=True)
+            subprocess.run(["git", "init"], shell=False, cwd=str(self.ws), check=True)
             subprocess.run(["git", "config", "user.email", "test@lucid.ai"], shell=False, cwd=str(self.ws), check=True)
             subprocess.run(["git", "config", "user.name", "Lucid Test"], shell=False, cwd=str(self.ws), check=True)
             subprocess.run(["git", "add", "README.md"], shell=False, cwd=str(self.ws), check=True)

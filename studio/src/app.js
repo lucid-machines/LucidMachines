@@ -1,5 +1,5 @@
 /**
- * Polysom Studio v1.0.0 by Lucid Machines – Visual AI Research IDE & DAG Harness
+ * Polysom Studio v1.1.0 by Lucid Machines – Visual AI Research IDE & DAG Harness
  * Built with Pixel-Perfect Wire Alignment, Instant Wire Disconnecting & Live Hardware Telemetry Sync.
  */
 (function () {

@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import pytest
+
+# Transformers chooses this path at import, before fixtures can run. Keep
+# dynamically imported model exports out of the user's persistent cache.
+_modules = tempfile.TemporaryDirectory(prefix="lucid-hf-modules-")
+os.environ["HF_MODULES_CACHE"] = _modules.name
+os.environ["HF_DATASETS_CACHE"] = str(Path(_modules.name) / "datasets")
 
 
 @pytest.fixture(scope="session", autouse=True)

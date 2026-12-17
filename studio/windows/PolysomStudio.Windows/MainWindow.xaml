@@ -7,8 +7,19 @@
         Background="{StaticResource StudioBackground}" Foreground="{StaticResource StudioForeground}"
         Closing="Window_Closing">
   <Grid>
-    <wv2:WebView2 x:Name="StudioView" Visibility="Collapsed" />
-    <Border x:Name="StartupPanel" Background="{StaticResource StudioBackground}" Padding="36" Opacity="1">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
+    <DockPanel x:Name="UpdateBar" Visibility="Collapsed" Margin="16,8">
+      <Button DockPanel.Dock="Right" Content="Later" Padding="12,4" Click="DismissUpdate"/>
+      <Button DockPanel.Dock="Right" x:Name="InstallUpdate" Content="Update and restart" Padding="12,4"
+              Margin="0,0,8,0" Click="InstallUpdate_Click"/>
+      <TextBlock x:Name="UpdateMessage" VerticalAlignment="Center" TextWrapping="Wrap"
+                 AutomationProperties.LiveSetting="Polite"/>
+    </DockPanel>
+    <wv2:WebView2 Grid.Row="1" x:Name="StudioView" Visibility="Collapsed" />
+    <Border Grid.Row="1" x:Name="StartupPanel" Background="{StaticResource StudioBackground}" Padding="36" Opacity="1">
       <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="560">
         <Viewbox Width="300" Height="84" AutomationProperties.Name="Lucid Machines">
           <Canvas Width="300" Height="84">

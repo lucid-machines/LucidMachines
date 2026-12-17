@@ -13,7 +13,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\polysom.ico</ApplicationIcon>
     <AssemblyName>PolysomStudioSetup</AssemblyName>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>Polysom Studio</Product>
     <Company>Lucid Machines</Company>
     <Authors>Lucid Machines (contact@lucidmachines.co)</Authors>

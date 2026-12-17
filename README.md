@@ -1,10 +1,10 @@
 <p align="center"><img src="website/public/lucid-machines.png" width="160" alt="Lucid Machines"></p>
 
-# Lucid Machines (`v1.0.0`) — Triune Architecture, Junkie & Polysom Studio
+# Lucid Machines (`v1.1.0`) — Triune Architecture, Junkie & Polysom Studio
 
 **Website:** [https://lucidmachines.co](https://lucidmachines.co) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
 
-**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.0.0** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural flagship model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
+**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.0** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural flagship model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
 
 ---
 
@@ -205,6 +205,6 @@ Triune architecture size templates live in `models/configs/triune-*.json`:
 - [Installation Guide (`docs/INSTALL.md`)](docs/INSTALL.md) & [Windows Setup (`docs/WINDOWS_INSTALLATION.md`)](docs/WINDOWS_INSTALLATION.md): Native Windows `.NET 10` Polysom Studio installer, Python/CUDA bootstrap, and cross-platform setup.
 - [Mathematical Foundations (`docs/MATH_FOUNDATIONS.md`)](docs/MATH_FOUNDATIONS.md): Formulations and proofs for batched `sCholQR2`, multi-directional CentroidSteer, Muon, conformal CALM gating, and Leviathan speculative rejection sampling.
 - [Framework Guide (`docs/FRAMEWORK.md`)](docs/FRAMEWORK.md) & [Dynamic Modular Guide (`docs/DYNAMIC_MODULAR_GUIDE.md`)](docs/DYNAMIC_MODULAR_GUIDE.md): Subsystems, runtime layer streaming, DAG nodes, and configuration parameters.
-- [Release Notes (`RELEASE_NOTES.md`)](RELEASE_NOTES.md) & [Deployment Guide (`DEPLOYMENT_GUIDE.md`)](DEPLOYMENT_GUIDE.md): Complete `v1.0.0` inaugural release notes and step-by-step publishing runbook.
+- [Published downloads](https://github.com/lucid-machines/LucidMachines/releases/latest) · [v1.0.0 guide](RELEASE_NOTES.md) · [v1.1.0 changes and upgrade instructions](docs/releases/v1.1.0.md)
 - [Workflow 2 (`docs/WORKFLOW_2.md`)](docs/WORKFLOW_2.md) & [Cloud Runner Guide (`cloud/README.md`)](cloud/README.md): High-efficiency token & rules compliance workflow plus Colab Pro `Junkie-3B` L4 FP8 3-stage curriculum guide.
 - [Security Policy (`SECURITY.md`)](SECURITY.md) & [Contributing Policy (`CONTRIBUTING.md`)](CONTRIBUTING.md): R4 security boundaries and 5-tier empirical verification rules.

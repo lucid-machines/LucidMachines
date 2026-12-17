@@ -3208,6 +3208,8 @@ if HAS_FASTAPI:
                 )
 
             self.lazy_init_model()
+            if self.optimizer is None:
+                raise RuntimeError("This model has no training optimizer. Load a trainable checkpoint or architecture.")
             if not self.data_chunks and not self.is_streaming_hf:
                 self.load_training_data()
 
@@ -6349,6 +6351,8 @@ if HAS_FASTAPI:
         if not HAS_TORCH or TriuneTransformer is None:
             raise HTTPException(status_code=503, detail="PyTorch training is unavailable in this backend environment.")
         if not pytorch_state.is_training:
+            if pytorch_state.model is not None and pytorch_state.optimizer is None:
+                raise HTTPException(status_code=409, detail="Load a trainable checkpoint or architecture first.")
             pytorch_state.is_training = True
             pytorch_state.stop_event.clear()
             pytorch_state.run_id += 1

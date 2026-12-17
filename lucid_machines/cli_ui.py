@@ -569,6 +569,7 @@ COMMAND_GROUPS = {
     },
     "Hardware and setup": {
         "doctor": "Diagnose the environment",
+        "update": "Check for updates or install with --apply",
         "gpucheck": "Check CUDA and GPU memory",
         "plan-memory": "Estimate VRAM and RAM needs",
         "benchmark": "Measure runtime performance",
