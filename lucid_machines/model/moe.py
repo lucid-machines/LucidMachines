@@ -11,6 +11,7 @@ from lucid_machines.kernels.fast_nvfp4 import (
     NVFP4Linear,
     fwht_16,
     nvfp4_dequantize_into,
+    nvfp4_selected_gemv,
 )
 from lucid_machines.kernels.fast_swiglu import FastGELU, fast_swiglu
 from lucid_machines.kernels.fused_swiglu_moe import (
@@ -954,6 +955,7 @@ class MoE_FFN(nn.Module):
             "_nograd_weight_stack_cache",
             "_nograd_swiglu_stack_cache",
             "_fast_single_token_decode_cache",
+            "_nvfp4_decode_plan",
             "_nvfp4_gate_proj_packed_storage",
             "_nvfp4_gate_proj_scale_storage",
             "_nvfp4_up_proj_packed_storage",
@@ -1228,6 +1230,17 @@ class MoE_FFN(nn.Module):
         return getattr(submod, "weight", None), getattr(submod, "bias", None)
 
     @staticmethod
+    def _projection_bias(proj):
+        # NVFP4Linear.weight is a computed property, not a cheap metadata lookup.
+        return getattr(getattr(proj, "original_layer", proj), "bias", None)
+
+    def _has_fp8_weights(self):
+        return any(
+            not isinstance(m, NVFP4Linear) and hasattr(getattr(m, "weight", None), "_fp8_tensor")
+            for m in self.experts.modules()
+        )
+
+    @staticmethod
     def _has_lora_adapter(submod: nn.Module) -> bool:
         return (
             hasattr(submod, "lora_A")
@@ -1248,7 +1261,7 @@ class MoE_FFN(nn.Module):
         if self.use_fp4:
             return False, False, False, False
         if has_fp8_tensor is None:
-            has_fp8_tensor = any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules())
+            has_fp8_tensor = self._has_fp8_weights()
         if has_packed_weight is None:
             has_packed_weight = any(hasattr(m, "packed_weight") for m in self.experts.modules())
         if has_fp8_tensor or has_packed_weight:
@@ -1280,7 +1293,7 @@ class MoE_FFN(nn.Module):
         """Return ``(ok, e_fp4, all_bg, all_bu, all_bd, had_g, had_u, had_d)`` for NVFP4 prefix + optional BF16 suffix."""
         if not self.experts or not all(isinstance(e, SwiGLUFFN) for e in self.experts) or self.use_fp4:
             return False, 0, False, False, False, False, False, False
-        if any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules()):
+        if self._has_fp8_weights():
             return False, 0, False, False, False, False, False, False
 
         e_fp4 = 0
@@ -1326,12 +1339,12 @@ class MoE_FFN(nn.Module):
         if e_fp4 == 0:
             return False, 0, False, False, False, False, False, False
 
-        any_bg = any(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
-        all_bg = all(self._submod_weight_bias(e.gate_proj)[1] is not None for e in self.experts)
-        any_bu = any(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
-        all_bu = all(self._submod_weight_bias(e.up_proj)[1] is not None for e in self.experts)
-        any_bd = any(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
-        all_bd = all(self._submod_weight_bias(e.down_proj)[1] is not None for e in self.experts)
+        any_bg = any(self._projection_bias(e.gate_proj) is not None for e in self.experts)
+        all_bg = all(self._projection_bias(e.gate_proj) is not None for e in self.experts)
+        any_bu = any(self._projection_bias(e.up_proj) is not None for e in self.experts)
+        all_bu = all(self._projection_bias(e.up_proj) is not None for e in self.experts)
+        any_bd = any(self._projection_bias(e.down_proj) is not None for e in self.experts)
+        all_bd = all(self._projection_bias(e.down_proj) is not None for e in self.experts)
         if (any_bg != all_bg) or (any_bu != all_bu) or (any_bd != all_bd):
             return False, 0, False, False, False, False, False, False
         return True, e_fp4, all_bg, all_bu, all_bd, bool(had_g), bool(had_u), bool(had_d)
@@ -1378,6 +1391,65 @@ class MoE_FFN(nn.Module):
                 setattr(self, p_cache_attr, buf_p)
                 setattr(self, s_cache_attr, buf_s)
         return buf_p, buf_s
+
+    def _selected_nvfp4_decode(self, x, ids, weights, validate):
+        """Decode fully packed expert banks without CPU routing or padding to 16 rows."""
+        if not self.experts or not isinstance(getattr(self.experts[0], "gate_proj", None), NVFP4Linear):
+            return None
+        count = len(self.experts)
+        if self.use_fp4 or self.use_fp8 or getattr(self, "expert_lora_rank", 0):
+            return None
+        plan = self.__dict__.get("_nvfp4_decode_plan")
+        if plan is not None and validate:
+            # Packed views track in-place updates. Repack after a buffer or module swap.
+            if len(plan[0]) != count or any(
+                expert is not original or any(
+                    expert._modules.get(name) is not proj or proj._buffers["packed_weight"] is not packed
+                    or proj._buffers["scale"] is not scales or proj.hadamard != rotate
+                    or proj._parameters.get("bias") is not bias or "lora_A" in proj._modules
+                    or "lora_A" in proj._parameters
+                    for name, proj, packed, scales, rotate, bias in checks
+                )
+                for expert, (original, checks) in zip(self.experts, plan[0])
+            ):
+                plan = self._nvfp4_decode_plan = None
+        if plan is None or plan[1][0][0].device != x.device:
+            ok, packed_count, *_ = self._check_swiglu_nvfp4_batchable()
+            if not ok or packed_count != count:
+                return None
+            names = ("gate_proj", "up_proj", "down_proj")
+            for expert in self.experts:
+                for name in names:
+                    proj = getattr(expert, name)
+                    if (type(proj) is not NVFP4Linear or proj.packed_weight.device != x.device
+                            or proj.scale.device != x.device or proj.in_features % 16):
+                        return None
+            banks = []
+            for name in names:
+                packed, scales = self._get_nvfp4_packed_3d(name, count)
+                projections = [getattr(expert, name) for expert in self.experts]
+                biases = [p.bias for p in projections] if projections[0].bias is not None else None
+                banks.append((packed, scales, biases, projections[0].hadamard))
+            checks = [(expert, [(name, p, p.packed_weight, p.scale, p.hadamard, p.bias)
+                                for name in names for p in [getattr(expert, name)]]) for expert in self.experts]
+            plan = self._nvfp4_decode_plan = (checks, banks)
+        banks = plan[1]
+        hg, hu, hd = (bank[3] for bank in banks)
+
+        def project(rows, index):
+            packed, scales, biases, _ = banks[index]
+            bias = torch.stack(biases) if biases else None
+            return nvfp4_selected_gemv(rows, packed, scales, ids, bias)
+
+        rotated = fwht_16(x) if hg or hu else x
+        gate = project(rotated if hg else x, 0)
+        up = project(rotated if hu else x, 1)
+        hidden = fast_swiglu(gate, up)
+        routed = project(fwht_16(hidden) if hd else hidden, 2)
+        out = (routed * weights[:, None].to(routed.dtype)).sum(0, keepdim=True)
+        if self.shared_expert:
+            out = out + (self.shared_scale * self.shared(x)).to(out.dtype)
+        return out
 
     def _run_swiglu_nvfp4_grouped(
         self,
@@ -1436,17 +1508,17 @@ class MoE_FFN(nn.Module):
             flat_x_nv = flat_x_nv.to(target_dt)
 
         bg_2d = (
-            torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            torch.stack([self._projection_bias(e.gate_proj) for e in self.experts], dim=0).to(flat_x_nv.dtype)
             if all_bg
             else None
         )
         bu_2d = (
-            torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            torch.stack([self._projection_bias(e.up_proj) for e in self.experts], dim=0).to(flat_x_nv.dtype)
             if all_bu
             else None
         )
         bd_2d = (
-            torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).to(flat_x_nv.dtype)
+            torch.stack([self._projection_bias(e.down_proj) for e in self.experts], dim=0).to(flat_x_nv.dtype)
             if all_bd
             else None
         )
@@ -2279,6 +2351,10 @@ class MoE_FFN(nn.Module):
         # experts: avoids per-layer module/parameter rescans and routes directly to the
         # cached packed-weight Triton/bmm kernels.
         if not self.training and not is_capturing and N_tok == 1 and flat_x.device.type == "cuda":
+            if fused_swiglu_moe_enabled_for(flat_x.device, flat_x.dtype, packed_nvfp4=True):
+                packed_out = self._selected_nvfp4_decode(flat_x, flat_idx[0], flat_vals[0], validate_fast_plan)
+                if packed_out is not None:
+                    return packed_out.reshape(B, T, D)
             fast_out = self._try_fast_single_token_decode(
                 flat_x,
                 flat_idx[0],
@@ -2320,7 +2396,7 @@ class MoE_FFN(nn.Module):
         no_lora_e0 = is_seq_experts and all(_get_submod_lora(e[0]) is None for e in self.experts)
         no_lora_e2 = is_seq_experts and all(_get_submod_lora(e[2]) is None for e in self.experts)
 
-        has_fp8_tensor = any(hasattr(getattr(m, "weight", None), "_fp8_tensor") for m in self.experts.modules())
+        has_fp8_tensor = self._has_fp8_weights()
         has_packed_weight = any(hasattr(m, "packed_weight") for m in self.experts.modules())
         all_weights_present = is_seq_experts and all(
             _get_submod_weight_bias(e[0])[0] is not None and _get_submod_weight_bias(e[2])[0] is not None

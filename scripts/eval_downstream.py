@@ -14,12 +14,14 @@ import argparse
 import contextlib
 import dataclasses
 import gc
+import hashlib
 import json
 import math
 import os
 import random
 import re
 import sys
+import tempfile
 import time
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -1208,6 +1210,36 @@ def _generate_surprise_guided_eval(
     return out_results
 
 
+def _atomic_report(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _resume_key(args: argparse.Namespace, device: torch.device) -> str:
+    config = dict(vars(args), device=str(device))
+    for name in ("checkpoint", "tokenizer", "memory_dir", "cartridge_bank", "calm_calib_json"):
+        value = config.get(name)
+        if value and Path(value).exists():
+            path = Path(value).resolve()
+            stat = path.stat()
+            config[name] = [str(path), stat.st_size, stat.st_mtime_ns]
+    return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+
+
 @torch.no_grad()
 def evaluate_model_on_tasks(
     model: torch.nn.Module,
@@ -1240,6 +1272,8 @@ def evaluate_model_on_tasks(
     dynamic_tokenizer: Optional[Any] = None,
     compress_mode: str = "order_pool",
     use_nvme_rag: bool = False,
+    progress_path: Path | None = None,
+    resume_key: str | None = None,
 ) -> dict[str, Any]:
     """Run multiple-choice & generative evaluation and exit-compute accounting across modes."""
     dev = device or next(model.parameters()).device
@@ -1286,6 +1320,18 @@ def evaluate_model_on_tasks(
         "nvme_rag_enabled": bool(use_nvme_rag),
     }
 
+    saved = {}
+    if progress_path is not None:
+        if not resume_key:
+            raise ValueError("Resuming requires a checkpoint and configuration identity.")
+        examples = hashlib.sha256(json.dumps(task_datasets, sort_keys=True, default=str).encode()).hexdigest()
+        identity = [1, resume_key, modes, tasks, examples]
+        if progress_path.exists():
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+            if progress["identity"] != identity:
+                raise ValueError(f"Incompatible evaluation progress at {progress_path}; choose a new output path.")
+            saved = progress["modes"]
+
     for mode in modes:
         if hasattr(model, "reset_calm_entropy"):
             model.reset_calm_entropy()
@@ -1298,8 +1344,23 @@ def evaluate_model_on_tasks(
         eff_taus: list[float] = []
         entropies: list[float] = []
         loops_vals: list[float] = []
+        elapsed_before = 0.0
+        if mode in saved:
+            state = saved[mode]
+            mode_tasks = state["tasks"]
+            total_acc_num, total_norm_num, total_items = state["totals"]
+            mode_exit_counts = state["exits"]
+            eff_taus, entropies, loops_vals = state["metrics"]
+            elapsed_before = state["elapsed"]
+            if hasattr(model, "_calm_rolling_entropy"):
+                model._calm_rolling_entropy = state["entropy"]
+            if hasattr(getattr(model, "halting_gate", None), "_rolling_entropy"):
+                model.halting_gate._rolling_entropy = state["jev_entropy"]
+            print(f"[Eval {mode}] Restored {len(mode_tasks)} completed tasks", flush=True)
 
         for task_name, items in task_datasets.items():
+            if task_name in mode_tasks:
+                continue
             correct = 0
             correct_norm = 0
             boolq_tp = 0
@@ -1553,8 +1614,19 @@ def evaluate_model_on_tasks(
             total_acc_num += correct
             total_norm_num += correct_norm
             total_items += len(items)
+            if progress_path is not None:
+                saved[mode] = {
+                    "tasks": mode_tasks,
+                    "totals": [total_acc_num, total_norm_num, total_items],
+                    "exits": mode_exit_counts,
+                    "metrics": [eff_taus, entropies, loops_vals],
+                    "entropy": getattr(model, "_calm_rolling_entropy", None),
+                    "jev_entropy": getattr(getattr(model, "halting_gate", None), "_rolling_entropy", None),
+                    "elapsed": elapsed_before + time.perf_counter() - t0,
+                }
+                _atomic_report(progress_path, {"identity": identity, "modes": saved})
 
-        elapsed_s = max(1e-6, time.perf_counter() - t0)
+        elapsed_s = max(1e-6, elapsed_before + time.perf_counter() - t0)
         tot_tok = max(1, sum(mode_exit_counts))
         avg_layers = sum(c * d for c, d in zip(mode_exit_counts, exit_layers)) / tot_tok
         flop_savings_pct = max(0.0, (1.0 - avg_layers / max(1, num_layers)) * 100.0)
@@ -1762,6 +1834,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Batch size for generative eval tasks like GSM8K (0 = auto: 8 on CUDA, 1 on CPU)",
     )
     p.add_argument("--output_json", type=str, default="benchmarks/downstream_eval_results.json")
+    p.add_argument("--resume", action="store_true", help="Checkpoint completed mode/task pairs alongside the report")
     p.add_argument("--hf_model", type=str, default=None, help="Optional HuggingFace AutoModelForCausalLM ID for baseline eval")
     p.add_argument("--hf_revision", type=str, default=None, help="Optional HuggingFace revision/step tag (e.g. step64)")
     p.add_argument("--allow_untrained_fallback", action="store_true")
@@ -2006,10 +2079,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         except Exception as exc:
             lm_eval_summary = {"available": True, "error": str(exc), "fallback": "built_in_loglikelihood"}
 
+    progress_path = Path(str(args.output_json) + ".partial") if args.resume else None
     eval_out = evaluate_model_on_tasks(
         model,
         tok,
         tasks,
+        progress_path=progress_path,
+        resume_key=_resume_key(args, device) if args.resume else None,
         modes=modes,
         max_samples=args.max_samples,
         calm_tau=args.calm_tau,
@@ -2082,8 +2158,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         **eval_out,
     }
     out_path = Path(args.output_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _atomic_report(out_path, payload)
+    if progress_path is not None:
+        progress_path.unlink(missing_ok=True)
     print(f"Saved downstream evaluation report to {out_path}")
     return payload
 

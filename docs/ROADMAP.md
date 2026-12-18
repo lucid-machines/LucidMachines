@@ -27,8 +27,8 @@ Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run
 **18d blocker and fix plan:**
 
 - The stage died silently (`state: running` left stale in `v5_usable_status.json` since 2026-12-14; no traceback, no `FAILED` line, no artifact) at least 4 times, correlated with host/Modern Standby suspends and WSL restarts.
-- `scripts/eval_downstream.py` only writes its JSON at the very end, so a death after ~2 h discards all completed tasks.
-- Next actions: (1) add per-task incremental JSON checkpointing and resume to `eval_downstream.py`; (2) relaunch 18d from the SFT-best / RLVR checkpoint under a supervisor that survives host suspends; (3) capture the real death cause (OOM vs standby vs external `wsl --shutdown`) before another long run; (4) keep the chain on a host that stays awake for the duration.
+- Previous runs had no recovery file. Stage 18d now uses `eval_downstream.py --resume` to save each completed mode/task pair in `<report>.json.partial`. Restart with the same inputs and arguments; the unfinished task restarts. The final report appears only after all tasks finish.
+- Next actions: relaunch 18d under supervision on a host that stays awake; capture the cause of any further termination (OOM, standby, or external WSL shutdown).
 
 **18c decision:** RLVR was allowed to finish rather than cut short because 18d falls back `RLVR_BEST -> RLVR_FINAL -> SFT_PICK`; a half-trained truncated checkpoint would otherwise become the eval target. If RLVR is abandoned in a future run, export/eval must pin `SFT_PICK` explicitly.
 
@@ -84,7 +84,8 @@ Preprints live in `papers/` (CC BY 4.0), software in the repo (Apache-2.0). Plan
 ### Now (v1.1.x)
 - [x] CI green on Python 3.10-3.13, Windows packaging, website, papers for `v1.1.0`.
 - [x] Publish `v1.1.0` [GitHub release](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.0) with checksums; update website release manifest.
-- [ ] Add per-task checkpointing/resume to `scripts/eval_downstream.py`; relaunch 18d under a supervisor.
+- [x] Add per-task checkpointing/resume to `scripts/eval_downstream.py`.
+- [ ] Relaunch 18d under a supervisor.
 - [ ] Complete 18d: track 1 + track 2 MC evals, GSM8K TIR, `release/hf_junkie_v5_usable`, leaderboard kit, and per-task deltas (`adaptive_calm` vs `loops_2`).
 - [x] Add "Download verification (this release is unsigned)" section to `docs/releases/v1.1.0.md` and README/website docs.
 - [ ] Submit SignPath Foundation application.

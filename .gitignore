@@ -18,6 +18,7 @@ venvs/
 # Distribution / packaging
 build/
 dist/
+benchmarks/*.json.partial
 exports/
 *.egg-info/
 *.spec

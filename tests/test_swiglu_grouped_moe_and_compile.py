@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import os
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -20,6 +22,33 @@ from lucid_machines.model.moe import MoE_FFN
 
 
 class SwiGLUMoEAndCompileTests(unittest.TestCase):
+    def test_nvfp4_dispatch_does_not_unpack_weights(self):
+        model = MoE_FFN(dim=32, num_experts=4, top_k=2, use_swiglu=True).eval()
+        convert_to_nvfp4(model.experts, hadamard=True)
+        with patch.object(moe_mod.NVFP4Linear, "weight", new_callable=unittest.mock.PropertyMock) as weight:
+            weight.side_effect = AssertionError("Dispatch decompressed a packed weight")
+            self.assertFalse(model._has_fp8_weights())
+            self.assertFalse(model._check_swiglu_batchable()[0])
+            self.assertTrue(model._check_swiglu_nvfp4_batchable()[0])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @torch.no_grad()
+    def test_selected_nvfp4_decode_matches_generic_routing(self):
+        if not moe_mod.fused_swiglu_moe_enabled_for(torch.device("cuda"), torch.float16):
+            self.skipTest("Triton disabled")
+        torch.manual_seed(41)
+        for rotate, dtype in ((False, torch.float16), (True, torch.float16), (True, torch.float32)):
+            model = MoE_FFN(dim=80, num_experts=4, top_k=2, use_swiglu=True,
+                            shared_expert=True, shared_scale=0.5).eval().cuda().to(dtype)
+            for expert in model.experts:
+                convert_to_nvfp4(expert, hadamard=rotate, protect_sensitive=True)
+            x = torch.randn(1, 1, 80, device="cuda", dtype=dtype)
+            with patch.dict(os.environ, LUCID_MACHINES_DISABLE_TRITON_MOE="1"):
+                expected = model(x)
+            actual = model(x)
+            self.assertIsNotNone(model._nvfp4_decode_plan)
+            torch.testing.assert_close(actual, expected, atol=0.003, rtol=0.02)
+
     @torch.no_grad()
     def test_decode_reloads_replaced_middle_projection(self):
         model = MoE_FFN(dim=32, num_experts=4, top_k=2, use_swiglu=True).eval()

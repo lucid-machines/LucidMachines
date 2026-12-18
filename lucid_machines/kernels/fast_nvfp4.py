@@ -164,12 +164,19 @@ if is_triton_available():
         HADAMARD: tl.constexpr,
         BLOCK_N: tl.constexpr,
         HALF_K: tl.constexpr,
+        Expert_ids=None,
     ):
         """Fused W4A16 dequant-dot kernel with optional in-register FWHT-16 (zero BF16 weight allocation)."""
         pid_n = tl.program_id(0)
         pid_m = tl.program_id(1)
         if pid_m >= M:
             return
+        if Expert_ids is not None:
+            expert = tl.load(Expert_ids + pid_m).to(tl.int64)
+            Packed_ptr = Packed_ptr + expert * N * stride_pn
+            Scale_ptr = Scale_ptr + expert * N * stride_sn
+            if HAS_BIAS:
+                Bias_ptr = Bias_ptr + expert * N
 
         n_offs = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         n_mask = n_offs < N
@@ -484,6 +491,22 @@ def nvfp4_dequantize_3d(
         dtype=dtype,
     )
     return nvfp4_dequantize_into(packed_3d, scale_3d, out)
+
+
+def nvfp4_selected_gemv(x, packed, scales, ids, bias=None):
+    """One input row per selected expert, or a broadcast row for gate/up."""
+    count = ids.numel()
+    n, k = packed.size(1), x.size(-1)
+    out = x.new_empty((count, n))
+    block = 16 if n >= 512 else 8
+    _nvfp4_fused_gemv_kernel[(triton.cdiv(n, block), count)](
+        x, packed, scales, bias if bias is not None else out, out,
+        count, n, k, 0 if x.size(0) == 1 else x.stride(0), x.stride(1),
+        packed.stride(1), packed.stride(2), scales.stride(1), scales.stride(2),
+        out.stride(0), out.stride(1), HAS_BIAS=bias is not None, HADAMARD=False,
+        BLOCK_N=block, HALF_K=64, Expert_ids=ids.contiguous(), num_warps=2,
+    )
+    return out
 
 
 def nvfp4_linear(

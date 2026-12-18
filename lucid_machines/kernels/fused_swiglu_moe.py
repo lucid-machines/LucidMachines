@@ -117,11 +117,13 @@ if is_triton_available():
         tl.store(out_ptr + offs_d, acc.to(out_ptr.dtype.element_ty), mask=mask_d)
 
 
-def fused_swiglu_moe_enabled_for(device: torch.device, dtype: torch.dtype) -> bool:
+def fused_swiglu_moe_enabled_for(device: torch.device, dtype: torch.dtype, *, packed_nvfp4: bool = False) -> bool:
     """Return True when the Triton single-token SwiGLU decode path should execute."""
     if torch.is_grad_enabled() or not (is_turbo_mode_enabled() and is_triton_available()):
         return False
-    if device.type != "cuda" or dtype not in (torch.bfloat16, torch.float16):
+    # Only the packed GEMV supports FP32 residual streams.
+    if device.type != "cuda" or (dtype not in (torch.bfloat16, torch.float16)
+                                 and not (packed_nvfp4 and dtype == torch.float32)):
         return False
     flag = os.environ.get("LUCID_MACHINES_DISABLE_TRITON_MOE", "")
     return flag not in ("1", "true", "True")

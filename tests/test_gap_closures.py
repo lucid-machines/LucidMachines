@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from types import SimpleNamespace
 
 import torch
 
@@ -120,6 +119,38 @@ def test_centroidsteer_grassmann_drift_telemetry_and_trust_region_damping() -> N
     assert tel_clipped["drift_clip"] == 0.05
     for p in m_clipped.parameters():
         assert torch.isfinite(p).all()
+
+
+def test_resume_downstream_after_interruption(tmp_path, monkeypatch):
+    import pytest
+
+    from scripts import eval_downstream as ev
+
+    tok = load_tokenizer(Path("triune_tokenizer.json"))
+    model = _tiny_triune(vocab_size=tok.get_vocab_size())
+    path = tmp_path / "report.json.partial"
+    options = dict(tasks=["synthetic_mc"], modes=["reflex", "cortex"], max_samples=2)
+    reference = ev.evaluate_model_on_tasks(model, tok, **options)
+    write = ev._atomic_report
+    writes = []
+
+    def interrupt(file, data):
+        write(file, data)
+        writes.append(list(data["modes"]))
+        if len(writes) == 1:
+            raise InterruptedError
+
+    monkeypatch.setattr(ev, "_atomic_report", interrupt)
+    with pytest.raises(InterruptedError):
+        ev.evaluate_model_on_tasks(model, tok, **options, progress_path=path, resume_key="same")
+    with pytest.raises(ValueError, match="Incompatible"):
+        ev.evaluate_model_on_tasks(model, tok, **options, progress_path=path, resume_key="changed")
+    resumed = ev.evaluate_model_on_tasks(model, tok, **options, progress_path=path, resume_key="same")
+    assert writes == [["reflex"], ["reflex", "cortex"]]
+    for report in (reference, resumed):
+        for mode in report["modes"].values():
+            mode.pop("elapsed_s")
+    assert reference == resumed
 
 
 def test_eval_downstream_offline_harness(tmp_path: Path) -> None:

@@ -50,7 +50,7 @@ write_status() {
     local stage="$1"
     local state="$2"
     local detail="${3:-}"
-    python3 - "$STATUS_JSON" "$stage" "$state" "$detail" <<'PY'
+    python3 - "$STATUS_JSON" "$stage" "$state" "$detail" "$$" <<'PY'
 import json, os, sys, time
 path, stage, state, detail = sys.argv[1:5]
 payload = {
@@ -58,6 +58,7 @@ payload = {
     "stage": stage,
     "state": state,
     "detail": detail,
+    "pid": int(sys.argv[5]),
 }
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as fp:
@@ -74,6 +75,14 @@ on_err() {
     exit "$rc"
 }
 trap 'on_err $LINENO' ERR
+on_interrupt() {
+    trap - ERR INT TERM HUP
+    write_status "${CURRENT_STAGE:-startup}" "interrupted" "Received $1; restart to resume completed evaluation tasks"
+    exit "$2"
+}
+trap 'on_interrupt INT 130' INT
+trap 'on_interrupt TERM 143' TERM
+trap 'on_interrupt HUP 129' HUP
 
 INIT_CKPT="$BASE_CPT_CKPT"
 if [ ! -f "$INIT_CKPT" ] && [ -f "$FALLBACK_CKPT" ]; then
@@ -258,7 +267,7 @@ fi
 if [ ! -f "benchmarks/junkie_v5_usable_track1_mc.json" ]; then
     log "Stage 18d (1/4): Track 1 Full-2.35B NVFP4 Standalone Neural + PointerCopy MC Eval (n=150)"
     write_status "$CURRENT_STAGE" "running" "Track 1 Standalone Full-2.35B NVFP4 MC eval (no NVMe RAG, n=150)"
-    python3 -u scripts/eval_downstream.py \
+    python3 -u scripts/eval_downstream.py --resume \
         --checkpoint "$FINAL_CKPT" \
         --tokenizer triune_tokenizer.json \
         --device cuda \
@@ -272,7 +281,7 @@ fi
 if [ ! -f "benchmarks/junkie_v5_usable_track2_mc.json" ]; then
     log "Stage 18d (2/4): Track 2 Full-2.35B NVFP4 + Memory-CPU + Conformal CALM+JEV MC Eval (n=150)"
     write_status "$CURRENT_STAGE" "running" "Track 2 Full-2.35B NVFP4 + Memory-CPU MC eval (3.83M NVMe RAG, n=150)"
-    python3 -u scripts/eval_downstream.py \
+    python3 -u scripts/eval_downstream.py --resume \
         --checkpoint "$FINAL_CKPT" \
         --tokenizer triune_tokenizer.json \
         --device cuda \
@@ -294,7 +303,7 @@ fi
 if [ ! -f "benchmarks/junkie_v5_usable_gsm8k_tir.json" ]; then
     log "Stage 18d (3/4): Track 2 Full-2.35B NVFP4 Verifier + Tree-Search GSM8K TIR Eval (n=60)"
     write_status "$CURRENT_STAGE" "running" "GSM8K TIR + verifier voting evaluation (n=60)"
-    python3 -u scripts/eval_downstream.py \
+    python3 -u scripts/eval_downstream.py --resume \
         --checkpoint "$FINAL_CKPT" \
         --tokenizer triune_tokenizer.json \
         --device cuda \
