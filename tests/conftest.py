@@ -14,6 +14,12 @@ _modules = tempfile.TemporaryDirectory(prefix="lucid-hf-modules-")
 os.environ["HF_MODULES_CACHE"] = _modules.name
 os.environ["HF_DATASETS_CACHE"] = str(Path(_modules.name) / "datasets")
 
+# Keep test runs hermetic on developer machines: importing the API module must
+# not auto-run the user's saved startup checkpoint restore or touch GPU weights.
+# Individual tests that exercise production restore paths override these vars.
+os.environ.setdefault("LUCID_MACHINES_TESTING", "1")
+os.environ.setdefault("TRIUNE_TESTING", "1")
+
 
 @pytest.fixture(scope="session", autouse=True)
 def preserve_session_state():

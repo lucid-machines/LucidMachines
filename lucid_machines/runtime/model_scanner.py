@@ -451,6 +451,21 @@ def query_ollama_running_tags(base_url: str | None = None, timeout: float = 0.6)
     return tags
 
 
+def unload_ollama_model(tag: str) -> None:
+    import urllib.request
+
+    request = urllib.request.Request(
+        f"{resolve_ollama_host()}/api/generate",
+        data=json.dumps({"model": tag, "keep_alive": 0, "stream": False}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        result = json.load(response)
+    if result.get("done_reason") != "unload" or not result.get("done"):
+        raise RuntimeError("Ollama did not confirm the unload.")
+
+
 def stream_ollama_chat(
     tag: str,
     messages: list[Any],

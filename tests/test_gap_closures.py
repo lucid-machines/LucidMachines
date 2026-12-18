@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+from inspect import signature
 from pathlib import Path
+from threading import Lock
+from types import SimpleNamespace
 
 import torch
 
@@ -16,6 +19,145 @@ from lucid_machines.ops._c_bridge import (
 )
 from lucid_machines.optim.centroid import CentroidSteerOptimizer
 from scripts.eval_downstream import evaluate_model_on_tasks
+
+
+def test_model_eject_rejects_busy_engine_and_releases_active_weights(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from lucid_machines.api import routes
+    from lucid_machines.api.server import create_app
+    from lucid_machines.runtime import model_scanner
+
+    state = SimpleNamespace(
+        worker_lock=Lock(),
+        is_training=False,
+        active_generation_cancel=None,
+        active_runtime="pytorch",
+        active_checkpoint="example.pt",
+        active_adapter={"name": "example"},
+        model_ejected=False,
+        model=object(),
+        weights_loaded=True,
+    )
+
+    def release():
+        state.model = None
+        state.weights_loaded = False
+
+    state._release_active_model_vram = release
+    monkeypatch.setattr(routes, "pytorch_state", state)
+    monkeypatch.setattr(routes.srsm, "clear", lambda: None)
+    kwargs = {"client": ("127.0.0.1", 53000)} if "client" in signature(TestClient).parameters else {}
+    client = TestClient(create_app(), base_url="http://localhost", **kwargs)
+    try:
+        with state.worker_lock:
+            assert client.post("/v1/models/unload").status_code == 409
+            assert state.weights_loaded
+        result = client.post("/v1/models/unload")
+        assert result.status_code == 200
+        assert result.json() == {"status": "unloaded", "weights_loaded": False}
+        assert state.model is None and state.active_checkpoint is None and state.active_adapter is None
+        assert state.model_ejected
+
+        state.active_runtime = "ollama"
+        state.ollama_model_tag = "example:latest"
+        state.weights_loaded = True
+        calls = []
+        monkeypatch.setattr(model_scanner, "unload_ollama_model", calls.append)
+        assert client.post("/v1/models/unload").status_code == 200
+        assert calls == ["example:latest"]
+        assert state.ollama_model_tag is None and not state.weights_loaded
+    finally:
+        client.close()
+
+
+def test_junkie_model_id_uses_metadata_then_checkpoint_label() -> None:
+    from lucid_machines.api.routes import _derive_junkie_model_id
+
+    assert _derive_junkie_model_id({"preset": "junkie-v5-custom"}) == "junkie-v5-custom"
+    assert _derive_junkie_model_id({"model_config": {"name": "Junkie Chat"}}) == "Junkie Chat"
+    labelled = _derive_junkie_model_id(
+        {"stage": "junkie_v4_original_rlvr"},
+        "checkpoints/junkie_v5_usable_rlvr/junkie_v4_final.pt",
+    )
+    assert "junkie" in labelled.lower()
+    assert labelled != "junkie-v2"
+    assert _derive_junkie_model_id({"stage": "sft_stage"}) == "sft_stage"
+
+
+def test_unloaded_session_state_skips_startup_restore_but_legacy_restores(tmp_path, monkeypatch) -> None:
+    from lucid_machines.api.routes import RealPyTorchEngineState
+
+    (tmp_path / "checkpoints").mkdir()
+    (tmp_path / "checkpoints" / "last.pt").write_bytes(b"placeholder")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LUCID_MACHINES_TESTING", "0")
+    monkeypatch.setenv("TRIUNE_TESTING", "0")
+    monkeypatch.delenv("LUCID_MACHINES_DEFER_STARTUP_RESTORE", raising=False)
+
+    def make_state():
+        restored_targets = []
+        state = SimpleNamespace(
+            step=0,
+            active_checkpoint="last.pt",
+            active_adapter=None,
+            dataset_name="synthetic",
+            dataset_path="",
+            dataset_type="synthetic",
+            hf_dataset_name=None,
+            is_streaming_hf=False,
+            hf_stream_offset=0,
+            batch_size=4,
+            seq_len=64,
+            grad_accum_steps=2,
+            gpu_offload_pct=100,
+            gpu_layers=2,
+            precision="bf16",
+            active_model_id="triune-small",
+            active_project="test",
+            architecture_spec={},
+            depth_mode="dynamic",
+            lr_peak=None,
+            warmup_steps=0,
+            lr_cycle_steps=50000,
+            config={},
+            history=[],
+            last_loss=None,
+            last_exit_usage=None,
+            logs=[],
+            total_tokens_trained=0,
+            tokens_trained=0,
+            model_ejected=False,
+            lr_schedule=lambda _cfg, _step: 0.0,
+            _restore_startup_checkpoint=lambda p: restored_targets.append(p),
+        )
+        return state, restored_targets
+
+    import json
+
+    session_path = tmp_path / "checkpoints" / "session_state.json"
+    session_path.write_text(
+        json.dumps(
+            {
+                "weights_loaded": False,
+                "model_ejected": True,
+                "active_checkpoint": "last.pt",
+                "step": 12,
+            }
+        ),
+        encoding="utf-8",
+    )
+    state, restored = make_state()
+    RealPyTorchEngineState._restore_persisted_session_state(state)
+    assert restored == []
+    assert state.model_ejected is True
+    assert state.step == 12
+
+    # Legacy state files without an explicit weights_loaded flag still restore.
+    session_path.write_text(json.dumps({"active_checkpoint": "last.pt", "step": 3}), encoding="utf-8")
+    state2, restored2 = make_state()
+    RealPyTorchEngineState._restore_persisted_session_state(state2)
+    assert len(restored2) == 1
 
 
 def _tiny_triune(vocab_size: int = 128) -> TriuneTransformer:

@@ -794,6 +794,67 @@ class TestLocalChatStreaming(unittest.TestCase):
         self.assertIn('"tokens_per_sec": 47.6', body)
         self.assertIn("data: [DONE]", body)
 
+    def test_generation_registers_cancel_event_and_cancel_signals_it(self) -> None:
+        import threading
+        import time
+
+        endpoints = {
+            route.path: route.endpoint
+            for route in router.routes
+            if getattr(route, "path", None) in {"/v1/chat/completions", "/v1/chat/cancel"}
+        }
+        chat_endpoint = endpoints["/v1/chat/completions"]
+        cancel_endpoint = endpoints["/v1/chat/cancel"]
+        started = threading.Event()
+        observed = {}
+
+        def fake_generate(_prompt: str, **kwargs):
+            observed["cancel_event"] = pytorch_state.active_generation_cancel
+            started.set()
+            event = kwargs["cancel_event"]
+            deadline = time.monotonic() + 5.0
+            while not event.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return {
+                "text": "",
+                "cancelled": event.is_set(),
+                "route": "REFLEX",
+                "latency_ms": 1.0,
+                "tokens_per_sec": 0.0,
+                "tokens_count": 0,
+                "vram_gb": 0.0,
+            }
+
+        result: dict = {}
+
+        def run_chat():
+            result["response"] = asyncio.run(
+                chat_endpoint(
+                    ChatCompletionRequest(
+                        model="triune-small",
+                        messages=[{"role": "user", "content": "hi"}],
+                        stream=False,
+                        max_tokens=4,
+                    )
+                )
+            )
+
+        with (
+            patch.object(pytorch_state, "generate_text", side_effect=fake_generate),
+            patch.object(pytorch_state, "is_training", False),
+            patch.object(pytorch_state, "active_generation_cancel", None),
+        ):
+            worker = threading.Thread(target=run_chat)
+            worker.start()
+            self.assertTrue(started.wait(5.0))
+            cancel_response = asyncio.run(cancel_endpoint())
+            worker.join(5.0)
+
+        self.assertIsNotNone(observed.get("cancel_event"))
+        self.assertEqual(cancel_response["status"], "cancelling")
+        self.assertEqual(result["response"]["choices"][0]["finish_reason"], "cancelled")
+        self.assertIsNone(pytorch_state.active_generation_cancel)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -134,6 +134,34 @@ public partial class MainWindow : Window
         }
     }
 
+    private static bool IsPolysomStudioHealth(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("service", out var service) &&
+                   service.ValueKind == JsonValueKind.String &&
+                   string.Equals(service.GetString(), "polysom-studio", StringComparison.Ordinal);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> IsStudioHealthyAsync(Uri healthUri)
+    {
+        try
+        {
+            using var response = await _http.GetAsync(healthUri);
+            if (!response.IsSuccessStatusCode) return false;
+            return IsPolysomStudioHealth(await response.Content.ReadAsStringAsync());
+        }
+        catch (HttpRequestException) { return false; }
+        catch (TaskCanceledException) { return false; }
+    }
+
     private async Task<bool> WaitForBackendReadyAsync(Uri baseUri, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -141,13 +169,7 @@ public partial class MainWindow : Window
         while (!_closing && DateTime.UtcNow < deadline)
         {
             if (_backendProcess is { HasExited: true }) return false;
-            try
-            {
-                using var response = await _http.GetAsync(healthUri);
-                if (response.IsSuccessStatusCode) return true;
-            }
-            catch (HttpRequestException) { }
-            catch (TaskCanceledException) { }
+            if (await IsStudioHealthyAsync(healthUri)) return true;
             await Task.Delay(350);
         }
         return false;
@@ -164,13 +186,7 @@ public partial class MainWindow : Window
             var healthy = false;
             if (_backendProcess is null || _backendProcess is { HasExited: false })
             {
-                try
-                {
-                    using var response = await _http.GetAsync(new Uri($"http://127.0.0.1:{_port}/healthz"));
-                    healthy = response.IsSuccessStatusCode;
-                }
-                catch (HttpRequestException) { }
-                catch (TaskCanceledException) { }
+                healthy = await IsStudioHealthyAsync(new Uri($"http://127.0.0.1:{_port}/healthz"));
             }
 
             failures = healthy ? 0 : failures + 1;
@@ -254,12 +270,7 @@ public partial class MainWindow : Window
         await StudioView.EnsureCoreWebView2Async(_webViewEnvironment);
         // Match the web shell's first paint so navigation never flashes white.
         StudioView.DefaultBackgroundColor = System.Drawing.Color.FromArgb(255, 12, 11, 10);
-        try
-        {
-            await StudioView.CoreWebView2.Profile.ClearBrowsingDataAsync(
-                CoreWebView2BrowsingDataKinds.DiskCache | CoreWebView2BrowsingDataKinds.CacheStorage);
-        }
-        catch (Exception) { }
+        // Keep WebView2 disk/HTTP cache across launches for fast cold starts.
         StudioView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
         StudioView.CoreWebView2.Settings.IsStatusBarEnabled = false;
         StudioView.CoreWebView2.Settings.IsZoomControlEnabled = false;
@@ -410,12 +421,7 @@ public partial class MainWindow : Window
 
     private async Task<int> FindStudioPortAsync()
     {
-        try
-        {
-            using var resp = await _http.GetAsync(new Uri("http://127.0.0.1:8000/healthz"));
-            if (resp.IsSuccessStatusCode) return 8000;
-        }
-        catch { }
+        if (await IsStudioHealthyAsync(new Uri("http://127.0.0.1:8000/healthz"))) return 8000;
 
         for (var port = 8000; port <= 8019; port++)
         {
@@ -442,8 +448,7 @@ public partial class MainWindow : Window
 
         try
         {
-            using var resp = _http.GetAsync(new Uri($"http://127.0.0.1:{port}/healthz")).GetAwaiter().GetResult();
-            if (resp.IsSuccessStatusCode)
+            if (IsStudioHealthyAsync(new Uri($"http://127.0.0.1:{port}/healthz")).GetAwaiter().GetResult())
             {
                 AppendBackendLog($"Attached to existing active Studio backend on port {port}.");
                 return;

@@ -939,7 +939,8 @@ class JunkieV2Transformer(nn.Module):
             cand_copy_ids: Optional[torch.Tensor] = None
             cand_copy_p: float = 0.0
             if adaptive_halt and t_idx >= int(self.config.min_loops):
-                need_calm = policy == "calm" or (policy in {"calm_jev", "hybrid"} and bool(jev_halt.all().item()))
+                jev_all = bool(jev_halt.all().item()) if policy in {"calm_jev", "hybrid"} else None
+                need_calm = policy == "calm" or jev_all is True
                 if need_calm:
                     with torch.no_grad():
                         if self.pointer_copy_head is not None:
@@ -980,12 +981,17 @@ class JunkieV2Transformer(nn.Module):
                             exit_policy=policy,
                             calm_entropy_beta=calm_entropy_beta,
                             update_entropy_ema=not self.training,
+                            jev_result=(jev_halt, rel_delta, surprise)
+                            if not self.training and memory is None and not update_stats
+                            else None,
                         )
                     if c_margin is not None:
                         calm_margins.append(float(c_margin.mean().item()))
                     if c_ent is not None:
                         calm_entropies.append(float(c_ent.mean().item()))
 
+                if jev_all is False and active_mask is None:
+                    continue
                 if bool(should_halt.all().item()):
                     halted_early = t_idx < T_loops
                     if cand_logits is not None and not self.training:

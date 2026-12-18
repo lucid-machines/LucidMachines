@@ -25,12 +25,19 @@ _SKIP_DIRS: frozenset[str] = frozenset(
         "dist",
         "build",
         "checkpoints",
+        "checkpoints_full",
         "data",
         "exports",
+        "unsloth_compiled_cache",
+        "wandb",
         ".pytest_cache",
         ".ruff_cache",
-        ".vs",
         ".mypy_cache",
+        ".next",
+        ".vs",
+        "obj",
+        "bin",
+        "publish",
     }
 )
 
@@ -164,8 +171,10 @@ def simhash_similarity(hex_a: str, hex_b: str) -> float:
 def _first_line(doc: str | None, max_len: int = 120) -> str:
     if not doc:
         return ""
-    line = doc.strip().splitlines()[0].strip()
-    return line[:max_len]
+    lines = doc.strip().splitlines()
+    if not lines:
+        return ""
+    return lines[0].strip()[:max_len]
 
 
 def _extract_python_structure(text: str) -> tuple[list[dict[str, Any]], list[str], str]:
@@ -174,62 +183,61 @@ def _extract_python_structure(text: str) -> tuple[list[dict[str, Any]], list[str
     module_summary = ""
     try:
         tree = ast.parse(text)
-    except SyntaxError:
+        module_summary = _first_line(ast.get_docstring(tree))
+
+        def _fmt_args(args_node: ast.arguments) -> str:
+            names = [a.arg for a in list(args_node.posonlyargs) + list(args_node.args)]
+            if args_node.vararg:
+                names.append(f"*{args_node.vararg.arg}")
+            if args_node.kwonlyargs:
+                names.extend(a.arg for a in args_node.kwonlyargs)
+            if args_node.kwarg:
+                names.append(f"**{args_node.kwarg.arg}")
+            sig = ", ".join(names[:6])
+            if len(names) > 6:
+                sig += ", ..."
+            return f"({sig})"
+
+        def _visit(node: ast.AST, prefix: str = "") -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.Import):
+                    for alias in child.names:
+                        if alias.name:
+                            imports.append(alias.name)
+                elif isinstance(child, ast.ImportFrom):
+                    mod = child.module or ""
+                    if mod:
+                        imports.append(mod)
+                elif isinstance(child, ast.ClassDef):
+                    qname = f"{prefix}.{child.name}" if prefix else child.name
+                    symbols.append(
+                        {
+                            "name": qname,
+                            "kind": "class",
+                            "signature": "",
+                            "start_line": int(child.lineno),
+                            "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
+                            "summary": _first_line(ast.get_docstring(child)),
+                        }
+                    )
+                    _visit(child, qname)
+                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qname = f"{prefix}.{child.name}" if prefix else child.name
+                    kind = "method" if prefix else ("async_fn" if isinstance(child, ast.AsyncFunctionDef) else "function")
+                    symbols.append(
+                        {
+                            "name": qname,
+                            "kind": kind,
+                            "signature": _fmt_args(child.args),
+                            "start_line": int(child.lineno),
+                            "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
+                            "summary": _first_line(ast.get_docstring(child)),
+                        }
+                    )
+
+        _visit(tree)
+    except Exception:
         return _extract_generic_structure(text, ".py")
-
-    module_summary = _first_line(ast.get_docstring(tree))
-
-    def _fmt_args(args_node: ast.arguments) -> str:
-        names = [a.arg for a in list(args_node.posonlyargs) + list(args_node.args)]
-        if args_node.vararg:
-            names.append(f"*{args_node.vararg.arg}")
-        if args_node.kwonlyargs:
-            names.extend(a.arg for a in args_node.kwonlyargs)
-        if args_node.kwarg:
-            names.append(f"**{args_node.kwarg.arg}")
-        sig = ", ".join(names[:6])
-        if len(names) > 6:
-            sig += ", ..."
-        return f"({sig})"
-
-    def _visit(node: ast.AST, prefix: str = "") -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.Import):
-                for alias in child.names:
-                    if alias.name:
-                        imports.append(alias.name)
-            elif isinstance(child, ast.ImportFrom):
-                mod = child.module or ""
-                if mod:
-                    imports.append(mod)
-            elif isinstance(child, ast.ClassDef):
-                qname = f"{prefix}.{child.name}" if prefix else child.name
-                symbols.append(
-                    {
-                        "name": qname,
-                        "kind": "class",
-                        "signature": "",
-                        "start_line": int(child.lineno),
-                        "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
-                        "summary": _first_line(ast.get_docstring(child)),
-                    }
-                )
-                _visit(child, qname)
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qname = f"{prefix}.{child.name}" if prefix else child.name
-                kind = "method" if prefix else ("async_fn" if isinstance(child, ast.AsyncFunctionDef) else "function")
-                symbols.append(
-                    {
-                        "name": qname,
-                        "kind": kind,
-                        "signature": _fmt_args(child.args),
-                        "start_line": int(child.lineno),
-                        "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
-                        "summary": _first_line(ast.get_docstring(child)),
-                    }
-                )
-
-    _visit(tree)
     dedup_imports = list(dict.fromkeys(imports))
     return symbols, dedup_imports, module_summary
 
@@ -483,7 +491,7 @@ class WorkspaceContextIndex:
             return False
         if rel_parts[0].lower() in _PROTECTED_ROOT_SEGMENTS:
             return False
-        if any(part in _SKIP_DIRS for part in rel_parts):
+        if any(part.lower() in _SKIP_DIRS for part in rel_parts):
             return False
         name_low = path.name.lower()
         if name_low == ".env" or name_low.startswith(".env.") or name_low.endswith((".pem", ".key", ".p12")):
@@ -509,7 +517,7 @@ class WorkspaceContextIndex:
             # Prune skipped directories in-place
             kept_dirs: list[str] = []
             for d in sorted(dirnames):
-                if d in _SKIP_DIRS:
+                if d.lower() in _SKIP_DIRS:
                     continue
                 if not rel_dir_parts and d.lower() in _PROTECTED_ROOT_SEGMENTS:
                     continue
@@ -740,7 +748,10 @@ class WorkspaceContextIndex:
                             "chunks": json.loads(cached["chunks_json"] or "[]"),
                         }
                     else:
-                        data = self._parse_and_extract(rel_path, raw_bytes, fp.suffix.lower())
+                        try:
+                            data = self._parse_and_extract(rel_path, raw_bytes, fp.suffix.lower())
+                        except Exception:
+                            continue
                         conn.execute(
                             """
                             INSERT OR REPLACE INTO content_cache

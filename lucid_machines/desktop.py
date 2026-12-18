@@ -7,6 +7,7 @@ application window across Windows, Linux, WSL2, and macOS.
 from __future__ import annotations
 
 import http.server
+import json
 import os
 import socket
 import socketserver
@@ -38,24 +39,36 @@ def _find_free_port(start_port: int = 8000, max_attempts: int = 20) -> int:
     return start_port
 
 
+def _is_polysom_studio_health(body: bytes) -> bool:
+    """Return True only when /healthz identifies itself as Polysom Studio."""
+    try:
+        payload = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return False
+    return isinstance(payload, dict) and payload.get("service") == "polysom-studio"
+
+
 def _wait_for_server(url: str, timeout: float = 15.0) -> bool:
-    """Poll a URL until it responds with HTTP 200 or timeout occurs."""
+    """Poll a URL until the Polysom Studio /healthz route responds or timeout occurs."""
     t0 = time.time()
     while time.time() - t0 < timeout:
         try:
             with urllib.request.urlopen(url, timeout=0.8) as resp:
-                if resp.status == 200:
+                body = resp.read(8192)
+                if resp.status == 200 and _is_polysom_studio_health(body):
                     return True
         except Exception:
-            time.sleep(0.2)
+            pass
+        time.sleep(0.2)
     return False
 
 
 def _is_lucid_machines_server_alive(port: int) -> bool:
-    """Check if an active Lucid Machines Studio server is responding on this port."""
+    """Check if an active Polysom Studio server is responding on this port."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as resp:
-            if resp.status == 200:
+            body = resp.read(8192)
+            if resp.status == 200 and _is_polysom_studio_health(body):
                 return True
     except Exception:
         pass
@@ -122,6 +135,9 @@ def launch_desktop_app(
     allow_wsl: bool = False,
 ) -> None:
     """Launch embedded Polysom Studio API server and open as a native desktop application window."""
+    # Let the UI shell and /healthz respond while startup checkpoint restore
+    # streams weights; the API middleware gates /v1 until restore completes.
+    os.environ.setdefault("LUCID_MACHINES_DEFER_STARTUP_RESTORE", "1")
     workspace_root = Path(__file__).resolve().parent.parent
     studio_src = workspace_root / "studio" / "src"
 
@@ -180,6 +196,7 @@ def launch_desktop_app(
             # no Linux keyring package or desktop keyring daemon is required.
             wsl_startup = (
                 "import os,sys; "
+                "os.environ.setdefault('LUCID_MACHINES_DEFER_STARTUP_RESTORE', '1'); "
                 f"os.environ['LUCID_MACHINES_WINDOWS_PYTHON']={windows_python!r}; "
                 f"sys.path.insert(0, {wsl_ws!r}); "
                 f"from lucid_machines.api import run_server; run_server(host='127.0.0.1', port={port})"

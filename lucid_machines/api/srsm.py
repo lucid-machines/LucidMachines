@@ -86,6 +86,10 @@ class SessionRecurrentStateManager:
             while len(self._sessions) > self.max_active_sessions:
                 self._sessions.popitem(last=False)
 
+    def clear(self) -> None:
+        with self._lock:
+            self._sessions.clear()
+
     def clear_session(self, session_id: str) -> bool:
         with self._lock:
             return self._sessions.pop(session_id, None) is not None
@@ -118,6 +122,14 @@ class ServingRequestQueue:
         self.active_requests: Dict[str, threading.Event] = {}
         self._lock = threading.Lock()
         self._semaphore = threading.Semaphore(max_concurrency)
+
+    def set_max_concurrency(self, max_concurrency: int) -> None:
+        value = max(1, int(max_concurrency))
+        with self._lock:
+            if value == self.max_concurrency:
+                return
+            self.max_concurrency = value
+            self._semaphore = threading.Semaphore(value)
 
     def register_request(self, request_id: str) -> threading.Event:
         cancel_event = threading.Event()

@@ -46,6 +46,23 @@ def _tiny_v2_cfg(*, num_experts: int = 4, num_plastic: int = 1, vocab_size: int 
 
 
 class TestConformalCalmAndStructuralMutation(unittest.TestCase):
+    @torch.no_grad()
+    def test_hybrid_gate_reuses_jev_without_changing_decision(self) -> None:
+        from unittest.mock import patch
+
+        model = JunkieV2Transformer(_tiny_v2_cfg()).eval()
+        gate = model.halting_gate
+        previous = torch.randn(2, 3, 64)
+        current = torch.randn_like(previous)
+        kwargs = {"logits": torch.randn(2, 3, 128), "exit_policy": "hybrid"}
+        inputs = (previous, current, model.ema_target)
+        expected = gate.evaluate_hybrid(*inputs, **kwargs)
+        jev_result = gate.evaluate(*inputs)
+        with patch.object(gate, "evaluate", side_effect=AssertionError("JEV evaluated twice")):
+            actual = gate.evaluate_hybrid(*inputs, jev_result=jev_result, **kwargs)
+        for a, b in zip(actual, expected):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
     def test_conformal_calm_jev_calibration_hybrid_halting_and_state_dict_compat(self) -> None:
         torch.manual_seed(11)
         model = JunkieV2Transformer(_tiny_v2_cfg())

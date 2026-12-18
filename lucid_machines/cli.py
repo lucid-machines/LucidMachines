@@ -1417,7 +1417,7 @@ def main() -> None:
         if preload_model:
             serve_rows.append(("Preloaded Model", preload_model))
         render_kv_panel("Server Configuration", serve_rows, border_style="cyan")
-        run_server(host=args.host, port=args.port)
+        run_server(host=args.host, port=args.port, concurrency=args.concurrency)
 
     elif args.command == "chat":
         from scripts.chat import main as chat_main

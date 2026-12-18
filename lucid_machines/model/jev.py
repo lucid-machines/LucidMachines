@@ -524,9 +524,12 @@ class DualSignalHaltingGate(nn.Module):
         exit_policy: str = "jev",
         calm_entropy_beta: Optional[float] = None,
         update_entropy_ema: bool = False,
+        jev_result: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Evaluate JEV, CALM, or Conformal Hybrid CALM+JEV halting signals."""
-        jev_halt, rel_delta, surprise = self.evaluate(h_prev, h_curr, ema_target)
+        jev_halt, rel_delta, surprise = (
+            self.evaluate(h_prev, h_curr, ema_target) if jev_result is None else jev_result
+        )
         policy = str(exit_policy or "jev").lower()
         if policy == "jev" or logits is None:
             return jev_halt, rel_delta, surprise, None, None

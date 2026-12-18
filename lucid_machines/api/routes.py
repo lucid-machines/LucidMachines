@@ -307,6 +307,60 @@ def _checkpoint_architecture(checkpoint: Dict[str, Any], fallback: Dict[str, Any
     return model_id, overrides
 
 
+def _derive_junkie_model_id(
+    checkpoint: Dict[str, Any],
+    checkpoint_path: Path | str | None = None,
+) -> str:
+    """Resolve a stable, meaningful model id for a Junkie checkpoint.
+
+    Many Junkie training checkpoints omit ``preset``/``model_name``. Falling
+    back to the architecture family (``junkie-v2``) made every saved run look
+    like the same model in Studio. Prefer explicit metadata, then the
+    checkpoint's relative label, then its stage tag.
+    """
+    cfg = checkpoint.get("model_config")
+    cfg_dict = cfg if isinstance(cfg, dict) else {}
+    for value in (
+        checkpoint.get("preset"),
+        checkpoint.get("model_name"),
+        checkpoint.get("run_name"),
+        checkpoint.get("name"),
+        cfg_dict.get("model_name"),
+        cfg_dict.get("preset"),
+        cfg_dict.get("name"),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+
+    if checkpoint_path is not None:
+        try:
+            p = Path(checkpoint_path).resolve()
+            rel: str | None = None
+            try:
+                cwd_rel = p.relative_to(Path.cwd().resolve()).as_posix()
+                if cwd_rel:
+                    rel = cwd_rel
+            except ValueError:
+                pass
+            if rel is None:
+                for root_name in ("checkpoints", "checkpoints_full"):
+                    try:
+                        rel = p.relative_to(Path(root_name).resolve()).as_posix()
+                        break
+                    except ValueError:
+                        continue
+            label = rel or p.name
+            if label:
+                return label
+        except Exception:
+            pass
+
+    stage = checkpoint.get("stage")
+    if isinstance(stage, str) and stage.strip():
+        return stage.strip()
+    return "junkie-v2"
+
+
 if HAS_FASTAPI:
     router = APIRouter()
     dag_engine = ExecutionEngine() if ExecutionEngine is not None else None
@@ -773,6 +827,7 @@ if HAS_FASTAPI:
             self.is_training = False
             self.active_generation_cancel: Optional[threading.Event] = None
             self.model = None
+            self.model_ejected = False
             self.optimizer = None
             self.tokenizer = None
             self.data_chunks: List[List[int]] = []
@@ -958,11 +1013,15 @@ if HAS_FASTAPI:
             } or os.environ.get("TRIUNE_TESTING", "").strip().lower() in {"1", "true", "yes"}
             session_file = Path("checkpoints/session_state.json")
             restored = 0
+            explicit_unloaded = False
             if session_file.is_file():
                 try:
                     with open(session_file, "r", encoding="utf-8") as f:
                         data = json.load(f)
                         restored = data.get("total_tokens_trained", data.get("tokens_trained", 0))
+                        explicit_unloaded = bool(data.get("model_ejected")) or data.get("weights_loaded") is False
+                        if data.get("model_ejected"):
+                            self.model_ejected = True
                         if "step" in data and data["step"] > self.step:
                             self.step = data["step"]
                         if data.get("active_checkpoint"):
@@ -1034,7 +1093,7 @@ if HAS_FASTAPI:
             self.current_lr = float(self.lr_schedule(self.config, self.step))
 
             # Auto-restore active checkpoint weights on startup (single-pass load without duplicate CPU copies)
-            if HAS_TORCH and ckpt_dir.is_dir():
+            if HAS_TORCH and ckpt_dir.is_dir() and not explicit_unloaded:
                 target_ckpt = None
                 if self.active_checkpoint:
                     for cand_p in (
@@ -1128,6 +1187,8 @@ if HAS_FASTAPI:
                     "gpu_layers": getattr(self, "gpu_layers", 6),
                     "precision": getattr(self, "precision", "bf16"),
                     "active_model_id": getattr(self, "active_model_id", "triune-small"),
+                    "weights_loaded": bool(getattr(self, "weights_loaded", False)),
+                    "model_ejected": bool(getattr(self, "model_ejected", False)),
                     "active_project": getattr(self, "active_project", "Triune-Base · Adaptive CentroidSteer"),
                     "architecture_spec": getattr(self, "architecture_spec", {}),
                     "depth_mode": getattr(self, "depth_mode", "dynamic"),
@@ -1394,6 +1455,7 @@ if HAS_FASTAPI:
             self.active_model_id = p_id
             self.architecture_spec = base
             self.weights_loaded = False
+            self.model_ejected = False
             if "gpu_layers" in kwargs and kwargs["gpu_layers"] is not None:
                 self.gpu_layers = max(0, min(base["num_layers"], int(kwargs["gpu_layers"])))
                 self.gpu_offload_pct = int(round((self.gpu_layers / max(1, base["num_layers"])) * 100))
@@ -1522,21 +1584,27 @@ if HAS_FASTAPI:
                     device=self.device,
                 )
                 cfg_dict = dict(checkpoint.get("model_config") or {})
-                self.active_model_id = str(checkpoint.get("preset") or cfg_dict.get("model_name") or "junkie-v2")
+                ckpt_root = Path("checkpoints").resolve()
+                try:
+                    self.active_checkpoint = str(p.relative_to(ckpt_root)).replace("\\", "/")
+                except Exception:
+                    self.active_checkpoint = p.name
+                self.active_model_id = _derive_junkie_model_id(checkpoint, p)
                 self.architecture_spec = {
                     **cfg_dict,
                     "num_layers": int(cfg_dict.get("num_prelude_layers", 2))
                     + int(cfg_dict.get("num_loop_layers", 5))
                     + int(cfg_dict.get("num_coda_layers", 2)),
                     "precision": "bf16" if self.device.type == "cuda" else "fp32",
-                    "name": str(cfg_dict.get("name") or self.active_model_id),
+                    "name": str(
+                        cfg_dict.get("name")
+                        or checkpoint.get("model_name")
+                        or checkpoint.get("preset")
+                        or self.active_model_id
+                    ),
                 }
-                ckpt_root = Path("checkpoints").resolve()
-                try:
-                    self.active_checkpoint = str(p.relative_to(ckpt_root)).replace("\\", "/")
-                except Exception:
-                    self.active_checkpoint = p.name
                 self.weights_loaded = True
+                self.model_ejected = False
                 self.explicit_architecture_active = False
                 self.active_runtime = "pytorch"
                 self.ollama_model_tag = None
@@ -1634,6 +1702,7 @@ if HAS_FASTAPI:
             self.tokens_trained = self.total_tokens_trained
             self.active_checkpoint = p.name
             self.weights_loaded = True
+            self.model_ejected = False
             self.explicit_architecture_active = False
             self.active_runtime = "pytorch"
             self.ollama_model_tag = None
@@ -1779,6 +1848,7 @@ if HAS_FASTAPI:
             self.active_checkpoint = Path(source_str).name or source_str
             self.active_model_id = source_str
             self.weights_loaded = True
+            self.model_ejected = False
             self.explicit_architecture_active = False
             self.active_runtime = "pytorch"
             self.ollama_model_tag = None
@@ -1871,6 +1941,7 @@ if HAS_FASTAPI:
             self.active_model_id = f"ollama:{clean_tag}"
             self.active_checkpoint = clean_tag
             self.weights_loaded = True
+            self.model_ejected = False
             self.explicit_architecture_active = False
             self.step = 0
             self.total_tokens_trained = 0
@@ -2100,6 +2171,8 @@ if HAS_FASTAPI:
                 raise RuntimeError("PyTorch is not installed in this environment.")
             if self.model is not None:
                 return
+            if self.model_ejected:
+                raise RuntimeError("The local model was ejected. Load a checkpoint or select a model first.")
             if getattr(self, "explicit_architecture_active", False):
                 spec_dict = getattr(self, "architecture_spec", {}) or {}
                 self.reconfigure_architecture(
@@ -3222,6 +3295,7 @@ if HAS_FASTAPI:
             step_stats = self.training_engine.step_once(advance_step=True)
             self.step = self.training_engine.step
             self.weights_loaded = True
+            self.model_ejected = False
             # The in-memory model has diverged from the checkpoint it was restored from.
             self.active_checkpoint = None
             self.current_lr = float(step_stats["lr"])
@@ -3669,7 +3743,19 @@ if HAS_FASTAPI:
                     _model_scan_cache["local_ts"] = time.monotonic()
 
         saved_models = scan_res["models"]
+        active_ckpt_val = (
+            str(getattr(pytorch_state, "active_checkpoint", "") or "").replace("\\", "/")
+            if getattr(pytorch_state, "weights_loaded", False)
+            else ""
+        )
         for item in saved_models:
+            item_id = str(item.get("id") or "").replace("\\", "/")
+            item_path = str(item.get("path") or item_id).replace("\\", "/")
+            is_active = bool(active_ckpt_val) and (
+                active_ckpt_val in {item_id, item_path}
+                or item_id.endswith("/" + active_ckpt_val)
+                or item_path.endswith("/" + active_ckpt_val)
+            )
             models.append(
                 {
                     "id": item["id"],
@@ -3681,6 +3767,7 @@ if HAS_FASTAPI:
                     "can_load_direct": item.get("can_load_direct", True),
                     "ollama_running": bool(item.get("ollama_running", False)),
                     "can_transmute": item.get("can_transmute", True),
+                    "active": is_active,
                     "description": item["description"],
                 }
             )
@@ -3693,6 +3780,14 @@ if HAS_FASTAPI:
             "scan_ms": scan_res.get("scan_ms", 0.0),
             "cached": cached_hit,
             "pc_scanned": pc_scanned,
+            "active_model": getattr(pytorch_state, "active_model_id", None),
+            "active_checkpoint": getattr(pytorch_state, "active_checkpoint", None)
+            if getattr(pytorch_state, "weights_loaded", False)
+            else None,
+            "weights_loaded": bool(getattr(pytorch_state, "weights_loaded", False)),
+            "model_ejected": bool(
+                getattr(pytorch_state, "model_ejected", False) and getattr(pytorch_state, "model", None) is None
+            ),
         }
 
     @router.get("/v1/system/diagnostics")
@@ -4228,6 +4323,9 @@ if HAS_FASTAPI:
                         user_prompt = user_prompt[len(cmd) + 1 :].strip()
                     break
 
+        if pytorch_state.model_ejected and pytorch_state.model is None and pytorch_state.active_runtime != "ollama":
+            raise HTTPException(status_code=409, detail="Local model ejected. Load a model before sending a prompt.")
+
         # Multi-turn conversation prompt assembly (OpenAI / LM Studio style)
         chat_messages = [
             m
@@ -4314,37 +4412,42 @@ if HAS_FASTAPI:
                 try:
                     if pytorch_state.is_training:
                         raise RuntimeError("Training started while inference was being prepared; pause it and retry.")
-                    if getattr(pytorch_state, "active_runtime", "pytorch") == "ollama":
-                        res = pytorch_state.generate_ollama_text(
-                            byok_messages,
-                            max_new_tokens=req.max_tokens,
-                            temperature=req.temperature,
-                            cancel_event=cancel_event,
-                            on_text=on_text,
-                        )
-                    else:
-                        res = pytorch_state.generate_text(
-                            effective_prompt,
-                            max_new_tokens=req.max_tokens,
-                            temperature=req.temperature,
-                            force_depth=force_depth,
-                            cancel_event=cancel_event,
-                            prompt_is_formatted=prompt_is_formatted,
-                            on_text=on_text,
-                            speculative=bool(getattr(req, "speculative", False)),
-                            k_draft=int(getattr(req, "k_draft", 3)),
-                            cache=cached_cache,
-                            top_p=float(getattr(req, "top_p", 0.95)),
-                            top_k=int(getattr(req, "top_k", 50)),
-                            repetition_penalty=float(getattr(req, "repetition_penalty", 1.2)),
-                            logprobs=bool(getattr(req, "logprobs", False)),
-                            top_logprobs=int(getattr(req, "top_logprobs", 5)),
-                        )
-                    if session_id and is_triune_model and res.get("cache") is not None:
-                        route_name = str(res.get("route", "")).upper()
-                        tier_code = 0 if "REFLEX" in route_name else (1 if "LIMBIC" in route_name else 2)
-                        srsm.update_session_cache(session_id, res["cache"], depth=tier_code)
-                    return res
+                    pytorch_state.active_generation_cancel = cancel_event
+                    try:
+                        if getattr(pytorch_state, "active_runtime", "pytorch") == "ollama":
+                            res = pytorch_state.generate_ollama_text(
+                                byok_messages,
+                                max_new_tokens=req.max_tokens,
+                                temperature=req.temperature,
+                                cancel_event=cancel_event,
+                                on_text=on_text,
+                            )
+                        else:
+                            res = pytorch_state.generate_text(
+                                effective_prompt,
+                                max_new_tokens=req.max_tokens,
+                                temperature=req.temperature,
+                                force_depth=force_depth,
+                                cancel_event=cancel_event,
+                                prompt_is_formatted=prompt_is_formatted,
+                                on_text=on_text,
+                                speculative=bool(getattr(req, "speculative", False)),
+                                k_draft=int(getattr(req, "k_draft", 3)),
+                                cache=cached_cache,
+                                top_p=float(getattr(req, "top_p", 0.95)),
+                                top_k=int(getattr(req, "top_k", 50)),
+                                repetition_penalty=float(getattr(req, "repetition_penalty", 1.2)),
+                                logprobs=bool(getattr(req, "logprobs", False)),
+                                top_logprobs=int(getattr(req, "top_logprobs", 5)),
+                            )
+                        if session_id and is_triune_model and res.get("cache") is not None:
+                            route_name = str(res.get("route", "")).upper()
+                            tier_code = 0 if "REFLEX" in route_name else (1 if "LIMBIC" in route_name else 2)
+                            srsm.update_session_cache(session_id, res["cache"], depth=tier_code)
+                        return res
+                    finally:
+                        if getattr(pytorch_state, "active_generation_cancel", None) is cancel_event:
+                            pytorch_state.active_generation_cancel = None
                 finally:
                     pytorch_state.worker_lock.release()
             finally:
@@ -5481,6 +5584,41 @@ if HAS_FASTAPI:
         except Exception as e:
             return {"status": "failed", "error": str(e)}
 
+    @router.post("/v1/models/unload")
+    async def unload_model_endpoint() -> Dict[str, Any]:
+        """Eject the active local model without modifying checkpoint files."""
+        def unload() -> Dict[str, Any]:
+            if not pytorch_state.worker_lock.acquire(blocking=False):
+                raise HTTPException(status_code=409, detail="Wait for the current model operation to finish.")
+            try:
+                if pytorch_state.is_training or pytorch_state.active_generation_cancel is not None:
+                    raise HTTPException(status_code=409, detail="Pause training or stop generation before ejecting.")
+                if pytorch_state.active_runtime == "ollama" and pytorch_state.ollama_model_tag:
+                    from lucid_machines.runtime.model_scanner import unload_ollama_model
+
+                    try:
+                        unload_ollama_model(pytorch_state.ollama_model_tag)
+                    except Exception as exc:
+                        raise HTTPException(status_code=502, detail="Ollama did not confirm model unload.") from exc
+                pytorch_state._release_active_model_vram()
+                srsm.clear()
+                pytorch_state.active_checkpoint = None
+                pytorch_state.active_adapter = None
+                pytorch_state.active_runtime = "pytorch"
+                pytorch_state.ollama_model_tag = None
+                pytorch_state.model_ejected = True
+                pytorch_state.inference_warmup_status = "skipped"
+                pytorch_state.inference_warmup_error = None
+                try:
+                    pytorch_state._save_persisted_session_state()
+                except Exception:
+                    pass
+                return {"status": "unloaded", "weights_loaded": False}
+            finally:
+                pytorch_state.worker_lock.release()
+
+        return await asyncio.to_thread(unload)
+
     @router.get("/v1/vram/stats")
     async def get_vram_stats() -> Dict[str, Any]:
         """Return live VRAM profiling stats and OOM warning status."""
@@ -6330,6 +6468,9 @@ if HAS_FASTAPI:
             },
             "active_checkpoint": pytorch_state.active_checkpoint if pytorch_state.weights_loaded else None,
             "weights_loaded": bool(getattr(pytorch_state, "weights_loaded", False)),
+            "model_ejected": pytorch_state.model_ejected
+            and pytorch_state.model is None
+            and pytorch_state.active_runtime != "ollama",
             "active_adapter": getattr(pytorch_state, "active_adapter", None),
             "precision": getattr(pytorch_state, "precision", "bf16"),
             "gpu_offload_pct": getattr(pytorch_state, "gpu_offload_pct", 100),
@@ -9412,6 +9553,8 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         from lucid_machines.model.base import _LEGACY_PRESET_ALIASES, CANONICAL_MODEL_SPECS, get_model_spec
 
         with pytorch_state.worker_lock:
+            if pytorch_state.model_ejected and pytorch_state.model is None:
+                raise HTTPException(status_code=409, detail="Local model ejected. Load a model first.")
             if candidate_id in CANONICAL_MODEL_SPECS or candidate_id in _LEGACY_PRESET_ALIASES:
                 target_id = candidate_id
             else:

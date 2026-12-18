@@ -5379,7 +5379,7 @@
       if (chatInputRef) chatInputRef.current = '';
       onSubmitPrompt(trimmed);
     };
-    const isTriuneEngine = /^(triune|junkie|lucid_machines|lucid)/i.test(String(activeModel || ''));
+    const isTriuneEngine = !isCloudByokModel(activeModel, weightsLoaded);
     const flatWorkspaceFiles = React.useMemo(() => {
       const files = [];
       const walk = (nodes) => {
@@ -6145,6 +6145,7 @@
     return 'triune-small';
   });
     const [weightsLoaded, setWeightsLoaded] = useState(false);
+    const [modelEjected, setModelEjected] = useState(false);
     const [precision, setPrecision] = useState('bf16');
     const [statusToast, setStatusToast] = useState(null);
     const [customThemes, setCustomThemes] = useState(readCustomThemes);
@@ -6283,6 +6284,7 @@
     const [isLoadingMind, setIsLoadingMind] = useState(false);
     const chatScrollAreaRef = useRef(null);
     const chatAbortControllerRef = useRef(null);
+    const manualGenerationStopRef = useRef(false);
     const [neuronScopeData, setNeuronScopeData] = useState(null);
     const [showNeuralConsole, setShowNeuralConsole] = useState(() => {
       try {
@@ -7368,6 +7370,7 @@
     const [customUpgradePath, setCustomUpgradePath] = useState('');
     const [savedModels, setSavedModels] = useState([]);
     const [isLoadingSavedModel, setIsLoadingSavedModel] = useState(false);
+    const [isEjectingModel, setIsEjectingModel] = useState(false);
     const [showModelScannerModal, setShowModelScannerModal] = useState(false);
     const [isScanningModels, setIsScanningModels] = useState(false);
     const [scanExtraPath, setScanExtraPath] = useState('');
@@ -7973,11 +7976,12 @@
             disk_stream: Boolean(opts.diskStream),
           })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.status === 'success') {
           showToast(data.message || `Loaded ${modelTarget}`);
           if (data.active_model) setActiveModel(data.active_model);
           setWeightsLoaded(Boolean(data.weights_loaded));
+          setModelEjected(false);
           if (data.checkpoint) setActiveCheckpointName(data.checkpoint);
           if (data.step !== undefined) {
             const restoredTok = data.tokens_trained !== undefined ? data.tokens_trained : (data.step * 1024);
@@ -7995,7 +7999,7 @@
           }
           refreshNeuronScope();
         } else {
-          showToast(data.message || `Failed to load ${modelTarget}`);
+          showToast(data.message || data.detail || `Failed to load ${modelTarget}`);
         }
       } catch (err) {
         showToast(`Load error: ${err.message}`);
@@ -8672,6 +8676,7 @@
               statusData.tokens_trained || 0,
               statusData.active_model || '',
               Boolean(statusData.weights_loaded),
+              Boolean(statusData.model_ejected),
               statusData.active_checkpoint || '',
               statusData.inference_warmup || '',
               statusData.inference_warmup_error || '',
@@ -8691,6 +8696,7 @@
                 });
               }
               setWeightsLoaded(prev => (prev === Boolean(statusData.weights_loaded) ? prev : Boolean(statusData.weights_loaded)));
+              setModelEjected(Boolean(statusData.model_ejected));
               if (statusData.inference_warmup) {
                 setInferenceWarmupStatus(prev => (prev === statusData.inference_warmup ? prev : statusData.inference_warmup));
               }
@@ -9441,11 +9447,12 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ checkpoint_path: ckptTarget })
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (res.ok && data.status === 'success') {
           showToast(data.message || `Loaded model weights from ${m.name}.`);
           if (data.active_model) setActiveModel(data.active_model);
           setWeightsLoaded(Boolean(data.weights_loaded));
+          setModelEjected(false);
           if (data.checkpoint) setActiveCheckpointName(data.checkpoint);
           if (data.step !== undefined) {
             const restoredTok = data.tokens_trained !== undefined ? data.tokens_trained : (data.step * 1024);
@@ -9453,7 +9460,7 @@
             setDatasetInfo(prev => ({ ...prev, total_tokens: restoredTok }));
           }
         } else {
-          throw new Error(data.message || `Weight load failed (${res.status})`);
+          throw new Error(data.message || data.detail || `Weight load failed (${res.status})`);
         }
       } catch (err) {
         showToast(`Could not load ${m.name}: ${err.message || 'backend request failed'}`);
@@ -9732,6 +9739,7 @@
           showToast(data.message);
           if (data.active_model) setActiveModel(data.active_model);
           setWeightsLoaded(Boolean(data.weights_loaded));
+          setModelEjected(false);
           setActiveCheckpointName(data.checkpoint);
           if (data.step !== undefined) {
             const restoredTok = data.tokens_trained !== undefined ? data.tokens_trained : (data.step * 1024);
@@ -9798,9 +9806,22 @@
       try {
         const res = await apiFetch('/v1/models');
         if (res.ok) {
-          const data = await res.json();
+          const data = await res.json().catch(() => ({}));
           if (Array.isArray(data.saved_models)) {
             setSavedModels(data.saved_models);
+          }
+          if (data.active_model) {
+            setActiveModel(prev => {
+              if (isCloudByokModel(prev, Boolean(data.weights_loaded))) return prev;
+              return prev === data.active_model ? prev : data.active_model;
+            });
+          }
+          if (data.weights_loaded !== undefined) setWeightsLoaded(Boolean(data.weights_loaded));
+          if (data.model_ejected !== undefined) setModelEjected(Boolean(data.model_ejected));
+          if (data.active_checkpoint !== undefined) {
+            setActiveCheckpointName(data.active_checkpoint || null);
+          }
+          if (Array.isArray(data.saved_models)) {
             setUpgradeModelName(prev => {
               if (prev && prev !== 'llama-3-8b' && prev !== 'active') return prev;
               const preferred = data.saved_models.find(m => m.has_weights !== false && ['ollama', 'gguf', 'hf_local', 'hf_cache', 'huggingface'].includes(m.kind || m.source))
@@ -10375,6 +10396,7 @@
         lastManualConfigEditRef.current = Date.now();
         setActiveModel(data.active_model || preset.id);
         setWeightsLoaded(false);
+        setModelEjected(false);
         setActiveCheckpointName(null);
         setTrainBatchSize(newBatchSize);
         setTrainSeqLen(newSeqLen);
@@ -12709,6 +12731,7 @@
             showToast(data.message || `Loaded ${p} into live engine`);
             if (data.active_model) setActiveModel(data.active_model);
             setWeightsLoaded(Boolean(data.weights_loaded));
+            setModelEjected(false);
             if (data.checkpoint) setActiveCheckpointName(data.checkpoint);
             if (data.step !== undefined) {
               const restoredTok = data.tokens_trained !== undefined ? data.tokens_trained : (data.step * 1024);
@@ -12874,6 +12897,7 @@
         chatInputRef.current = '';
       }
       setIsGenerating(true);
+      manualGenerationStopRef.current = false;
 
       const controller = new AbortController();
       chatAbortControllerRef.current = controller;
@@ -13029,7 +13053,12 @@
           }
           if (pending) consumeSseLine(pending);
           flushBatchedRender();
-          if (!streamCompleted && !controller.signal.aborted)
+          if (controller.signal.aborted) {
+            const abortErr = new Error('Inference cancelled by user');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+          }
+          if (!streamCompleted)
             throw new Error('The inference stream ended before the backend completed the response.');
           data = {
             choices: [{ message: { content: streamedText } }],
@@ -13104,7 +13133,7 @@
               ? { ...message, text: streamedText, time: new Date().toLocaleTimeString(), telemetry: { route: 'CANCELLED', latency: `${Math.round(performance.now() - requestStartedAt)}ms` } }
               : message));
           }
-          showToast('Inference cancelled by user');
+          if (!manualGenerationStopRef.current) showToast('Inference cancelled by user');
           return;
         }
         setMessages(prev => [
@@ -13124,9 +13153,14 @@
           }
         ]);
       } finally {
-        setIsGenerating(false);
-        setStreamVelocity(prev => ({ ...prev, current: 0, isStreaming: false }));
-        chatAbortControllerRef.current = null;
+        // A new request may already have replaced this controller after a
+        // manual stop; never cancel or clear the newer request's UI state.
+        if (!chatAbortControllerRef.current || chatAbortControllerRef.current === controller) {
+          chatAbortControllerRef.current = null;
+          setIsGenerating(false);
+          setStreamVelocity(prev => ({ ...prev, current: 0, isStreaming: false }));
+        }
+        manualGenerationStopRef.current = false;
       }
     };
 
@@ -13301,23 +13335,28 @@
     };
 
     const handleStopGeneration = async () => {
-      const isLocalModel = /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel);
+      const isLocalModel = !isCloudByokModel(activeModel, weightsLoaded);
+      manualGenerationStopRef.current = true;
+      // Abort any in-flight HTTP stream immediately so the UI never stays
+      // stuck on "generating" while the backend finishes its current step.
+      if (chatAbortControllerRef.current) {
+        const activeController = chatAbortControllerRef.current;
+        chatAbortControllerRef.current = null;
+        try { activeController.abort(); } catch (_) {}
+      }
+      setIsGenerating(false);
+      setStreamVelocity(prev => ({ ...prev, current: 0, isStreaming: false }));
       if (isLocalModel) {
         try {
           const response = await apiFetch('/v1/chat/cancel', { method: 'POST' });
           const result = await response.json().catch(() => ({}));
           if (!response.ok) throw new Error(result.detail || `Cancel failed (${response.status})`);
-          showToast(result.status === 'idle' ? result.message : 'Stopping local inference after the current model step…');
+          showToast(result.status === 'idle' ? result.message : 'Stopped local inference.');
         } catch (error) {
           showToast(`Could not stop local inference: ${error.message}`);
         }
         return;
       }
-      if (chatAbortControllerRef.current) {
-        chatAbortControllerRef.current.abort();
-        chatAbortControllerRef.current = null;
-      }
-      setIsGenerating(false);
       showToast('Provider request cancelled');
     };
 
@@ -13484,6 +13523,28 @@
         showToast(`Could not activate ${m.name}: ${err.message || 'backend request failed'}`);
       } finally {
         setActiveActivatingModId(null);
+      }
+    };
+
+    const handleEjectModel = async () => {
+      if (isEjectingModel || isTraining || isGenerating || isLoadingSavedModel) return;
+      if (!window.confirm('Eject the active local model? Save any training progress you want to keep first. Checkpoint files will not be deleted.')) return;
+      setIsEjectingModel(true);
+      try {
+        const res = await apiFetch('/v1/models/unload', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.status !== 'unloaded') {
+          throw new Error(data.detail || data.message || `Eject failed (${res.status})`);
+        }
+        setWeightsLoaded(false);
+        setActiveCheckpointName(null);
+        setActiveAdapter(null);
+        setModelEjected(true);
+        showToast('Local model ejected. Select a model to use local inference again.');
+      } catch (err) {
+        showToast(`Could not eject model: ${err.message || 'backend request failed'}`);
+      } finally {
+        setIsEjectingModel(false);
       }
     };
 
@@ -14374,7 +14435,13 @@
                   fontWeight: 600,
                   marginLeft: '2px'
                 }
-              }, 'Purge')
+              }, 'Purge'),
+              (weightsLoaded || isEjectingModel) && e('button', {
+                className: 'btn-purge',
+                onClick: handleEjectModel,
+                disabled: backendStatus !== 'online' || isTraining || isGenerating || isLoadingSavedModel || isEjectingModel,
+                title: 'Unload the active local model, not just unused GPU cache'
+              }, isEjectingModel ? 'Ejecting…' : 'Eject model')
             ),
 
             // Model Selector & PC Scanner Loading Menu
@@ -14383,7 +14450,7 @@
               const ollamaAndGguf = (savedModels || []).filter(m => ['ollama', 'gguf'].includes(m.source) || ['ollama', 'gguf'].includes(m.kind));
               const isKnownOpt = MODEL_PRESETS.some(p => p.id === activeModel)
                 || ['gpt-4o-mini', 'claude-3-5-sonnet-latest', 'gemini-2.5-flash'].includes(activeModel)
-                || (savedModels || []).some(m => m.id === activeModel);
+                || (savedModels || []).some(m => m.id === activeModel || (m.path && m.path === activeModel));
               return e('div', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px' } },
                 e('div', {
                   className: 'pill',
@@ -14658,7 +14725,7 @@
                     ),
                   ),
                   e('div', { className: 'playground-toolbar-right' },
-                    /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && e('button', {
+                    !isCloudByokModel(activeModel, weightsLoaded) && e('button', {
                       className: `btn-clear-chat neural-console-toggle-pill ${showNeuralConsole ? 'active' : ''}`,
                       style: showNeuralConsole ? { borderColor: 'var(--primary)', color: 'var(--primary)', background: 'var(--primary-glow)' } : {},
                       onClick: () => {
@@ -15186,7 +15253,7 @@
                   },
                     e('div', { className: 'ps-telemetry-bar', style: { margin: '6px 12px 0' } },
                       e('span', { className: `ps-telemetry-chip ${isGenerating ? 'live' : ''}` },
-                        `Model: ${activeModel}${cloudChat ? ' (Cloud)' : weightsLoaded ? ' (Weights)' : ' (Untrained)'}`
+                        `Model: ${activeModel}${cloudChat ? ' (Cloud)' : weightsLoaded ? ' (Weights)' : modelEjected ? ' (Ejected)' : ' (Untrained)'}`
                       ),
                       e('span', { className: `ps-telemetry-chip ${isGenerating ? 'live' : ''}` },
                         `${isGenerating ? 'Live' : 'Last reply'}: ${liveTokPerSec ? `${liveTokPerSec} tok/s` : isGenerating ? 'Waiting' : '--'}`
@@ -15241,7 +15308,7 @@
                         e('div', { className: 'ps-launchpad-head' },
                           e('div', { className: 'ps-launchpad-eyebrow' }, [
                             renderIcon('brain', 13, { color: 'var(--primary)' }),
-                            e('span', null, `${activeModel} · ${weightsLoaded ? 'Weights Resident' : 'Architecture Ready'} · ${systemDiagnostics.device_name || 'CPU'}`)
+                            e('span', null, `${activeModel} · ${weightsLoaded ? 'Weights Resident' : modelEjected ? 'Ejected' : 'Architecture Ready'} · ${systemDiagnostics.device_name || 'CPU'}`)
                           ]),
                           e('h3', { className: 'ps-launchpad-title' }, 'Polysom Mind Observatory'),
                           e('p', { className: 'ps-launchpad-subtitle' }, 'Select a Triune hierarchical exit depth or launch an empirical prompt directly into the live Tensor Core & MoE telemetry stream.')
@@ -15294,7 +15361,7 @@
                       ),
                       isGenerating && e('div', { className: 'chat-bubble assistant generating' },
                         e('div', { className: 'bubble-header' },
-                          e('span', { className: 'bubble-sender' }, /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) ? 'Triune MoE Engine' : activeModel),
+                          e('span', { className: 'bubble-sender' }, !isCloudByokModel(activeModel, weightsLoaded) ? 'Triune MoE Engine' : activeModel),
                           e('span', { className: 'bubble-time' }, 'typing…')
                         ),
                         e('div', { className: 'generating-indicator' },
@@ -15381,12 +15448,12 @@
                       style: { display: 'flex', flexDirection: 'row', flex: 1, minHeight: 0, overflow: 'hidden', position: 'relative' }
                     },
                       chatColumnContent,
-                      /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && e('div', {
+                      !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && e('div', {
                         className: 'neural-console-resizer-col',
                         title: 'Drag horizontally to resize Neural Console width',
                         onPointerDown: handleColResizeStart
                       }, e('div', { className: 'resizer-col-line' })),
-                      /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && renderNeuralIntelligenceConsole('dock-right')
+                      !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && renderNeuralIntelligenceConsole('dock-right')
                     );
                   }
 
@@ -15395,8 +15462,8 @@
                       className: `playground-chat-layout dock-top ${isResizingConsole ? 'resizing' : ''}`,
                       style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', position: 'relative' }
                     },
-                      /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && renderNeuralIntelligenceConsole('dock-top'),
-                      /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && e('div', {
+                      !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && renderNeuralIntelligenceConsole('dock-top'),
+                      !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && e('div', {
                         className: 'neural-console-resizer-row',
                         title: 'Drag vertically to resize Neural Console height',
                         onPointerDown: handleRowResizeStart
@@ -15411,7 +15478,7 @@
                       style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', position: 'relative' }
                     },
                       chatColumnContent,
-                      /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && renderNeuralIntelligenceConsole('float')
+                      !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && renderNeuralIntelligenceConsole('float')
                     );
                   }
 
@@ -15421,7 +15488,7 @@
                     style: { display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden', position: 'relative' }
                   },
                     chatColumnContent,
-                    /^(triune|junkie|lucid_machines|lucid)/i.test(activeModel) && showNeuralConsole && renderNeuralIntelligenceConsole('fullscreen')
+                    !isCloudByokModel(activeModel, weightsLoaded) && showNeuralConsole && renderNeuralIntelligenceConsole('fullscreen')
                   );
                 })(),
 

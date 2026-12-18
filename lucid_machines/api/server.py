@@ -12,7 +12,7 @@ import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 try:
     import fastapi
@@ -412,13 +412,18 @@ else:
     SafeServer = object
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8000) -> None:
+def run_server(host: str = "127.0.0.1", port: int = 8000, concurrency: Optional[int] = None) -> None:
     """Launch embedded API server using Uvicorn safely across main or background threads."""
     if not HAS_FASTAPI:
         raise RuntimeError(
             "fastapi and uvicorn are required to run the API server. Install with `pip install fastapi uvicorn`"
         )
     import uvicorn
+
+    if concurrency is not None:
+        from .routes import serving_queue
+
+        serving_queue.set_max_concurrency(concurrency)
 
     try:
         is_loopback_host = host.lower() == "localhost" or ipaddress.ip_address(host).is_loopback
