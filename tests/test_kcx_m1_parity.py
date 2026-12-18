@@ -611,7 +611,7 @@ def test_serve_model_preload_and_finetune_recipe_and_wandb(tmp_path: Path) -> No
         c1, _ = _run_cli(["serve", "--model", "ollama:gemma3:4b", "--port", "8123"])
         assert c1 == 0
         mock_state.load_ollama_model.assert_called_once_with("ollama:gemma3:4b")
-        mock_run_server.assert_called_once_with(host="127.0.0.1", port=8123)
+        mock_run_server.assert_called_once_with(host="127.0.0.1", port=8123, concurrency=16)
 
         c2, _ = _run_cli(["serve", "--model", "triune-small"])
         assert c2 == 0
