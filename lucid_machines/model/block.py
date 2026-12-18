@@ -154,10 +154,16 @@ class TransformerBlock(nn.Module):
         active_mask: torch.Tensor | None = None,
         loop_context: tuple[float, float] | torch.Tensor | None = None,
         surprise_bonus: float = 0.0,
+        validate_fast_plan: bool = True,
     ):
 
+        # Single-token decode passes a per-sample mask whose inactive state is applied by the
+        # caller's loop residual; avoid a host sync from bool(active_mask.all()) here.
         use_token_compaction = (
-            active_mask is not None and active_mask.shape == x.shape[:2] and not bool(active_mask.all())
+            active_mask is not None
+            and active_mask.shape == x.shape[:2]
+            and active_mask.numel() > 1
+            and not bool(active_mask.all())
         )
         ckpt_active = self._use_gradient_checkpointing and self.training and torch.is_grad_enabled() and not use_token_compaction
         ckpt_mode = getattr(self, "_grad_ckpt_mode", "full")
@@ -187,7 +193,13 @@ class TransformerBlock(nn.Module):
             norm2_x = self.norm2(x)
             if isinstance(self.ffn, MoE_FFN):
                 ffn_out = _ckpt(
-                    lambda n: self.ffn(n, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus),
+                    lambda n: self.ffn(
+                        n,
+                        update_stats=update_stats,
+                        loop_context=loop_context,
+                        surprise_bonus=surprise_bonus,
+                        validate_fast_plan=validate_fast_plan,
+                    ),
                     norm2_x,
                     **ckpt_kwargs,
                 )
@@ -204,7 +216,11 @@ class TransformerBlock(nn.Module):
                 x_norm = self.norm2(x_active.unsqueeze(0))
                 if isinstance(self.ffn, MoE_FFN):
                     ffn_active = self.ffn(
-                        x_norm, update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+                        x_norm,
+                        update_stats=update_stats,
+                        loop_context=loop_context,
+                        surprise_bonus=surprise_bonus,
+                        validate_fast_plan=validate_fast_plan,
                     ).squeeze(0)
                 else:
                     ffn_active = self.ffn(x_norm).squeeze(0)
@@ -212,7 +228,11 @@ class TransformerBlock(nn.Module):
                 x[active_mask] = x_active + ffn_active.to(x.dtype)
         elif isinstance(self.ffn, MoE_FFN):
             x = x + self.ffn(
-                self.norm2(x), update_stats=update_stats, loop_context=loop_context, surprise_bonus=surprise_bonus
+                self.norm2(x),
+                update_stats=update_stats,
+                loop_context=loop_context,
+                surprise_bonus=surprise_bonus,
+                validate_fast_plan=validate_fast_plan,
             )
         else:
             x = x + self.ffn(self.norm2(x))

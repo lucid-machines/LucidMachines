@@ -20,6 +20,36 @@ from lucid_machines.model.moe import MoE_FFN
 
 
 class SwiGLUMoEAndCompileTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_decode_reloads_replaced_middle_projection(self):
+        model = MoE_FFN(dim=32, num_experts=4, top_k=2, use_swiglu=True).eval()
+        x = torch.randn(1, 32)
+        for expert in model.experts:
+            for layer in (expert.gate_proj, expert.up_proj, expert.down_proj):
+                layer.bias = None
+        model._get_swiglu_weight_stacks(x, False, False, False)
+        proj = model.experts[1].up_proj
+        proj.weight = torch.nn.Parameter(torch.ones_like(proj.weight))
+        stacks = model._get_swiglu_weight_stacks(x, False, False, False)
+        torch.testing.assert_close(stacks[2][1], proj.weight)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    @torch.no_grad()
+    def test_fused_decode_matches_selected_and_shared_experts(self):
+        if not moe_mod.fused_swiglu_moe_enabled_for(torch.device("cuda"), torch.float16):
+            self.skipTest("Triton disabled")
+        torch.manual_seed(17)
+        model = MoE_FFN(dim=80, num_experts=4, top_k=2, use_swiglu=True,
+                        shared_expert=True, shared_scale=0.5).cuda().half().eval()
+        ids = torch.tensor([3, 1], device="cuda")
+        weights = torch.tensor([0.7, 0.3], device="cuda")
+        for _ in range(2):
+            x = torch.randn(1, 80, device="cuda", dtype=torch.float16)
+            expected = 0.7 * model.experts[3](x) + 0.3 * model.experts[1](x) + 0.5 * model.shared(x)
+            actual = model._try_fast_single_token_decode(x, ids, weights)
+            torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
+            model.experts[1].up_proj.weight.zero_()
+
     def _assert_swiglu_parity(self, *, bias: bool) -> None:
         torch.manual_seed(17)
         ref = MoE_FFN(

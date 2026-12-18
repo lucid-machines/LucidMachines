@@ -513,7 +513,7 @@ class JunkieV2Transformer(nn.Module):
         *,
         t_step: int,
         total_loops: int,
-        prev_delta: float,
+        prev_delta: float | torch.Tensor,
         update_stats: bool,
         surprise_bonus: float,
         loop_states: Optional[list[Optional[torch.Tensor]]] = None,
@@ -527,7 +527,13 @@ class JunkieV2Transformer(nn.Module):
             inj = torch.tanh(self.input_inject_scale)
             h = h + inj.to(h.dtype) * h_prelude
 
-        loop_ctx = (t_norm, min(2.0, max(0.0, float(prev_delta))))
+        # Trick: keep the loop conditioning tensor on-device and reuse it across all
+        # MoE layers in this loop pass instead of materializing per layer.
+        if isinstance(prev_delta, torch.Tensor):
+            pd_t = prev_delta.detach().to(device=h.device, dtype=h.dtype).clamp(0.0, 2.0).reshape(())
+            loop_ctx: torch.Tensor = torch.stack([h.new_tensor(t_norm, dtype=h.dtype), pd_t])
+        else:
+            loop_ctx = h.new_tensor([t_norm, min(2.0, max(0.0, float(prev_delta)))], dtype=h.dtype)
         step_feat = h.new_tensor([t_norm, inv_T])
         for idx, (blk, step_norm) in enumerate(zip(self.loop_core, self.loop_step_norms)):
             h_in = step_norm(h, step_feat=step_feat)
@@ -540,6 +546,7 @@ class JunkieV2Transformer(nn.Module):
                 active_mask=active_mask,
                 loop_context=loop_ctx,
                 surprise_bonus=surprise_bonus,
+                validate_fast_plan=(t_step == 1),
             )
             if loop_states is not None and isinstance(new_cache, dict):
                 loop_states[idx] = new_cache.get("state")
@@ -569,7 +576,7 @@ class JunkieV2Transformer(nn.Module):
                 out = damped
             else:
                 out = h_curr + gate * (damped - h_curr)
-        if active_mask is not None and active_mask.shape == out.shape[:2] and not bool(active_mask.all()):
+        if active_mask is not None and active_mask.shape == out.shape[:2]:
             out = torch.where(active_mask.unsqueeze(-1), out, h_curr)
         return out
 
@@ -786,6 +793,8 @@ class JunkieV2Transformer(nn.Module):
         h = h_prelude
         state_deltas: list[float] = []
         surprise_scores: list[float] = []
+        delta_tensors: list[torch.Tensor] = []
+        surprise_tensors: list[torch.Tensor] = []
         calm_margins: list[float] = []
         calm_entropies: list[float] = []
         loop_hiddens: list[torch.Tensor] = []
@@ -862,20 +871,25 @@ class JunkieV2Transformer(nn.Module):
 
             if skip_halt_metrics and not adaptive_halt and memory is None:
                 jev_halt = None
-                d_val = 0.0
-                s_val = 0.0
+                s_val: float | torch.Tensor = 0.0
             else:
                 jev_halt, rel_delta, surprise = self.halting_gate.evaluate(h_prev, h, self.ema_target)
-                d_val = float(rel_delta.mean().item())
-                s_val = float(surprise.mean().item())
-                state_deltas.append(d_val)
-                surprise_scores.append(s_val)
-                prev_delta = d_val
+                d_t = rel_delta.detach().float().mean()
+                s_t = surprise.detach().float().mean()
+                delta_tensors.append(d_t)
+                surprise_tensors.append(s_t)
+                prev_delta = d_t
+                # Keep halting metrics as device tensors during the decode loop; materializing
+                # scalars is only needed for memory/statistics paths and is done once at return.
+                if update_stats or memory is not None:
+                    s_val = float(s_t.item())
+                else:
+                    s_val = s_t
 
                 if update_stats:
                     for blk in self.loop_core:
                         if isinstance(blk.ffn, MoE_FFN):
-                            blk.ffn.record_expert_surprise(s_val)
+                            blk.ffn.record_expert_surprise(float(s_val))
 
             if self.training and update_stats:
                 self.ema_target.update_from(self.final_norm if hasattr(self.final_norm, "weight") else None)
@@ -1019,11 +1033,13 @@ class JunkieV2Transformer(nn.Module):
             z_final_tgt = self.ema_target.encode(h)
             jev_losses.append(loop_foresight_w * self.jev_objective(first_z_pred, z_final_tgt))
 
-        mean_surp = sum(surprise_scores) / max(1, len(surprise_scores))
-        jev_surprise_for_copy: Optional[torch.Tensor | float] = None
-        if surprise_scores:
-            jev_surprise_for_copy = mean_surp
-        elif self.pointer_copy_head is not None and last_z_pred is not None:
+        if surprise_tensors:
+            mean_surp: float | torch.Tensor = torch.stack(surprise_tensors).mean()
+            jev_surprise_for_copy: Optional[torch.Tensor | float] = mean_surp
+        else:
+            mean_surp = 0.0
+            jev_surprise_for_copy = None
+        if not surprise_tensors and self.pointer_copy_head is not None and last_z_pred is not None:
             jev_surprise_for_copy = (
                 1.0 - F.cosine_similarity(last_z_pred.detach().float(), h.detach().float(), dim=-1)
             ).clamp(0.0, 2.0)
@@ -1182,6 +1198,29 @@ class JunkieV2Transformer(nn.Module):
 
         if not return_dict:
             return (logits if logits is not None else lm_loss_val), None  # type: ignore[return-value]
+        # Materialize all per-loop scalar metrics in a single device-to-host transfer.
+        metric_parts: list[torch.Tensor] = []
+        if delta_tensors:
+            metric_parts.append(torch.stack(delta_tensors))
+        if surprise_tensors:
+            metric_parts.append(torch.stack(surprise_tensors))
+        copy_prob_is_tensor = isinstance(copy_prob_mean, torch.Tensor)
+        if copy_prob_is_tensor:
+            metric_parts.append(copy_prob_mean.reshape(1))
+        if metric_parts:
+            flat_metrics = torch.cat([p.reshape(-1).detach().float() for p in metric_parts]).to("cpu").tolist()
+            pos = 0
+            if delta_tensors:
+                state_deltas = [float(v) for v in flat_metrics[pos : pos + len(delta_tensors)]]
+                pos += len(delta_tensors)
+            if surprise_tensors:
+                surprise_scores = [float(v) for v in flat_metrics[pos : pos + len(surprise_tensors)]]
+                pos += len(surprise_tensors)
+            if copy_prob_is_tensor:
+                copy_prob_mean = float(flat_metrics[pos])
+        mean_surp_out = sum(surprise_scores) / max(1, len(surprise_scores)) if surprise_scores else 0.0
+        if isinstance(copy_prob_mean, torch.Tensor):
+            copy_prob_mean = float(copy_prob_mean.detach().mean().item())
         jev_loss_val = torch.stack(jev_losses).mean() if jev_losses else None
         out_cache = (
             {
@@ -1205,7 +1244,7 @@ class JunkieV2Transformer(nn.Module):
             halted_early=halted_early,
             state_deltas=state_deltas,
             surprise_scores=surprise_scores,
-            mean_surprise=mean_surp,
+            mean_surprise=mean_surp_out,
             jev_loss=jev_loss_val,
             jev_z_pred=last_z_pred,
             lm_loss=lm_loss_val,

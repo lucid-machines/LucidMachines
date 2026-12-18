@@ -13,6 +13,11 @@ from lucid_machines.kernels.fast_nvfp4 import (
     nvfp4_dequantize_into,
 )
 from lucid_machines.kernels.fast_swiglu import FastGELU, fast_swiglu
+from lucid_machines.kernels.fused_swiglu_moe import (
+    fused_swiglu_moe_enabled_for,
+    fused_swiglu_selected_experts,
+    fused_swiglu_single_expert_accumulate,
+)
 from lucid_machines.ops.centroid_steer import batched_qr
 
 from .config import (
@@ -629,6 +634,8 @@ class MoE_FFN(nn.Module):
             self._recorded_centroids_snapshot = self.last_centroids.detach().clone()
         if getattr(self, "last_hidden_centroids", None) is not None:
             self._recorded_hidden_snapshot = self.last_hidden_centroids.detach().clone()
+        self._nograd_swiglu_stack_cache = None
+        self._fast_single_token_decode_cache = None
 
     @property
     def overflow_counter(self) -> int:
@@ -770,6 +777,7 @@ class MoE_FFN(nn.Module):
         self.expert_lora_down_A, self.expert_lora_down_B = _make_pair(H, D)
         self.expert_lora_rank = r
         self.expert_lora_scale = float(alpha) / float(r)
+        self._fast_single_token_decode_cache = None
         return sum(p.numel() for p in self.grouped_expert_lora_parameters())
 
     def grouped_expert_lora_parameters(self) -> list[nn.Parameter]:
@@ -945,6 +953,7 @@ class MoE_FFN(nn.Module):
             "_wd_suffix_packed",
             "_nograd_weight_stack_cache",
             "_nograd_swiglu_stack_cache",
+            "_fast_single_token_decode_cache",
             "_nvfp4_gate_proj_packed_storage",
             "_nvfp4_gate_proj_scale_storage",
             "_nvfp4_up_proj_packed_storage",
@@ -1562,35 +1571,85 @@ class MoE_FFN(nn.Module):
         torch.Tensor | None,
     ]:
         """Return aligned (flat_x, Wg, Wu, Wd, bg, bu, bd) 3D stacks for batched SwiGLU experts."""
-        wg_list = [self._submod_weight_bias(e.gate_proj)[0] for e in self.experts]
-        wu_list = [self._submod_weight_bias(e.up_proj)[0] for e in self.experts]
-        wd_list = [self._submod_weight_bias(e.down_proj)[0] for e in self.experts]
-        if not torch.is_grad_enabled() and not flat_x.is_cuda:
-            cache_sig = (
-                flat_x.device,
-                wg_list[0].dtype,
-                tuple((g.data_ptr(), g._version, u.data_ptr(), u._version, d.data_ptr(), d._version) for g, u, d in zip(wg_list, wu_list, wd_list)),
-            )
-            cached = getattr(self, "_nograd_swiglu_stack_cache", None)
-            if cached is not None and cached[0] == cache_sig:
-                Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = cached[1]
+        nograd = not torch.is_grad_enabled()
+        # Identity matters even when the detached old parameter has not changed.
+        # Inference tensors have no version counter, so never cache their stacks.
+        params = tuple(
+            t for e in self.experts for proj in (e.gate_proj, e.up_proj, e.down_proj)
+            for t in self._submod_weight_bias(proj)
+        ) if nograd else ()
+        cache = getattr(self, "_nograd_swiglu_stack_cache", None) if nograd else None
+        cache_hit = False
+        if cache is not None:
+            checks, stacks, previous = cache
+            if len(params) == len(previous) and all(a is b for a, b in zip(params, previous)):
+                ok = True
+                for t, ptr, ver in checks:
+                    if t.data_ptr() != ptr or t._version != ver:
+                        ok = False
+                        break
+                if ok:
+                    Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = stacks
+                    cache_hit = True
+        if not cache_hit:
+            wg_list = [self._submod_weight_bias(e.gate_proj)[0] for e in self.experts]
+            wu_list = [self._submod_weight_bias(e.up_proj)[0] for e in self.experts]
+            wd_list = [self._submod_weight_bias(e.down_proj)[0] for e in self.experts]
+            if nograd:
+                with torch.inference_mode(False), torch.no_grad():
+                    if flat_x.is_cuda:
+                        Wg_s = self._get_packed_expert_weights(wg_list, "_wg_packed_storage")
+                        Wu_s = self._get_packed_expert_weights(wu_list, "_wu_packed_storage")
+                        Wd_s = self._get_packed_expert_weights(wd_list, "_wd_packed_storage")
+                    else:
+                        Wg_s = torch.stack(wg_list, dim=0)
+                        Wu_s = torch.stack(wu_list, dim=0)
+                        Wd_s = torch.stack(wd_list, dim=0)
+                    bg_s = (
+                        torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                        if all_bg
+                        else None
+                    )
+                    bu_s = (
+                        torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                        if all_bu
+                        else None
+                    )
+                    bd_s = (
+                        torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                        if all_bd
+                        else None
+                    )
+                tensors = [t for t in params if t is not None]
+                if any(t.is_inference() for t in tensors):
+                    self._nograd_swiglu_stack_cache = None
+                else:
+                    self._nograd_swiglu_stack_cache = (
+                        tuple((t, t.data_ptr(), t._version) for t in tensors),
+                        (Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s),
+                        params,
+                    )
             else:
-                Wg_s = torch.stack(wg_list, dim=0)
-                Wu_s = torch.stack(wu_list, dim=0)
-                Wd_s = torch.stack(wd_list, dim=0)
-                bg_s = torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bg else None
-                bu_s = torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bu else None
-                bd_s = torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bd else None
-                self._nograd_swiglu_stack_cache = (cache_sig, (Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s))
-        else:
-            if getattr(self, "_nograd_swiglu_stack_cache", None) is not None:
-                self._nograd_swiglu_stack_cache = None
-            Wg_s = self._get_packed_expert_weights(wg_list, "_wg_packed_storage")
-            Wu_s = self._get_packed_expert_weights(wu_list, "_wu_packed_storage")
-            Wd_s = self._get_packed_expert_weights(wd_list, "_wd_packed_storage")
-            bg_s = torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bg else None
-            bu_s = torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bu else None
-            bd_s = torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1) if all_bd else None
+                if getattr(self, "_nograd_swiglu_stack_cache", None) is not None:
+                    self._nograd_swiglu_stack_cache = None
+                Wg_s = self._get_packed_expert_weights(wg_list, "_wg_packed_storage")
+                Wu_s = self._get_packed_expert_weights(wu_list, "_wu_packed_storage")
+                Wd_s = self._get_packed_expert_weights(wd_list, "_wd_packed_storage")
+                bg_s = (
+                    torch.stack([self._submod_weight_bias(e.gate_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                    if all_bg
+                    else None
+                )
+                bu_s = (
+                    torch.stack([self._submod_weight_bias(e.up_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                    if all_bu
+                    else None
+                )
+                bd_s = (
+                    torch.stack([self._submod_weight_bias(e.down_proj)[1] for e in self.experts], dim=0).unsqueeze(1)
+                    if all_bd
+                    else None
+                )
 
         autocast_on = torch.is_autocast_enabled(flat_x.device.type) if flat_x.is_cuda else torch.is_autocast_enabled()
         x_out = flat_x
@@ -1607,6 +1666,244 @@ class MoE_FFN(nn.Module):
         if bd_s is not None and bd_s.dtype != x_out.dtype:
             bd_s = bd_s.to(x_out.dtype)
         return x_out, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s
+
+    def _build_fast_single_token_decode_plan(self, flat_x: torch.Tensor) -> dict[str, Any] | None:
+        """Build a validated cache for plain SwiGLUFFN single-token CUDA decode.
+
+        The generic forward path rescans all expert modules/parameters every call
+        (huge Python overhead per loop layer).  For plain nn.Linear SwiGLU experts
+        we cache the packed stacks and only verify parameter identity/version and
+        module topology on subsequent calls.
+        """
+        if flat_x.device.type != "cuda" or flat_x.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if torch.is_grad_enabled() or torch.is_autocast_enabled(flat_x.device.type):
+            return None
+        if self.use_fp4 or self.use_fp8 or int(getattr(self, "expert_lora_rank", 0)) != 0:
+            return None
+        experts = list(self.experts)
+        if not experts or len(experts) != int(self.num_experts):
+            return None
+        if not all(isinstance(e, SwiGLUFFN) for e in experts):
+            return None
+        dev = flat_x.device
+        dtype = flat_x.dtype
+        param_groups: list[tuple[nn.Module, tuple[tuple[nn.Module, nn.Parameter, nn.Parameter | None], ...]]] = []
+        bias_present: list[list[bool]] = [[], [], []]
+        for exp in experts:
+            row: list[tuple[nn.Module, nn.Parameter, nn.Parameter | None]] = []
+            for proj_idx, attr in enumerate(("gate_proj", "up_proj", "down_proj")):
+                mod = exp._modules.get(attr)
+                if type(mod) is not nn.Linear:
+                    return None
+                if getattr(mod, "packed_weight", None) is not None or getattr(mod, "lora_A", None) is not None:
+                    return None
+                w = mod._parameters.get("weight")
+                b = mod._parameters.get("bias")
+                if not isinstance(w, torch.nn.Parameter) or w.is_inference():
+                    return None
+                if b is not None and (not isinstance(b, torch.nn.Parameter) or b.is_inference()):
+                    return None
+                if w.device != dev or w.dtype != dtype or getattr(w, "_fp8_tensor", None) is not None:
+                    return None
+                if b is not None and (b.device != dev or b.dtype != dtype):
+                    return None
+                bias_present[proj_idx].append(b is not None)
+                row.append((mod, w, b))
+            param_groups.append((exp, tuple(row)))
+        all_bg, any_bg = all(bias_present[0]), any(bias_present[0])
+        all_bu, any_bu = all(bias_present[1]), any(bias_present[1])
+        all_bd, any_bd = all(bias_present[2]), any(bias_present[2])
+        if (all_bg != any_bg) or (all_bu != any_bu) or (all_bd != any_bd):
+            return None
+        x_al, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = self._get_swiglu_weight_stacks(
+            flat_x, all_bg, all_bu, all_bd
+        )
+        if x_al.device != flat_x.device or x_al.dtype != flat_x.dtype or not flat_x.is_contiguous():
+            return None
+        checks: list[tuple[nn.Module, str, torch.Tensor, int, int]] = []
+        for _, row in param_groups:
+            for mod, w, b in row:
+                checks.append((mod, "weight", w, int(w.data_ptr()), int(w._version)))
+                if b is not None:
+                    checks.append((mod, "bias", b, int(b.data_ptr()), int(b._version)))
+
+        shared_plan: tuple[Any, ...] | None = None
+        shared_checks: list[tuple[nn.Module, str, torch.Tensor, int, int]] = []
+        shared_mods: tuple[nn.Module, ...] | None = None
+        if self.shared_expert and self.shared is not None and isinstance(self.shared, SwiGLUFFN):
+            sh = self.shared
+            smods: list[nn.Module] = []
+            sh_params: list[tuple[nn.Module, nn.Parameter, nn.Parameter | None]] = []
+            sh_ok = True
+            for attr in ("gate_proj", "up_proj", "down_proj"):
+                mod = sh._modules.get(attr)
+                if type(mod) is not nn.Linear:
+                    sh_ok = False
+                    break
+                if getattr(mod, "packed_weight", None) is not None or getattr(mod, "lora_A", None) is not None:
+                    sh_ok = False
+                    break
+                w = mod._parameters.get("weight")
+                b = mod._parameters.get("bias")
+                if (
+                    not isinstance(w, torch.nn.Parameter)
+                    or w.is_inference()
+                    or w.device != dev
+                    or w.dtype != dtype
+                    or not w.is_contiguous()
+                    or getattr(w, "_fp8_tensor", None) is not None
+                ):
+                    sh_ok = False
+                    break
+                if b is not None and (
+                    not isinstance(b, torch.nn.Parameter)
+                    or b.is_inference()
+                    or b.device != dev
+                    or b.dtype != dtype
+                    or not b.is_contiguous()
+                ):
+                    sh_ok = False
+                    break
+                smods.append(mod)
+                sh_params.append((mod, w, b))
+            if sh_ok:
+                (_, gw, gb), (_, uw, ub), (_, dw, db) = sh_params
+                shared_plan = (gw, gb, uw, ub, dw, db)
+                shared_mods = tuple(smods)
+                for mod, w, b in sh_params:
+                    shared_checks.append((mod, "weight", w, int(w.data_ptr()), int(w._version)))
+                    if b is not None:
+                        shared_checks.append((mod, "bias", b, int(b.data_ptr()), int(b._version)))
+        return {
+            "device": dev,
+            "dtype": dtype,
+            "num_experts": int(self.num_experts),
+            "experts_ref": tuple(exp for exp, _ in param_groups),
+            "mods_refs": tuple(row for _, row in param_groups),
+            "checks": tuple(checks),
+            "shared_ref": self.shared if shared_plan is not None else None,
+            "shared_mods": shared_mods,
+            "shared_checks": tuple(shared_checks),
+            # Only weight/bias stacks are cached; the activation input is always the
+            # current call's flat_x (never capture the plan-build tensor).
+            "stacks": (Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s),
+            "shared_plan": shared_plan,
+        }
+
+    def _fast_single_token_plan_matches(self, plan: dict[str, Any], flat_x: torch.Tensor) -> bool:
+        if plan["device"] != flat_x.device or plan["dtype"] != flat_x.dtype:
+            return False
+        if torch.is_grad_enabled() or torch.is_autocast_enabled(flat_x.device.type):
+            return False
+        if self.use_fp4 or self.use_fp8 or int(getattr(self, "expert_lora_rank", 0)) != 0:
+            return False
+        exp = self.experts
+        refs = plan["experts_ref"]
+        if len(exp) != len(refs) or int(self.num_experts) != plan["num_experts"]:
+            return False
+        for i in range(len(refs)):
+            cur = exp[i]
+            if cur is not refs[i]:
+                return False
+            row = plan["mods_refs"][i]
+            if (
+                cur._modules.get("gate_proj") is not row[0][0]
+                or cur._modules.get("up_proj") is not row[1][0]
+                or cur._modules.get("down_proj") is not row[2][0]
+                or any(mod._parameters.get("bias") is not b for mod, _, b in row)
+            ):
+                return False
+        for mod, name, expected, ptr, ver in plan["checks"]:
+            cur = mod._parameters.get(name)
+            if cur is not expected or cur is None or int(cur.data_ptr()) != ptr or int(cur._version) != ver:
+                return False
+        if plan["shared_plan"] is not None:
+            sh = self.shared
+            if not self.shared_expert or sh is not plan["shared_ref"] or not isinstance(sh, SwiGLUFFN):
+                return False
+            smods = plan["shared_mods"]
+            if (
+                smods is None
+                or len(smods) != 3
+                or sh._modules.get("gate_proj") is not smods[0]
+                or sh._modules.get("up_proj") is not smods[1]
+                or sh._modules.get("down_proj") is not smods[2]
+                or any(mod._parameters.get("bias") is not bias
+                       for mod, bias in zip(smods, plan["shared_plan"][1::2]))
+            ):
+                return False
+            for mod, name, expected, ptr, ver in plan["shared_checks"]:
+                cur = mod._parameters.get(name)
+                if cur is not expected or cur is None or int(cur.data_ptr()) != ptr or int(cur._version) != ver:
+                    return False
+        return True
+
+    def _try_fast_single_token_decode(
+        self,
+        flat_x: torch.Tensor,
+        sel_idx: torch.Tensor,
+        sel_weights: torch.Tensor,
+        *,
+        validate_plan: bool = True,
+    ) -> torch.Tensor | None:
+        if torch.is_grad_enabled() or not flat_x.is_contiguous():
+            return None
+        plan = self.__dict__.get("_fast_single_token_decode_cache")
+        if plan is not None:
+            if validate_plan:
+                if not self._fast_single_token_plan_matches(plan, flat_x):
+                    self._fast_single_token_decode_cache = None
+                    plan = None
+            elif plan["device"] != flat_x.device or plan["dtype"] != flat_x.dtype:
+                self._fast_single_token_decode_cache = None
+                plan = None
+        if plan is None:
+            plan = self._build_fast_single_token_decode_plan(flat_x)
+            if plan is None:
+                return None
+            self._fast_single_token_decode_cache = plan
+        Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = plan["stacks"]
+        x_al = flat_x
+        x_flat = x_al.reshape(-1)
+        shared_plan = plan["shared_plan"]
+        shared_done = False
+        if fused_swiglu_moe_enabled_for(x_al.device, x_al.dtype):
+            out = fused_swiglu_selected_experts(
+                x_flat,
+                Wg_s,
+                Wu_s,
+                Wd_s,
+                bg_s.squeeze(1) if bg_s is not None else None,
+                bu_s.squeeze(1) if bu_s is not None else None,
+                bd_s.squeeze(1) if bd_s is not None else None,
+                sel_idx,
+                sel_weights,
+            )
+            if shared_plan is not None:
+                gw, gb, uw, ub, dw, db = shared_plan
+                fused_swiglu_single_expert_accumulate(
+                    out, x_flat, gw, uw, dw, gb, ub, db, float(self.shared_scale)
+                )
+                shared_done = True
+            out = out.view(1, -1).to(flat_x.dtype)
+        else:
+            top_k = int(self.top_k)
+            x_sel = x_al.unsqueeze(0).expand(top_k, 1, flat_x.size(-1))
+            g_pre = torch.bmm(x_sel, Wg_s[sel_idx].transpose(1, 2))
+            if bg_s is not None:
+                g_pre = g_pre + bg_s[sel_idx]
+            u_pre = torch.bmm(x_sel, Wu_s[sel_idx].transpose(1, 2))
+            if bu_s is not None:
+                u_pre = u_pre + bu_s[sel_idx]
+            h_act = fast_swiglu(g_pre, u_pre)
+            y_sel = torch.bmm(h_act, Wd_s[sel_idx].transpose(1, 2))
+            if bd_s is not None:
+                y_sel = y_sel + bd_s[sel_idx]
+            out = (y_sel * sel_weights.view(top_k, 1, 1).to(y_sel.dtype)).sum(dim=0).to(flat_x.dtype)
+        if self.shared_expert and not shared_done:
+            out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+        return out
 
     def _run_swiglu_single_token(
         self,
@@ -1631,6 +1928,91 @@ class MoE_FFN(nn.Module):
         if bd_s is not None:
             y_sel = y_sel + bd_s[sel_idx]
         return (y_sel * sel_weights.view(self.top_k, 1, 1).to(y_sel.dtype)).sum(dim=0)
+
+    def _run_swiglu_single_token_triton(
+        self,
+        flat_x: torch.Tensor,
+        sel_idx: torch.Tensor,
+        sel_weights: torch.Tensor,
+        all_bg: bool,
+        all_bu: bool,
+        all_bd: bool,
+        *,
+        include_shared: bool,
+    ) -> tuple[torch.Tensor, bool] | None:
+        """Fused Triton single-token SwiGLU MoE decode; returns ``(out [1, D], shared_handled)``."""
+        x_al, Wg_s, Wu_s, Wd_s, bg_s, bu_s, bd_s = self._get_swiglu_weight_stacks(flat_x, all_bg, all_bu, all_bd)
+        if not fused_swiglu_moe_enabled_for(x_al.device, x_al.dtype):
+            return None
+        if not (
+            x_al.is_cuda
+            and Wg_s.is_contiguous()
+            and Wu_s.is_contiguous()
+            and Wd_s.is_contiguous()
+            and Wg_s.dtype == x_al.dtype
+            and Wu_s.dtype == x_al.dtype
+            and Wd_s.dtype == x_al.dtype
+            and sel_idx.is_cuda
+            and sel_weights.is_cuda
+            and (bg_s is None or (bg_s.is_contiguous() and bg_s.dtype == x_al.dtype))
+            and (bu_s is None or (bu_s.is_contiguous() and bu_s.dtype == x_al.dtype))
+            and (bd_s is None or (bd_s.is_contiguous() and bd_s.dtype == x_al.dtype))
+        ):
+            return None
+        shared_handled = False
+        shared_plan = None
+        if include_shared and self.shared_expert:
+            sh = self.shared
+            if isinstance(sh, SwiGLUFFN):
+                gw, gb = self._submod_weight_bias(sh.gate_proj)
+                uw, ub = self._submod_weight_bias(sh.up_proj)
+                dw, db = self._submod_weight_bias(sh.down_proj)
+                if (
+                    gw is not None
+                    and uw is not None
+                    and dw is not None
+                    and gw.is_contiguous()
+                    and uw.is_contiguous()
+                    and dw.is_contiguous()
+                    and gw.device == x_al.device
+                    and uw.device == x_al.device
+                    and dw.device == x_al.device
+                    and gw.dtype == x_al.dtype
+                    and uw.dtype == x_al.dtype
+                    and dw.dtype == x_al.dtype
+                    and all(
+                        b is None or (b.is_contiguous() and b.device == x_al.device and b.dtype == x_al.dtype)
+                        for b in (gb, ub, db)
+                    )
+                ):
+                    shared_plan = (gw, gb, uw, ub, dw, db)
+        x_flat = x_al.reshape(-1)
+        out = fused_swiglu_selected_experts(
+            x_flat,
+            Wg_s,
+            Wu_s,
+            Wd_s,
+            bg_s.squeeze(1) if bg_s is not None else None,
+            bu_s.squeeze(1) if bu_s is not None else None,
+            bd_s.squeeze(1) if bd_s is not None else None,
+            sel_idx,
+            sel_weights,
+        )
+        if shared_plan is not None:
+            gw, gb, uw, ub, dw, db = shared_plan
+            fused_swiglu_single_expert_accumulate(
+                out,
+                x_flat,
+                gw,
+                uw,
+                dw,
+                gb,
+                ub,
+                db,
+                float(self.shared_scale),
+            )
+            shared_handled = True
+        return out.view(1, -1), shared_handled
 
     def sparse_forward(
         self,
@@ -1690,6 +2072,15 @@ class MoE_FFN(nn.Module):
 
         can_batch_swiglu, all_bg, all_bu, all_bd = self._check_swiglu_batchable()
         if N_tok == 1 and can_batch_swiglu and not self.use_fp8:
+            triton_res = self._run_swiglu_single_token_triton(
+                flat_x, top_idx[0], weights[0], all_bg, all_bu, all_bd, include_shared=True
+            )
+            if triton_res is not None:
+                out, shared_handled = triton_res
+                out = out.to(flat_x.dtype)
+                if self.shared_expert and not shared_handled:
+                    out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+                return out.reshape(B, T, D)
             out = self._run_swiglu_single_token(flat_x, top_idx[0], weights[0], all_bg, all_bu, all_bd).to(flat_x.dtype)
             if self.shared_expert:
                 out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
@@ -1846,6 +2237,7 @@ class MoE_FFN(nn.Module):
         *,
         loop_context: tuple[float, float] | torch.Tensor | None = None,
         surprise_bonus: float = 0.0,
+        validate_fast_plan: bool = True,
     ):
         """If update_stats=False, skip bias/centroid updates (used during label generation)."""
         r_scale = float(getattr(self, "routed_expert_scale", 1.0))
@@ -1882,6 +2274,19 @@ class MoE_FFN(nn.Module):
         flat_vals = selected_vals.reshape(N_tok, self.top_k)
         if r_scale != 1.0:
             flat_vals = flat_vals * r_scale
+
+        # Fast path for single-token autoregressive CUDA decode with plain SwiGLUFFN
+        # experts: avoids per-layer module/parameter rescans and routes directly to the
+        # cached packed-weight Triton/bmm kernels.
+        if not self.training and not is_capturing and N_tok == 1 and flat_x.device.type == "cuda":
+            fast_out = self._try_fast_single_token_decode(
+                flat_x,
+                flat_idx[0],
+                flat_vals[0],
+                validate_plan=validate_fast_plan,
+            )
+            if fast_out is not None:
+                return fast_out.reshape(B, T, D)
 
         def _get_submod_weight_bias(submod):
             if hasattr(submod, "original_layer"):
@@ -1961,7 +2366,8 @@ class MoE_FFN(nn.Module):
         can_batch_nvfp4_swiglu = bool(nv_batch[0])
 
         # During training/grad_accum, keep shared_expert on the default stream to avoid cross-stream AccumulateGrad syncs.
-        use_shared_stream = bool(x.is_cuda and self.shared_expert and not is_capturing and not self.training)
+        # Single-token decode also runs on the default stream: cross-stream events cost more than they overlap.
+        use_shared_stream = bool(x.is_cuda and self.shared_expert and not is_capturing and not self.training and N_tok > 1)
         shared_stream = None
         shared_event = None
         shared_out = None
@@ -2037,6 +2443,15 @@ class MoE_FFN(nn.Module):
             return out.reshape(B, T, D)
 
         if not self.training and N_tok == 1 and can_batch_swiglu and not self.use_fp8:
+            triton_res = self._run_swiglu_single_token_triton(
+                flat_x, flat_idx[0], flat_vals[0], swiglu_bg, swiglu_bu, swiglu_bd, include_shared=True
+            )
+            if triton_res is not None:
+                out, shared_handled = triton_res
+                out = out.to(flat_x.dtype)
+                if self.shared_expert and not shared_handled:
+                    out = out + (self.shared_scale * self.shared(flat_x)).to(out.dtype)
+                return out.reshape(B, T, D)
             out = self._run_swiglu_single_token(
                 flat_x, flat_idx[0], flat_vals[0], swiglu_bg, swiglu_bu, swiglu_bd
             ).to(flat_x.dtype)

@@ -111,7 +111,7 @@ class PointerCopyHead(nn.Module):
         past_copy_k: Optional[torch.Tensor] = None,
         past_copy_ids: Optional[torch.Tensor] = None,
         jev_surprise: Optional[torch.Tensor | float] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float | torch.Tensor]:
         """Blend generative vocabulary probabilities with pointer-copy probabilities."""
         attn_w, gate_logit, ids_all, k_all = self.compute_copy_weights(
             h_norm,
@@ -134,7 +134,9 @@ class PointerCopyHead(nn.Module):
         )
         p_mix = (1.0 - p_copy) * p_gen + p_copy * p_ptr
         out_logits = torch.log(p_mix.clamp_min(1e-9)).to(dtype=logits.dtype)
-        copy_prob_mean = float(p_copy.detach().mean().item()) if not torch.is_grad_enabled() else 0.0
+        copy_prob_mean: float | torch.Tensor = (
+            p_copy.detach().mean() if not torch.is_grad_enabled() else 0.0
+        )
         return out_logits, k_all, ids_all, copy_prob_mean
 
     def compute_chunked_loss(
