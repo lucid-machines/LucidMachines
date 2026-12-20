@@ -3536,6 +3536,7 @@ if HAS_FASTAPI:
         pytorch_state.schedule_cuda_inference_warmup()
 
     class ChatCompletionRequest(BaseModel):
+        enable_thinking: Optional[bool] = None
         model: str = "triune-base"
         messages: List[Dict[str, str]]
         temperature: float = 0.7
@@ -4064,12 +4065,38 @@ if HAS_FASTAPI:
             }.get(low_m, raw_m)
 
             chosen_model, local_completion = await asyncio.to_thread(resolve_agent_backend, model_alias)
+            calls = []
+
+            def measured_completion(*args, **kwargs):
+                reply = local_completion(*args, **kwargs)
+                if isinstance(reply, dict) and reply.get("usage"):
+                    calls.append(reply["usage"])
+                return reply
+
+            def agent_metrics(elapsed_ms):
+                # Agent wall time includes tool execution. A final answer's
+                # word count is neither the token count nor the decode rate.
+                metrics = {"route": "AGENT", "latency_ms": elapsed_ms}
+                if calls:
+                    total = sum(int(call.get("tokens_count") or 0) for call in calls)
+                    metrics.update(
+                        tokens_count=total,
+                        model_calls=len(calls),
+                        tokens_per_sec=round(total * 1000 / max(1, elapsed_ms), 2),
+                        vram_gb=calls[-1].get("vram_gb") or 0.0,
+                        active_model=getattr(pytorch_state, "active_model_id", None),
+                        weights_loaded=bool(getattr(pytorch_state, "weights_loaded", False)),
+                        checkpoint=getattr(pytorch_state, "active_checkpoint", None),
+                        device=str(getattr(pytorch_state, "device", "")),
+                    )
+                return metrics
+
             harness = AgentHarness(
                 workspace=ws_root,
                 model=chosen_model,
                 allow_shell=False,
                 allow_writes=True,
-                completion_fn=local_completion,
+                completion_fn=measured_completion if local_completion is not None else None,
             )
             if not req.enable_skills:
                 harness.skills._skills = {}
@@ -4164,19 +4191,12 @@ if HAS_FASTAPI:
                             }
                             yield f"data: {json.dumps(text_chunk, ensure_ascii=False)}\n\n"
                         dt_ms = round((time.perf_counter() - t0_agent) * 1000.0, 1)
-                        toks = len(final_answer.split())
                         stop_chunk = {
                             "id": "chatcmpl-triune",
                             "object": "chat.completion.chunk",
                             "model": req.model,
                             "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                            "telemetry": {
-                                "route": "AGENT",
-                                "latency_ms": dt_ms,
-                                "tokens_per_sec": int(toks / max(0.001, dt_ms / 1000.0)),
-                                "tokens_count": toks,
-                                "vram_gb": 0.0,
-                            },
+                            "telemetry": agent_metrics(dt_ms),
                         }
                         yield f"data: {json.dumps(stop_chunk, ensure_ascii=False)}\n\n"
                         yield "data: [DONE]\n\n"
@@ -4207,7 +4227,7 @@ if HAS_FASTAPI:
             if res_loop.get("error"):
                 raise HTTPException(status_code=502, detail=str(res_loop["error"]))
             answer_txt = str(res_loop.get("answer") or "")
-            return _build_chat_response(
+            response = _build_chat_response(
                 answer_txt,
                 req.model,
                 "AGENT",
@@ -4215,6 +4235,8 @@ if HAS_FASTAPI:
                 tool_events=collected,
                 matched_skills=matched_skill_names or None,
             )
+            response["telemetry"] = agent_metrics(dt_ms)
+            return response
 
         byok_messages = list(req.messages or [])
         if ws_context_text:
@@ -4417,6 +4439,8 @@ if HAS_FASTAPI:
                         chat_messages or req.messages,
                         tokenize=False,
                         add_generation_prompt=True,
+                        **({"enable_thinking": req.enable_thinking} if req.enable_thinking is not None
+                           and "enable_thinking" in str(tok_ref.chat_template) else {}),
                     )
                     prompt_is_formatted = True
                 except Exception:
@@ -10167,13 +10191,32 @@ PARAMETER num_ctx 4096
             temp = _kwargs.get("temperature")
             temperature = float(0.35 if temp is None else temp)
             with pytorch_state.worker_lock:
+                # The harness already supplies the tool catalog and JSON action
+                # protocol. Preserve roles instead of wrapping it all as one user.
+                tok = getattr(pytorch_state, "tokenizer", None)
+                formatted = False
+                if recent and getattr(tok, "chat_template", None):
+                    opts = {"enable_thinking": False} if "enable_thinking" in str(tok.chat_template) else {}
+                    try:
+                        prompt_txt = tok.apply_chat_template(
+                            recent, tokenize=False, add_generation_prompt=True, **opts
+                        )
+                        formatted = True
+                    except Exception:
+                        pass
                 res = pytorch_state.generate_text(
                     prompt_txt,
                     max_new_tokens=max_tok,
                     temperature=temperature,
-                    prompt_is_formatted=False,
+                    prompt_is_formatted=formatted,
                 )
-            return {"content": str(res.get("text") or ""), "tool_calls": []}
+            reply = {"content": str(res.get("text") or ""), "tool_calls": []}
+            if res.get("tokens_count") is not None:
+                reply["usage"] = {
+                    "tokens_count": int(res.get("tokens_count") or 0),
+                    "vram_gb": res.get("vram_gb") or 0.0,
+                }
+            return reply
 
         raw_model = str(req_model).strip() if req_model is not None else ""
         if not raw_model:

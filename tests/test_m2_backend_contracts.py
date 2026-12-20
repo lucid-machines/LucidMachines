@@ -209,6 +209,16 @@ class TestM2BackendContracts(unittest.TestCase):
         self.assertEqual(r_real.status_code, 200, r_real.text)
         self.assertEqual(r_real.json()["status"], "success")
 
+    def test_d1_local_agent_completion_reports_measured_usage(self) -> None:
+        fake_gen = lambda *a, **kw: {"text": "Local answer.", "tokens_count": 9, "vram_gb": 1.25}
+        with patch.object(routes_mod.pytorch_state, "generate_text", side_effect=fake_gen):
+            chosen, local_fn = routes_mod.resolve_agent_backend("triune-tiny")
+            self.assertEqual(chosen, "triune-tiny")
+            self.assertTrue(callable(local_fn))
+            reply = local_fn([{"role": "user", "content": "hi"}])
+        self.assertEqual(reply["content"], "Local answer.")
+        self.assertEqual(reply["usage"], {"tokens_count": 9, "vram_gb": 1.25})
+
     # ------------------------------------------------------------------
     # D2: Scoped Plugin Discovery Compatibility & Curated Metadata
     # ------------------------------------------------------------------

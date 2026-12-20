@@ -364,7 +364,11 @@ def test_dag_history_and_replay_endpoints(studio_client):
         _restore_pytorch_state(snap)
 
 
-def test_agent_run_orchestrate_and_history_endpoints(studio_client):
+def test_agent_run_orchestrate_and_history_endpoints(studio_client, monkeypatch):
+    # A history test must not start installed models or call configured providers.
+    from lucid_machines.agents.providers import ProviderManager
+
+    monkeypatch.setattr(ProviderManager, "complete_chat", lambda *a, **kw: {"content": "Done", "tool_calls": []})
     snap = _snapshot_pytorch_state()
     try:
         res_state = studio_client.get("/v1/agents/state")
@@ -408,6 +412,12 @@ def test_frontend_themes_ps_classes_and_hygiene_invariants():
     assert "TriuneStudio" not in APP_JS
     assert "SYSTEM_PROMPT_PRESETS" not in APP_JS
     assert "SYSTEM_TEMPLATES" in APP_JS
+    assert "const DEFAULT_SYSTEM_PROMPT = 'Answer directly and concisely." in APP_JS
+    assert "lucid_machines.chat.toolsOptIn" in APP_JS
+    assert "lucid_machines.chat.skillsOptIn" in APP_JS
+    assert "const [attachWorkspaceToChat, setAttachWorkspaceToChat] = useState(false);" in APP_JS
+    assert "data.telemetry?.active_model" in APP_JS
+    assert "workflow" in APP_JS and "to answer" in APP_JS
 
     # Six curated Polysom themes including Euphoria
     for theme_id in ("hypnagogic", "phosphene", "pareidolia", "afterimage", "mirage", "euphoria"):

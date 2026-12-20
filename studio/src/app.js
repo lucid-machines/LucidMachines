@@ -1252,17 +1252,17 @@
     { name: 'Blackwell / Ada FP8 (r=32)', rank: 32, alpha: 64, quantization: 'FP8 E4M3', lr: '0.0002', epochs: 3, batch_size: 4, dropout: 0.05 }
   ];
 
-  const DEFAULT_SYSTEM_PROMPT = 'You are Junkie, Lucid Machines’ inaugural flagship model built on the Triune (TriuneTransformer) 3-Tier Mixture-of-Experts architecture with dynamic Reflex, Limbic, and Cortex exit-head routing.';
+  const DEFAULT_SYSTEM_PROMPT = 'Answer directly and concisely. Avoid emojis and unsolicited command suggestions. Never invent a model identity or architecture.';
   const SYSTEM_TEMPLATES = [
     {
-      id: 'junkie-default',
-      label: 'Junkie / Triune Default',
+      id: 'direct',
+      label: 'Direct (default)',
       prompt: DEFAULT_SYSTEM_PROMPT
     },
     {
       id: 'deep-reasoning',
       label: 'Step-by-Step Reasoning (<think>)',
-      prompt: 'You are Junkie on the Triune architecture. Think carefully inside <think>...</think> tags before giving a concise, verified final answer.'
+      prompt: 'Reason carefully and give a concise, verified answer. Avoid emojis.'
     },
     {
       id: 'kernel-architect',
@@ -5263,7 +5263,7 @@
       ),
       m.telemetry && e('div', { className: 'bubble-telemetry-pill' },
         e('span', { className: 'telem-route-tag' }, m.telemetry.route ? m.telemetry.route.toUpperCase() : 'REFLEX'),
-        m.telemetry.speed && e('span', { className: 'telem-item' }, m.telemetry.speed),
+        (m.telemetry.decodeSpeed || m.telemetry.speed) && e('span', { className: 'telem-item' }, m.telemetry.decodeSpeed || m.telemetry.speed),
         m.telemetry.ttft && e('span', { className: 'telem-item' }, m.telemetry.ttft),
         m.telemetry.vram && e('span', { className: 'telem-item' }, m.telemetry.vram),
         m.telemetry.latency && e('span', { className: 'telem-item' }, m.telemetry.latency),
@@ -5430,16 +5430,16 @@
           title: `Workspace root: ${contextBridge.wsRoot} (click to open IDE)`,
           onClick: () => contextBridge.onJumpTab && contextBridge.onJumpTab('workspace')
         }, [renderIcon('folder', 11), contextBridge.wsRoot.split(/[\\/]/).filter(Boolean).pop() || contextBridge.wsRoot]),
-        contextBridge.activeFilePath && e('button', {
+        (contextBridge.wsRoot || contextBridge.activeFilePath) && e('button', {
           type: 'button',
           className: `ps-context-chip ${contextBridge.attachWorkspace ? 'attached' : ''}`,
           title: contextBridge.attachWorkspace
-            ? `Attached ${contextBridge.activeFilePath} & repo index to prompt context (click to detach)`
-            : `Attach active Workspace file ${contextBridge.activeFilePath} & repo index`,
+            ? 'Detach workspace index and active file'
+            : 'Include workspace index and active file in the prompt',
           onClick: contextBridge.onToggleAttachWorkspace
         }, [
           renderIcon('file', 11),
-          contextBridge.activeFilePath.split('/').pop(),
+          contextBridge.activeFilePath?.split('/').pop() || 'Workspace',
           contextBridge.attachWorkspace ? ' (Attached)' : ' (Attach)'
         ]),
         e('button', {
@@ -6371,28 +6371,26 @@
     const [wsCockpitWidth, setWsCockpitWidth] = usePersistentSplit('lucid_machines.split.wsCockpit', 370, 260, 560);
     const [dagRightWidth, setDagRightWidth] = usePersistentSplit('lucid_machines.split.dagRight', 380, 260, 640);
     const [notebookCodeHeight, setNotebookCodeHeight] = usePersistentSplit('lucid_machines.split.notebookCode', 240, 120, 520);
-    const [attachWorkspaceToChat, setAttachWorkspaceToChat] = useState(true);
+    const [attachWorkspaceToChat, setAttachWorkspaceToChat] = useState(false);
     const [chatEnableTools, setChatEnableTools] = useState(() => {
       try {
-        const v = window.localStorage.getItem('lucid_machines.chat.enableTools');
-        return v === null ? true : v === 'true';
-      } catch (_) { return true; }
+        return window.localStorage.getItem('lucid_machines.chat.toolsOptIn') === 'true';
+      } catch (_) { return false; }
     });
     const [chatEnableSkills, setChatEnableSkills] = useState(() => {
       try {
-        const v = window.localStorage.getItem('lucid_machines.chat.enableSkills');
-        return v === null ? true : v === 'true';
-      } catch (_) { return true; }
+        return window.localStorage.getItem('lucid_machines.chat.skillsOptIn') === 'true';
+      } catch (_) { return false; }
     });
     const [chatAttachedFiles, setChatAttachedFiles] = useState([]);
     const [chatAvailableSkills, setChatAvailableSkills] = useState(null);
     const [loadingContext, setLoadingContext] = useState('');
     const [wsIndexStatus, setWsIndexStatus] = useState(null);
     useEffect(() => {
-      try { window.localStorage.setItem('lucid_machines.chat.enableTools', String(Boolean(chatEnableTools))); } catch (_) {}
+      try { window.localStorage.setItem('lucid_machines.chat.toolsOptIn', String(Boolean(chatEnableTools))); } catch (_) {}
     }, [chatEnableTools]);
     useEffect(() => {
-      try { window.localStorage.setItem('lucid_machines.chat.enableSkills', String(Boolean(chatEnableSkills))); } catch (_) {}
+      try { window.localStorage.setItem('lucid_machines.chat.skillsOptIn', String(Boolean(chatEnableSkills))); } catch (_) {}
     }, [chatEnableSkills]);
     const [effectsLevel, setEffectsLevel] = useState(() => {
       try {
@@ -13022,13 +13020,19 @@
       let streamFirstTokenMs = null;
 
       try {
-        const historyTurns = messages
-          .filter(m => m.sender !== 'System')
+        const lastUserIdx = overridePrompt === null
+          ? -1
+          : messages.findLastIndex(m => !m.isAssistant && m.sender !== 'System');
+        const historySource = overridePrompt === null
+          ? messages
+          : (lastUserIdx >= 0 ? messages.slice(0, lastUserIdx) : messages);
+        const historyTurns = historySource
+          .filter(m => !['System', 'Polysom Studio', 'Triune Studio'].includes(m.sender))
           .slice(-8)
           .map(m => ({
             role: m.isAssistant ? 'assistant' : 'user',
-            content: m.text
-          }));
+            content: m.isAssistant ? parseReasoningThought(m.text, false).cleanText : m.text
+          })).filter(m => m.content);
 
         const requestMessages = [
           { role: 'system', content: systemPrompt },
@@ -13050,11 +13054,13 @@
             logprobs: Boolean(inspectLogprobs),
             top_logprobs: 5,
             speculative: Boolean(chatSpeculative),
+            enable_thinking: systemPrompt === (SYSTEM_TEMPLATES.find(t => t.id === 'deep-reasoning')?.prompt || ''),
             max_tokens: maxTokens,
             route: route,
             session_id: activeSessionId,
             workspace_context: buildWorkspaceContextPayload(),
             enable_tools: Boolean(chatEnableTools),
+            autonomy: 'supervised',
             enable_skills: Boolean(chatEnableSkills),
             workspace_path: wsRoot || undefined,
             attached_files: chatAttachedFiles.length > 0 ? chatAttachedFiles : undefined,
@@ -13073,8 +13079,7 @@
             throw new Error(rawText.trim() || `Request failed (${response.status})`);
           }
           streamedMessageId = `lucid_machines-stream-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-          const streamingSender = isCloudByokModel(activeModel, weightsLoaded)
-            ? activeModel.toUpperCase() : 'Lucid MoE Engine';
+          const streamingSender = activeModel;
           setMessages(prev => [...prev, {
             id: streamedMessageId,
             sender: streamingSender,
@@ -13124,7 +13129,7 @@
             }
             let chunk;
             try { chunk = JSON.parse(payload); } catch (_) { return; }
-            if (chunk.error?.message && !chunk.triune_event) throw new Error(chunk.error.message);
+            if (chunk.error?.message) throw new Error(chunk.error.message);
             if (chunk.triune_event) {
               if (chunk.triune_event.type === 'approval_required' && chunk.triune_event.action_id) {
                 setWsPendingApprovals(prev => ({ ...prev, [chunk.triune_event.action_id]: 'pending' }));
@@ -13187,10 +13192,10 @@
             }
           };
         } else {
+          const rawText = await response.text().catch(() => '');
           try {
-            data = await response.json();
+            data = JSON.parse(rawText);
           } catch (_jsonErr) {
-            const rawText = await response.text().catch(() => '');
             data = { detail: rawText.trim() || `Request failed (${response.status})` };
           }
         }
@@ -13203,7 +13208,7 @@
           ? data.choices[0].message.content
           : (data.error ? `[API Key Notice]: ${data.error}` : 'Engine processing completed.');
         const reply = cleanText(rawReply);
-        const senderName = isExternal ? activeModel.toUpperCase() : 'Lucid MoE Engine';
+        const senderName = data.telemetry?.active_model || activeModel;
         const tele = data.telemetry || {};
         if (tele.weights_loaded !== undefined && !isExternal) setWeightsLoaded(Boolean(tele.weights_loaded));
         if (tele.checkpoint !== undefined && !isExternal) setActiveCheckpointName(tele.checkpoint || null);
@@ -13222,10 +13227,10 @@
               route: isExternal ? 'CLOUD API' : (tele.route || route.toUpperCase()),
               vram: isExternal ? '0.0 GB (Cloud)' : (tele.vram_gb !== undefined ? `${tele.vram_gb} GB` : `${vramUsage.allocated} GB`),
               latency: `${tele.latency_ms ?? Math.round(performance.now() - requestStartedAt)}ms`,
-              speed: tele.tokens_per_sec ? `${tele.tokens_per_sec} t/s` : undefined,
+              speed: tele.tokens_per_sec ? `${tele.tokens_per_sec} ${tele.route === 'AGENT' ? 'workflow' : ''} t/s` : undefined,
               tokens_count: tele.tokens_count,
               ttft: tele.client_ttft_ms !== undefined && tele.client_ttft_ms !== null
-                ? `${Math.round(tele.client_ttft_ms)}ms first token`
+                ? `${Math.round(tele.client_ttft_ms)}ms ${tele.route === 'AGENT' ? 'to answer' : 'first token'}`
                 : (tele.ttft_ms !== undefined && tele.ttft_ms !== null ? `${tele.ttft_ms}ms first token` : undefined),
               decodeSpeed: tele.decode_tokens_per_sec ? `${tele.decode_tokens_per_sec} decode t/s` : undefined,
               device: tele.device || (isExternal ? 'cloud' : undefined)
@@ -15501,7 +15506,7 @@
                       ),
                       isGenerating && e('div', { className: 'chat-bubble assistant generating' },
                         e('div', { className: 'bubble-header' },
-                          e('span', { className: 'bubble-sender' }, !isCloudByokModel(activeModel, weightsLoaded) ? 'Triune MoE Engine' : activeModel),
+                          e('span', { className: 'bubble-sender' }, activeModel),
                           e('span', { className: 'bubble-time' }, 'typing…')
                         ),
                         e('div', { className: 'generating-indicator' },

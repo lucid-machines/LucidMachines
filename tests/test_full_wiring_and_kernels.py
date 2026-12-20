@@ -385,3 +385,67 @@ def test_routes_and_cli_wiring_smoke(monkeypatch) -> None:
     assert args.dynamic_tokenizer == "rules.json"
     assert (args.expert_store, args.max_gpu_experts, args.max_ram_experts) == ("weights", 3, 7)
     assert cli.build_cli_parser().parse_args(["infer", "--transmute", "--calibrate"]).calibrate
+
+
+def test_hf_tokenizer_adapter_forwards_enable_thinking_only_when_template_supports_it() -> None:
+    from lucid_machines.inference import _HFInferenceTokenizerAdapter
+
+    class _FakeHFTokenizer:
+        def __init__(self, template: str):
+            self.chat_template = template
+            self.eos_token_id = 2
+            self.pad_token_id = 0
+            self.bos_token_id = 1
+            self.calls: list[dict] = []
+
+        def __len__(self) -> int:
+            return 128
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            self.calls.append({
+                "messages": messages,
+                "tokenize": tokenize,
+                "add_generation_prompt": add_generation_prompt,
+                "kwargs": kwargs,
+            })
+            return "formatted-prompt"
+
+    raw = _FakeHFTokenizer("{% if enable_thinking %}think{% endif %}{{ messages[0]['content'] }}")
+    tok = _HFInferenceTokenizerAdapter(raw)
+    assert tok.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=True) == "formatted-prompt"
+    assert raw.calls[-1]["kwargs"] == {"enable_thinking": True}
+    tok.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=False)
+    assert raw.calls[-1]["kwargs"] == {"enable_thinking": False}
+    tok.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=None)
+    assert raw.calls[-1]["kwargs"] == {}
+
+    plain_raw = _FakeHFTokenizer("{{ messages[0]['content'] }}")
+    plain_tok = _HFInferenceTokenizerAdapter(plain_raw)
+    plain_tok.apply_chat_template([{"role": "user", "content": "hi"}], enable_thinking=True)
+    assert plain_raw.calls[-1]["kwargs"] == {}
+
+
+def test_forward_generation_step_slices_prefill_logits_when_supported() -> None:
+    from lucid_machines.inference import _forward_generation_step
+
+    seen: list[object] = []
+
+    class _FakeLogitsToKeep(nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True, logits_to_keep=None):
+            seen.append(("logits_to_keep", logits_to_keep))
+            return SimpleNamespace(logits=torch.zeros(input_ids.shape[0], 1, 8), past_key_values=None)
+
+    model = _FakeLogitsToKeep()
+    logits, cache = _forward_generation_step(model, torch.ones((1, 4), dtype=torch.long), None, None)
+    assert seen[-1] == ("logits_to_keep", 1)
+    assert logits.shape == (1, 1, 8) and cache is None
+    _forward_generation_step(model, torch.ones((1, 1), dtype=torch.long), None, None)
+    assert seen[-1] == ("logits_to_keep", None)
+
+    class _FakeNumLogitsToKeep(nn.Module):
+        def forward(self, input_ids, past_key_values=None, use_cache=True, num_logits_to_keep=None):
+            seen.append(("num_logits_to_keep", num_logits_to_keep))
+            return SimpleNamespace(logits=torch.zeros(input_ids.shape[0], 1, 8), past_key_values=None)
+
+    _forward_generation_step(_FakeNumLogitsToKeep(), torch.ones((1, 3), dtype=torch.long), None, None)
+    assert seen[-1] == ("num_logits_to_keep", 1)

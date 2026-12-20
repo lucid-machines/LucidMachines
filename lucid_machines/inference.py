@@ -933,12 +933,17 @@ class _HFInferenceTokenizerAdapter:
                 turns.insert(0, {"role": "user", "content": sys_blob})
         return turns
 
-    def apply_chat_template(self, messages, *, tokenize: bool = False, add_generation_prompt: bool = True):
+    def apply_chat_template(self, messages, *, tokenize: bool = False, add_generation_prompt: bool = True,
+                            enable_thinking: bool | None = None):
+        options = {}
+        if enable_thinking is not None and "enable_thinking" in str(self.chat_template):
+            options["enable_thinking"] = enable_thinking
         try:
             return self.hf.apply_chat_template(
                 messages,
                 tokenize=tokenize,
                 add_generation_prompt=add_generation_prompt,
+                **options,
             )
         except Exception:
             for as_blocks in (True, False):
@@ -950,6 +955,7 @@ class _HFInferenceTokenizerAdapter:
                         norm,
                         tokenize=tokenize,
                         add_generation_prompt=add_generation_prompt,
+                        **options,
                     )
                 except Exception:
                     continue
@@ -1201,7 +1207,21 @@ def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: 
     if isinstance(acts, dict):
         acts.clear()
 
-    out = model(input_ids=ids_step, past_key_values=cache, use_cache=True)
+    # Only the last prompt position is sampled. Avoid a full context x vocab
+    # projection on the eager fallback when the HF model supports slicing.
+    options = {}
+    if ids_step.shape[1] > 1:
+        import inspect
+
+        try:
+            params = inspect.signature(model.forward).parameters
+            if "logits_to_keep" in params:
+                options["logits_to_keep"] = 1
+            elif "num_logits_to_keep" in params:
+                options["num_logits_to_keep"] = 1
+        except (TypeError, ValueError):
+            pass
+    out = model(input_ids=ids_step, past_key_values=cache, use_cache=True, **options)
     cortex_logits = out.logits if hasattr(out, "logits") else out[0]
     next_cache = getattr(out, "past_key_values", None)
 
