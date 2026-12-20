@@ -535,11 +535,11 @@ else:
     _triton_chunk_gla_tc_fwd = None
     _triton_gated_deltanet_fwd = None
 
-_CAUSAL_MASK_INV_CACHE: dict[tuple[str, int], torch.Tensor] = {}
+_CAUSAL_MASK_INV_CACHE: dict[tuple[str, int | None, int], torch.Tensor] = {}
 
 
 def _get_causal_mask_inv(device: torch.device, size: int) -> torch.Tensor:
-    key = (device.type, size)
+    key = (device.type, device.index, size)
     mask = _CAUSAL_MASK_INV_CACHE.get(key)
     if mask is None or (hasattr(mask, "is_inference") and mask.is_inference()):
         with torch.no_grad():
@@ -589,9 +589,8 @@ def _run_gla_chunks(
     # A single high-decay channel can force every chunk down the pairwise
     # path. Autograd keeps [B,H,C,C,D] intermediates from *every* chunk
     # until backward. Retry smaller exact blocks before materializing them.
-    if (not use_factored_intra and not is_capturing and dtype != torch.float64
-            and C > 2 and C % 2 == 0 and torch.is_grad_enabled()):
-        return _run_gla_chunks(q, k, v, g, state, C // 2)
+    if not use_factored_intra and not is_capturing and dtype != torch.float64 and C >= 8 and C % 2 == 0:
+        return _run_gla_chunks(q, k, v, g, state, C // 2, assume_bounded_decay=assume_bounded_decay)
 
     if use_factored_intra:
         g_f = g_cumsum.float()

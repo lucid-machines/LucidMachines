@@ -727,9 +727,11 @@ def make_optimizer(
         return CentroidSteerOptimizer(
             model,
             lr=lr,
+            betas=tuple(hp.get("betas", (0.9, 0.999))),
             rank=rank,
             weight_decay=wd,
             use_muon=True,
+            muon_lr=float(lr) * float(hp.get("muon_lr_ratio", 20.0)),
             use_triangular_core=True,
             use_8bit_base=(device.type == "cuda"),
             surprise_orth_blend=True,
@@ -743,7 +745,7 @@ def _triune_loss(model: TriuneTransformer, x: torch.Tensor, y: torch.Tensor) -> 
     logits = out[0] if isinstance(out, (tuple, list)) else out
     if logits.ndim == 3 and hasattr(model, "final_head"):
         return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1))
-    return chunked_cross_entropy_from_hidden(logits, model.lm_head, y, chunk_size=512, force_chunked=True)
+    return chunked_cross_entropy_from_hidden(logits, model.final_head, y, chunk_size=512, force_chunked=True)
 
 
 @torch.no_grad()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import json
 import math
 import random
@@ -22,7 +23,6 @@ from typing import Any, Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -262,6 +262,31 @@ def _forward_loss(
     return chunked_cross_entropy_from_hidden(hidden, model.lm_head, y, chunk_size=512, force_chunked=True)
 
 
+def _load_bpb_texts(path: Path, max_docs: int = 64) -> list[str]:
+    """Load real held-out evaluation documents from JSONL or plain text, falling back to defaults."""
+    if not path or not path.is_file():
+        return list(_DEFAULT_HELDOUT_TEXTS)
+    texts: list[str] = []
+    try:
+        with path.open("r", encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                if path.suffix.lower() == ".jsonl":
+                    obj = json.loads(line)
+                    txt = str(obj.get("text", "")).strip()
+                else:
+                    txt = line
+                if txt:
+                    texts.append(txt)
+                if len(texts) >= max(1, int(max_docs)):
+                    break
+    except Exception:
+        return list(_DEFAULT_HELDOUT_TEXTS)
+    return texts if texts else list(_DEFAULT_HELDOUT_TEXTS)
+
+
 @torch.no_grad()
 def _eval_batches(model: nn.Module, batches: list[tuple[torch.Tensor, torch.Tensor]], device: torch.device, amp_ctx: Any) -> float:
     was_training = model.training
@@ -287,8 +312,9 @@ def _eval_batches(model: nn.Module, batches: list[tuple[torch.Tensor, torch.Tens
                     loss_t = out.lm_loss
                 else:
                     hidden, _ = model(x, return_hidden=True)
-                    logits = model.lm_head(hidden).float()
-                    loss_t = F.cross_entropy(logits.reshape(-1, logits.size(-1)), y.reshape(-1))
+                    loss_t = chunked_cross_entropy_from_hidden(
+                        hidden, model.lm_head, y, chunk_size=512, force_chunked=True
+                    )
             val = float(loss_t.detach().item())
             if math.isfinite(val):
                 losses.append(val)
@@ -461,6 +487,7 @@ def run_matched_ablation(
             flush=True,
         )
         del train_params, opt, model
+        gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return results
@@ -510,6 +537,8 @@ def run_component_ablation(
     }
     for v_name, cfg in variants:
         torch.manual_seed(seed)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         model = build_matched_models(scale=scale, vocab_size=int(vocab_size))["junkie_looped"].to(device)
         mtp_head = (
             MultiTokenPredictionHead(model.hidden_dim, num_horizons=int(cfg["mtp_k"])).to(device)
@@ -547,6 +576,11 @@ def run_component_ablation(
         bpb_res = evaluate_heldout_bpb(
             model, tokenizer, list(heldout_texts), device, max_seq_len=int(seq_len), num_loops=2
         )
+        peak_vram_mb = (
+            round(float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0), 1)
+            if device.type == "cuda"
+            else 0.0
+        )
         out["variants"][v_name] = {
             "config": cfg,
             "init_val_loss": round(float(init_val), 5),
@@ -554,8 +588,10 @@ def run_component_ablation(
             "heldout_bpb": bpb_res,
             "tok_per_s": round(float(out["tokens_trained"]) / elapsed_s, 1),
             "elapsed_s": round(float(elapsed_s), 3),
+            "peak_vram_mb": peak_vram_mb,
         }
         del loss, params, opt, mtp_head, model
+        gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return out
@@ -570,6 +606,8 @@ def main() -> dict[str, Any]:
     parser.add_argument("--lr", type=float, default=3.0e-4)
     parser.add_argument("--shard_dirs", type=str, default="data/junkie_v2_shards/junkie_stage1:1.0")
     parser.add_argument("--tokenizer_path", type=Path, default=Path("triune_tokenizer.json"))
+    parser.add_argument("--bpb_file", type=Path, default=Path("data/fineweb_edu_real.jsonl"))
+    parser.add_argument("--bpb_max_docs", type=int, default=64)
     parser.add_argument("--allow_synthetic_fallback", action="store_true")
     parser.add_argument("--match_equal_flops", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--run_component_ablation", action="store_true", help="Also run Paper-3 component-by-component ablation")
@@ -590,6 +628,7 @@ def main() -> dict[str, Any]:
 
     tok = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
     vocab_size = int(tok.get_vocab_size()) if (tok is not None and hasattr(tok, "get_vocab_size")) else 32000
+    heldout_texts = _load_bpb_texts(args.bpb_file, max_docs=int(args.bpb_max_docs))
     res = run_matched_ablation(
         scale=args.scale,
         steps=int(args.steps),
@@ -599,6 +638,7 @@ def main() -> dict[str, Any]:
         vocab_size=vocab_size,
         shard_dirs=args.shard_dirs,
         tokenizer=tok,
+        heldout_texts=heldout_texts,
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         match_equal_flops=bool(args.match_equal_flops),
         device=device,
@@ -614,6 +654,7 @@ def main() -> dict[str, Any]:
             vocab_size=vocab_size,
             shard_dirs=args.shard_dirs,
             tokenizer=tok,
+            heldout_texts=heldout_texts,
             allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
             device=device,
             seed=int(args.seed),

@@ -15,7 +15,9 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 from benchmark_optimizer_lr_sweep import (  # noqa: E402
     AdafactorOptimizer,
     LionOptimizer,
+    build_moe_workload,
     extended_boundary_grids,
+    make_optimizer,
     run_optimizer_lr_sweep,
 )
 
@@ -24,6 +26,7 @@ class TestOptimizerLRSweep(unittest.TestCase):
     def test_resume_after_interruption(self):
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
+
         import benchmark_optimizer_lr_sweep as sweep
 
         with TemporaryDirectory() as tmp:
@@ -57,6 +60,7 @@ class TestOptimizerLRSweep(unittest.TestCase):
 
     def test_diverged_run_does_not_count_unprocessed_tokens(self):
         from unittest.mock import patch
+
         import benchmark_optimizer_lr_sweep as sweep
 
         batch = torch.zeros((2, 16), dtype=torch.long)
@@ -177,6 +181,18 @@ class TestOptimizerLRSweep(unittest.TestCase):
         a_opt.step()
         self.assertTrue(bool(torch.isfinite(p2).all().item()))
         self.assertTrue(bool(torch.isfinite(p1).all().item()))
+
+    def test_centroid_steer_and_muon_adamw_match_muon_lr(self) -> None:
+        model = build_moe_workload(scale="tiny", vocab_size=128)
+        muon_opt = make_optimizer("muon_adamw", model, lr=1e-3, rank=4, device=torch.device("cpu"))
+        cs_opt = make_optimizer("centroid_steer", model, lr=1e-3, rank=4, device=torch.device("cpu"))
+        assert muon_opt is not None and cs_opt is not None
+        self.assertAlmostEqual(cs_opt.initial_muon_lr, 0.02, places=8)
+        self.assertAlmostEqual(cs_opt.initial_muon_lr, muon_opt.initial_muon_lr, places=8)
+        muon_opt.set_lr(5e-4)
+        cs_opt.set_lr(5e-4)
+        self.assertAlmostEqual(muon_opt.muon_optimizer.param_groups[0]["lr"], 0.01, places=8)
+        self.assertAlmostEqual(cs_opt.muon_optimizer.param_groups[0]["lr"], 0.01, places=8)
 
 
 if __name__ == "__main__":

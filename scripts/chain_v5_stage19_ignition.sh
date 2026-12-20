@@ -24,6 +24,9 @@ FALLBACK_CKPT="checkpoints/junkie_v5_usable_cpt/healed_best.pt"
 COG_JSONL="${COG_JSONL:-data/junkie_v5_cognitive/stage19_tinygsm_train.jsonl}"
 # Full supervision is the measured baseline. Opt into selective ablations explicitly.
 KEEP_RATIO="${STAGE19_KEEP_RATIO:-1.0}"
+# MTP k=2 slightly trailed base_ce/plus_jev in the 400-step ablation; keep disabled unless explicitly ablated.
+MTP_HORIZONS="${STAGE19_MTP_HORIZONS:-1}"
+MTP_WEIGHT="${STAGE19_MTP_WEIGHT:-0.0}"
 TIR_JSONL="data/junkie_v5_tir/original_tir_sft_train.jsonl"
 SFT_JSONL="data/junkie_v2_sft/reasoning_math_sft_train.jsonl"
 
@@ -133,8 +136,8 @@ if [ ! -f "$DENSE_CPT_CKPT" ] || [ ! -s "$DENSE_CPT_DIR/heal_telemetry.json" ]; 
         --jev_loop_foresight_weight 0.50 \
         --selective_token_keep_ratio "$KEEP_RATIO" \
         --selective_token_mode hybrid_loop_loss \
-        --mtp_horizons 2 \
-        --mtp_weight 0.20 \
+        --mtp_horizons "$MTP_HORIZONS" \
+        --mtp_weight "$MTP_WEIGHT" \
         --grad_ckpt_mode half \
         --eval_every 1000 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"
@@ -172,8 +175,8 @@ if [ ! -f "$MOE_CPT_CKPT" ] || [ ! -s "$MOE_CPT_DIR/heal_telemetry.json" ]; then
         --expert_qlora_alpha 32.0 \
         --selective_token_keep_ratio "$KEEP_RATIO" \
         --selective_token_mode hybrid_loop_loss \
-        --mtp_horizons 2 \
-        --mtp_weight 0.20 \
+        --mtp_horizons "$MTP_HORIZONS" \
+        --mtp_weight "$MTP_WEIGHT" \
         --grad_ckpt_mode full \
         --eval_every 150 \
         --device cuda 2>&1 | tee -a "$LOG_FILE"

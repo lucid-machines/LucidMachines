@@ -494,6 +494,8 @@ def _pytorch_chunk_gla(q, k, v, g, initial_state=None, chunk_size: int = 64, ass
             chunk_size=chunk_size,
             assume_bounded_decay=assume_bounded_decay,
         )
+    except torch.OutOfMemoryError:
+        raise
     except Exception:
         pass
 
@@ -525,12 +527,14 @@ def _pytorch_chunk_gla(q, k, v, g, initial_state=None, chunk_size: int = 64, ass
         g_c = g[:, :T_chunk].reshape(B, num_chunks, C, H, HD).permute(0, 3, 1, 2, 4)
 
         g_cumsum = torch.cumsum(g_c, dim=-2)
-        causal_mask = torch.tril(torch.ones(C, C, device=q.device, dtype=torch.bool)).view(1, 1, 1, C, C, 1)
 
         # Factored Tensor Core GEMM for intra-chunk attention: O(C^2) memory footprint
         causal_mask_chunk = torch.tril(torch.ones(C, C, device=q.device, dtype=torch.bool)).view(1, 1, 1, C, C)
-        q_tilde = q_c.float() * torch.exp(g_cumsum.float())
-        k_tilde = k_c.float() * torch.exp(-g_cumsum.float())
+        g_f = torch.clamp(g_cumsum.float(), max=0.0)
+        g_mid = 0.5 * (g_f[:, :, :, :1, :] + g_f[:, :, :, -1:, :])
+        exp_clip = 10.0 if q_c.dtype == torch.float16 else 75.0
+        q_tilde = q_c.float() * torch.exp((g_f - g_mid).clamp(-exp_clip, exp_clip))
+        k_tilde = k_c.float() * torch.exp((g_mid - g_f).clamp(-exp_clip, exp_clip))
         attn_intra = (
             torch.matmul(q_tilde, k_tilde.transpose(-1, -2)).masked_fill(~causal_mask_chunk, 0.0).to(dtype=v_c.dtype)
         )
