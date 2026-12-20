@@ -1551,19 +1551,23 @@ def main() -> None:
                                 calibrate=bool(getattr(args, "calibrate", False)),
                             )
                         else:
+                            # Preserve the legacy nvfp4/disk_stream contract. In
+                            # particular, disk caches must not be quantized twice.
+                            options = {
+                                "quantize": getattr(args, "quantize", None) or ("ggml" if args.ggml else None),
+                                "disk_cache_dir": getattr(args, "disk_cache", None),
+                                "quantize_lm_head": getattr(args, "quantize_lm_head", False),
+                                "cartridge_path": getattr(args, "cartridge", None),
+                                "dynamic_tokenizer_path": getattr(args, "dynamic_tokenizer", None),
+                            }
+                            options = {k: v for k, v in options.items() if v}
+                            if args.expert_pager:
+                                options.update(
+                                    expert_pager=True, expert_store=args.expert_store,
+                                    max_gpu_experts=args.max_gpu_experts, max_ram_experts=args.max_ram_experts,
+                                )
                             pytorch_state.load_hf_model(
-                                target_src,
-                                nvfp4=bool(getattr(args, "nvfp4", False)),
-                                quantize=eff_quant,
-                                disk_stream=bool(getattr(args, "disk_stream", False)),
-                                disk_cache_dir=getattr(args, "disk_cache", None),
-                                quantize_lm_head=bool(getattr(args, "quantize_lm_head", False)),
-                                expert_pager=bool(getattr(args, "expert_pager", False)),
-                                expert_store=getattr(args, "expert_store", None),
-                                max_gpu_experts=int(getattr(args, "max_gpu_experts", 16)),
-                                max_ram_experts=int(getattr(args, "max_ram_experts", 64)),
-                                cartridge_path=getattr(args, "cartridge", None),
-                                dynamic_tokenizer_path=getattr(args, "dynamic_tokenizer", None),
+                                target_src, nvfp4=args.nvfp4, disk_stream=args.disk_stream, **options
                             )
             except Exception as exc:
                 _cli_fail(f"Failed to preload model '{preload_model}': {exc}", code=1)
