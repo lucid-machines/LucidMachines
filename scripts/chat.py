@@ -57,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--speculative", action="store_true", help="Enable Reflex-to-Cortex self-speculative decoding")
     parser.add_argument("--k-draft", type=int, default=3, help="Number of draft tokens per speculative cycle")
     parser.add_argument("--nvfp4", action="store_true", help="Quantize linear blocks to Hadamard-rotated NVFP4")
+    parser.add_argument("--ggml", action="store_true")
+    parser.add_argument("--quantize", choices=("nvfp4", "ggml", "none"))
+    parser.add_argument("--dynamic-tokenizer")
+    parser.add_argument("--expert-pager", action="store_true")
+    parser.add_argument("--expert-store")
+    parser.add_argument("--max-gpu-experts", type=int, default=16)
+    parser.add_argument("--max-ram-experts", type=int, default=64)
     parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 layers directly from NVMe disk")
     parser.add_argument("--disk-cache", default=None, help="Optional directory for NVFP4 disk cache")
     parser.add_argument("--transmute", action="store_true", help="Attach Triune 3-tier early-exit heads to HF weights")
@@ -167,7 +174,11 @@ def main(argv: list[str] | None = None, *, initial_prompt: str | None = None) ->
         device = "cloud" if is_byok else "agent-runtime"
         mode_label = "BYOK Cloud API" if is_byok else "Workspace Agent Chat"
     else:
-        quantize = "nvfp4" if args.nvfp4 else None
+        from lucid_machines.cli import _apply_local_options
+
+        quantize = args.quantize or ("ggml" if args.ggml else "nvfp4" if args.nvfp4 else None)
+        if quantize == "none":
+            quantize = None
         try:
             with status_spinner(f"Loading model '{source}'..."):
                 if getattr(args, "transmute", False) and (args.model or Path(source).is_dir()):
@@ -186,7 +197,7 @@ def main(argv: list[str] | None = None, *, initial_prompt: str | None = None) ->
                         tokenizer_path=args.tokenizer_path,
                     )
                     mode_label = "Triune 3-Tier Transmuted HF"
-                elif args.model is not None or args.nvfp4 or args.disk_stream or Path(source).is_dir():
+                elif args.model is not None or quantize or args.disk_stream or Path(source).is_dir():
                     model, tokenizer, metadata, device, pad_id, eos_id = load_model_for_inference(
                         source,
                         args.tokenizer_path,
@@ -202,6 +213,7 @@ def main(argv: list[str] | None = None, *, initial_prompt: str | None = None) ->
                         args.checkpoint, args.tokenizer_path, device=args.device, adapter_path=args.adapter
                     )
                     mode_label = "Triune Checkpoint"
+                tokenizer = _apply_local_options(args, source, model, tokenizer)
         except (FileNotFoundError, OSError, RuntimeError, ValueError, EOFError, KeyError) as exc:
             render_notice(f"Failed to load model '{source}': {exc}", level="error")
             raise SystemExit(1) from exc

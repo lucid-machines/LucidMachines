@@ -550,6 +550,55 @@ class DynamicTokenizer:
         obj.telemetry["registered_ngrams"] = len(obj.ngram_to_id)
         return obj
 
+    @classmethod
+    def load(
+        cls,
+        path: Union[str, Path],
+        base_tokenizer: Optional[Any] = None,
+    ) -> "DynamicTokenizer":
+        """Alias for :meth:`load_rules` for drop-in tokenizer loading."""
+        return cls.load_rules(path, base_tokenizer=base_tokenizer)
+
+    def get_vocab_size(self) -> int:
+        """Drop-in compatibility with HuggingFace/tokenizers interface."""
+        return self.vocab_size
+
+    def token_to_id(self, token: str) -> Optional[int]:
+        if token in self.ngram_to_id:
+            return self.ngram_to_id[token]
+        if self.base_tokenizer is not None and hasattr(self.base_tokenizer, "token_to_id"):
+            return self.base_tokenizer.token_to_id(token)
+        return None
+
+    def id_to_token(self, tid: int) -> Optional[str]:
+        if tid in self.id_to_ngram:
+            return self.id_to_ngram[tid]
+        if self.base_tokenizer is not None and hasattr(self.base_tokenizer, "id_to_token"):
+            return self.base_tokenizer.id_to_token(tid)
+        return None
+
+    def apply_chat_template(
+        self,
+        messages: List[Dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> Any:
+        if self.base_tokenizer is not None and hasattr(self.base_tokenizer, "apply_chat_template"):
+            try:
+                return self.base_tokenizer.apply_chat_template(
+                    messages, tokenize=tokenize, add_generation_prompt=add_generation_prompt
+                )
+            except TypeError:
+                txt = self.base_tokenizer.apply_chat_template(messages, add_generation_prompt=add_generation_prompt)
+                return self.encode(txt).ids if tokenize else txt
+        parts = ["<|begin_of_text|>"]
+        for msg in messages:
+            parts.append(f"<|start_header_id|>{msg.get('role', 'user')}<|end_header_id|>\n\n{msg.get('content', '')}<|eot_id|>")
+        if add_generation_prompt:
+            parts.append("<|start_header_id|>assistant<|end_header_id|>\n\n")
+        txt = "".join(parts)
+        return self.encode(txt).ids if tokenize else txt
+
     def compress_tokens(
         self,
         tokens: List[int],

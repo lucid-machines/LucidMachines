@@ -345,6 +345,20 @@ def _get_subparser(parser: argparse.ArgumentParser, name: str) -> argparse.Argum
     return parser
 
 
+def _apply_local_options(args, source, model, tokenizer):
+    """Apply the same post-load options to interactive and single-shot inference."""
+    if getattr(args, "dynamic_tokenizer", None):
+        from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+
+        tokenizer = DynamicTokenizer.load_rules(args.dynamic_tokenizer, base_tokenizer=getattr(tokenizer, "hf", tokenizer))
+    if getattr(args, "expert_pager", False):
+        if not callable(getattr(model, "enable_expert_paging", None)):
+            raise ValueError("This model does not support expert paging.")
+        store = args.expert_store or str(Path("checkpoints") / f"{Path(str(source)).stem}_experts")
+        model.enable_expert_paging(store, max_gpu_experts=args.max_gpu_experts, max_ram_experts=args.max_ram_experts)
+    return tokenizer
+
+
 def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     """Build the unified Lucid Machines CLI argument parser."""
     from lucid_machines import __version__
@@ -410,7 +424,15 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Preload a Triune/Junkie preset, .pt/.safetensors checkpoint, HF model/dir, or ollama:tag at startup",
     )
     serve_parser.add_argument("--nvfp4", action="store_true", help="Quantize preloaded HF model to NVFP4")
+    serve_parser.add_argument("--ggml", action="store_true", help="Keep packed native GGML weights on GPU (Triton GEMV)")
+    serve_parser.add_argument("--quantize", default=None, help="Explicit quantization mode (nvfp4 / ggml / none)")
     serve_parser.add_argument("--disk-stream", action="store_true", help="Stream preloaded NVFP4 shards from disk")
+    serve_parser.add_argument("--expert-pager", action="store_true", help="Enable 3-tier MoE expert pager (Hot/Warm/Cold)")
+    serve_parser.add_argument("--expert-store", default=None, help="Cold SafeTensors expert store directory")
+    serve_parser.add_argument("--max-gpu-experts", type=int, default=16, help="Hot VRAM expert slots (default: 16)")
+    serve_parser.add_argument("--max-ram-experts", type=int, default=64, help="Warm pinned RAM expert slots (default: 64)")
+    serve_parser.add_argument("--cartridge", default=None, help="Seed served Junkie model with a memory cartridge")
+    serve_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
 
     # 2b. Launch command (Strata/PolyStrata one-command serve UX)
     launch_parser = subparsers.add_parser(
@@ -423,7 +445,22 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     launch_parser.add_argument("--concurrency", type=int, default=16, help="Maximum concurrent requests (default: 16)")
     launch_parser.add_argument("--api-key", default=None, help="Bearer token for remote API authentication")
     launch_parser.add_argument("--nvfp4", action="store_true", help="Quantize preloaded HF/GGUF model to NVFP4")
+    launch_parser.add_argument("--ggml", action="store_true", help="Keep packed native GGML weights on GPU (Triton GEMV)")
+    launch_parser.add_argument("--quantize", default=None, help="Explicit quantization mode (nvfp4 / ggml / none)")
     launch_parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 shards directly from disk")
+    launch_parser.add_argument("--disk-cache", default=None, help="NVFP4 disk cache directory")
+    launch_parser.add_argument("--quantize-lm-head", action="store_true", help="Also pack lm_head into NVFP4")
+    launch_parser.add_argument("--transmute", action="store_true", help="Attach 3-tier Reflex/Limbic/Cortex exit heads")
+    launch_parser.add_argument("--reflex-ratio", type=float, default=0.25, help="Reflex exit fraction when --transmute is set")
+    launch_parser.add_argument("--calibrate", action="store_true", help="Calibrate transmuted early-exit heads at launch")
+    launch_parser.add_argument("--depth", default="auto", choices=("auto", "reflex", "limbic", "cortex"), help="Default exit depth")
+    launch_parser.add_argument("--speculative", action="store_true", help="Enable self-speculative decoding defaults")
+    launch_parser.add_argument("--expert-pager", action="store_true", help="Enable 3-tier MoE expert pager (Hot/Warm/Cold)")
+    launch_parser.add_argument("--expert-store", default=None, help="Cold SafeTensors expert store directory")
+    launch_parser.add_argument("--max-gpu-experts", type=int, default=16, help="Hot VRAM expert slots (default: 16)")
+    launch_parser.add_argument("--max-ram-experts", type=int, default=64, help="Warm pinned RAM expert slots (default: 64)")
+    launch_parser.add_argument("--cartridge", default=None, help="Seed served Junkie model with a memory cartridge")
+    launch_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
 
     # 2c. Connect command (wire coding agents like Claude Code, OpenCode, Cursor to local server)
     connect_parser = subparsers.add_parser(
@@ -479,6 +516,13 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--k-draft", type=int, default=3, help="Draft tokens per cycle for speculative decoding (default: 3)"
     )
     chat_parser.add_argument("--nvfp4", action="store_true", help="Quantize linear weights to Hadamard NVFP4")
+    chat_parser.add_argument("--ggml", action="store_true", help="Keep packed native GGML weights on GPU (Triton GEMV)")
+    chat_parser.add_argument("--quantize", default=None, help="Explicit quantization mode (nvfp4 / ggml / none)")
+    chat_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
+    chat_parser.add_argument("--expert-pager", action="store_true", help="Enable 3-tier MoE expert pager (Hot/Warm/Cold)")
+    chat_parser.add_argument("--expert-store", default=None, help="Cold SafeTensors expert store directory")
+    chat_parser.add_argument("--max-gpu-experts", type=int, default=16, help="Hot VRAM expert slots (default: 16)")
+    chat_parser.add_argument("--max-ram-experts", type=int, default=64, help="Warm pinned RAM expert slots (default: 64)")
     chat_parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 layers directly from NVMe disk")
     chat_parser.add_argument("--disk-cache", default=None, help="NVFP4 disk cache directory")
     chat_parser.add_argument(
@@ -548,6 +592,13 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Exit depth routing (default: auto)",
     )
     infer_parser.add_argument("--nvfp4", action="store_true", help="Quantize linear weights to Hadamard NVFP4")
+    infer_parser.add_argument("--ggml", action="store_true", help="Keep packed native GGML weights on GPU (Triton GEMV)")
+    infer_parser.add_argument("--quantize", default=None, help="Explicit quantization mode (nvfp4 / ggml / none)")
+    infer_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
+    infer_parser.add_argument("--expert-pager", action="store_true", help="Enable 3-tier MoE expert pager (Hot/Warm/Cold)")
+    infer_parser.add_argument("--expert-store", default=None, help="Cold SafeTensors expert store directory")
+    infer_parser.add_argument("--max-gpu-experts", type=int, default=16, help="Hot VRAM expert slots (default: 16)")
+    infer_parser.add_argument("--max-ram-experts", type=int, default=64, help="Warm pinned RAM expert slots (default: 64)")
     infer_parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 layers directly from NVMe disk")
     infer_parser.add_argument("--disk-cache", default=None, help="NVFP4 disk cache directory")
     infer_parser.add_argument(
@@ -556,6 +607,8 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     infer_parser.add_argument(
         "--transmute", action="store_true", help="Attach 3-tier early-exit heads when loading HF/SafeTensors"
     )
+    infer_parser.add_argument("--reflex-ratio", type=float, default=0.25, help="Reflex exit ratio when --transmute is set")
+    infer_parser.add_argument("--calibrate", action="store_true", help="Calibrate transmuted early-exit heads")
     infer_parser.add_argument("--device", default=None, help="Target device (cuda / cpu)")
     infer_parser.add_argument("--no-stream", action="store_true", help="Disable live token streaming")
     infer_parser.add_argument("--tools", action="store_true", help="Enable agentic workspace tools during inference")
@@ -604,6 +657,9 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     transmute_parser.add_argument("--experts", type=int, default=8, help="MoE expert count for native-distill mode")
     transmute_parser.add_argument("--rank", type=int, default=64, help="Early-exit low-rank projection dimension")
     transmute_parser.add_argument("--nvfp4", action="store_true", help="Quantize linear blocks to NVFP4")
+    transmute_parser.add_argument("--ggml", action="store_true", help="Keep packed native GGML weights on GPU (Triton GEMV)")
+    transmute_parser.add_argument("--quantize", default=None, help="Explicit quantization mode (nvfp4 / ggml / none)")
+    transmute_parser.add_argument("--calibrate", action="store_true", help="Calibrate attached Reflex/Limbic exit heads")
     transmute_parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 shards directly from disk")
     transmute_parser.add_argument("--disk-cache", default=None, help="NVFP4 disk cache directory")
     transmute_parser.add_argument(
@@ -752,10 +808,14 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Run verifiable GRPO RL post-training on a checkpoint using GRPOHarnessTrainer",
     )
     grpo_parser.add_argument("--checkpoint", default=None, help="Starting checkpoint path")
+    grpo_parser.add_argument("--model", default=None, help="Optional HF/GGUF/preset model identifier")
     grpo_parser.add_argument("--tokenizer", default="triune_tokenizer.json", help="Tokenizer path")
+    grpo_parser.add_argument("--tasks", default=None, help="Optional JSON/JSONL file of verifiable tasks")
     grpo_parser.add_argument("--steps", type=int, default=20, help="GRPO optimization steps (default: 20)")
     grpo_parser.add_argument("--group-size", type=int, default=4, help="Rollouts per task (default: 4)")
     grpo_parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate (default: 5e-5)")
+    grpo_parser.add_argument("--kl-coef", type=float, default=0.05, help="KL penalty coefficient (default: 0.05)")
+    grpo_parser.add_argument("--temperature", type=float, default=0.8, help="Sampling temperature (default: 0.8)")
     grpo_parser.add_argument("--max-new-tokens", type=int, default=64, help="Max rollout tokens (default: 64)")
     grpo_parser.add_argument("--output-dir", default="checkpoints/grpo_run", help="Output directory")
     grpo_parser.add_argument("--device", default="auto", help="Target device (auto / cuda / cpu)")
@@ -878,6 +938,8 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     tok_parser = subparsers.add_parser("tokenizer", help="Build or train a BPE tokenizer")
     tok_parser.add_argument("--output", default="triune_tokenizer.json", help="Output tokenizer JSON path")
     tok_parser.add_argument("--vocab-size", type=int, default=32000, help="Vocabulary size")
+    tok_parser.add_argument("--dynamic", action="store_true", help="Build and save a DynamicTokenizer rule table")
+    tok_parser.add_argument("--dynamic-vocab", default=None, help="Output path for DynamicTokenizer rules JSON")
 
     # 20. Self-Learning Agent Harness command
     agent_parser = subparsers.add_parser(
@@ -1475,11 +1537,34 @@ def main() -> None:
                             if (m_path.is_file() and (m_path.parent / "config.json").is_file())
                             else raw_m
                         )
-                        pytorch_state.load_hf_model(
-                            target_src,
-                            nvfp4=bool(getattr(args, "nvfp4", False)),
-                            disk_stream=bool(getattr(args, "disk_stream", False)),
+                        eff_quant = (
+                            getattr(args, "quantize", None)
+                            or ("ggml" if getattr(args, "ggml", False) else ("nvfp4" if getattr(args, "nvfp4", False) else None))
                         )
+                        if getattr(args, "transmute", False):
+                            pytorch_state.transmute_hf_model(
+                                target_src,
+                                reflex_ratio=float(getattr(args, "reflex_ratio", 0.25)),
+                                quantize=eff_quant,
+                                disk_stream=bool(getattr(args, "disk_stream", False)),
+                                disk_cache_dir=getattr(args, "disk_cache", None),
+                                calibrate=bool(getattr(args, "calibrate", False)),
+                            )
+                        else:
+                            pytorch_state.load_hf_model(
+                                target_src,
+                                nvfp4=bool(getattr(args, "nvfp4", False)),
+                                quantize=eff_quant,
+                                disk_stream=bool(getattr(args, "disk_stream", False)),
+                                disk_cache_dir=getattr(args, "disk_cache", None),
+                                quantize_lm_head=bool(getattr(args, "quantize_lm_head", False)),
+                                expert_pager=bool(getattr(args, "expert_pager", False)),
+                                expert_store=getattr(args, "expert_store", None),
+                                max_gpu_experts=int(getattr(args, "max_gpu_experts", 16)),
+                                max_ram_experts=int(getattr(args, "max_ram_experts", 64)),
+                                cartridge_path=getattr(args, "cartridge", None),
+                                dynamic_tokenizer_path=getattr(args, "dynamic_tokenizer", None),
+                            )
             except Exception as exc:
                 _cli_fail(f"Failed to preload model '{preload_model}': {exc}", code=1)
 
@@ -1607,13 +1692,19 @@ def main() -> None:
     elif args.command == "grpo":
         import torch
 
-        from lucid_machines.inference import load_checkpoint_model
-        from lucid_machines.trainer.grpo import GRPOHarnessTrainer, default_verifiable_task_bank
+        from lucid_machines.inference import load_checkpoint_model, load_model_for_inference
+        from lucid_machines.trainer.grpo import GRPOHarnessTrainer, default_verifiable_task_bank, load_verifiable_tasks
 
+        ckpt_meta: dict[str, Any] = {}
         try:
-            ckpt_path = resolve_default_checkpoint(args.checkpoint)
-            with status_spinner(f"Loading checkpoint {ckpt_path} for GRPO..."):
-                model, tokenizer, _, device, _, _ = load_checkpoint_model(ckpt_path, args.tokenizer)
+            if getattr(args, "model", None):
+                model, tokenizer, ckpt_meta, device, _, _ = load_model_for_inference(args.model, args.tokenizer)
+                ckpt_label = str(args.model)
+            else:
+                ckpt_path = resolve_default_checkpoint(args.checkpoint)
+                with status_spinner(f"Loading checkpoint {ckpt_path} for GRPO..."):
+                    model, tokenizer, ckpt_meta, device, _, _ = load_checkpoint_model(ckpt_path, args.tokenizer)
+                ckpt_label = str(ckpt_path)
         except Exception as exc:
             _cli_fail(f"Failed to load checkpoint for GRPO: {exc}", code=1)
 
@@ -1624,7 +1715,7 @@ def main() -> None:
         )
         model = model.to(target_dev)
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=float(args.lr))
-        tasks = default_verifiable_task_bank()
+        tasks = load_verifiable_tasks(args.tasks) if getattr(args, "tasks", None) else default_verifiable_task_bank()
         trainer = GRPOHarnessTrainer(
             model=model,
             optimizer=opt,
@@ -1634,12 +1725,22 @@ def main() -> None:
             output_dir=args.output_dir,
             group_size=int(args.group_size),
             max_new_tokens=int(args.max_new_tokens),
+            kl_coef=float(getattr(args, "kl_coef", 0.05)),
+            temperature=float(getattr(args, "temperature", 0.8)),
         )
-        render_banner("GRPO RL POST-TRAINING", subtitle=str(ckpt_path), badge=f"{args.steps} steps · G={args.group_size}")
+        render_banner("GRPO RL POST-TRAINING", subtitle=ckpt_label, badge=f"{args.steps} steps · G={args.group_size}")
         stats = trainer.train(steps=int(args.steps))
-        out_ckpt = Path(args.output_dir) / "grpo_final.pt"
-        torch.save({"model_state": model.state_dict()}, str(out_ckpt))
-        render_notice(f"GRPO complete! Saved -> {out_ckpt} (mean reward: {stats.get('mean_reward', 0.0):.3f})", level="success")
+        out_dir = Path(args.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_ckpt = out_dir / "grpo_final.pt"
+        payload_out: dict[str, Any] = {"model_state_dict": model.state_dict(), "grpo_stats": stats}
+        if isinstance(ckpt_meta, dict) and ckpt_meta.get("config"):
+            payload_out["config"] = ckpt_meta["config"]
+        elif hasattr(model, "config"):
+            payload_out["config"] = model.config
+        torch.save(payload_out, str(out_ckpt))
+        mean_rew = float(stats.get("final_mean_reward", stats.get("mean_reward", 0.0)))
+        render_notice(f"GRPO complete! Saved -> {out_ckpt} (mean reward: {mean_rew:.3f})", level="success")
 
     elif args.command == "chat":
         from scripts.chat import main as chat_main
@@ -1699,6 +1800,12 @@ def main() -> None:
             chat_args.extend(["--k-draft", str(args.k_draft)])
         if getattr(args, "nvfp4", False):
             chat_args.append("--nvfp4")
+        for flag in ("ggml", "expert_pager"):
+            if getattr(args, flag, False):
+                chat_args.append("--" + flag.replace("_", "-"))
+        for flag in ("quantize", "dynamic_tokenizer", "expert_store", "max_gpu_experts", "max_ram_experts"):
+            if getattr(args, flag, None) is not None:
+                chat_args.extend(["--" + flag.replace("_", "-"), str(getattr(args, flag))])
         if getattr(args, "disk_stream", False):
             chat_args.append("--disk-stream")
         if getattr(args, "disk_cache", None):
@@ -2004,6 +2111,10 @@ def main() -> None:
         depth_map = {"auto": None, "reflex": 0, "limbic": 1, "cortex": 2}
         force_depth = depth_map.get(args.depth)
         load_t0 = time.perf_counter()
+        eff_infer_quant = (
+            getattr(args, "quantize", None)
+            or ("ggml" if getattr(args, "ggml", False) else ("nvfp4" if getattr(args, "nvfp4", False) else None))
+        )
         try:
             with _quiet_json_stdout(use_json), _maybe_spinner(f"Loading weights for {source}...", use_json):
                 if getattr(args, "transmute", False) and (getattr(args, "model", None) or Path(source).is_dir()):
@@ -2011,16 +2122,18 @@ def main() -> None:
 
                     model, tokenizer, _, device, pad_id, eos_id = transmute_hf_to_triune(
                         source,
-                        quantize="nvfp4" if getattr(args, "nvfp4", False) else None,
+                        reflex_ratio=float(getattr(args, "reflex_ratio", 0.25)),
+                        quantize=eff_infer_quant,
                         disk_stream=getattr(args, "disk_stream", False),
                         disk_cache_dir=getattr(args, "disk_cache", None),
+                        calibrate=bool(getattr(args, "calibrate", False)),
                         device=args.device,
                         tokenizer_path=args.tokenizer,
                     )
                 else:
                     use_unified = bool(
                         getattr(args, "model", None)
-                        or getattr(args, "nvfp4", False)
+                        or eff_infer_quant is not None
                         or getattr(args, "disk_stream", False)
                         or Path(source).is_dir()
                     )
@@ -2030,7 +2143,7 @@ def main() -> None:
                             args.tokenizer,
                             adapter_path=args.adapter,
                             device=args.device,
-                            quantize="nvfp4" if getattr(args, "nvfp4", False) else None,
+                            quantize=eff_infer_quant,
                             disk_stream=getattr(args, "disk_stream", False),
                             disk_cache_dir=getattr(args, "disk_cache", None),
                             quantize_lm_head=getattr(args, "quantize_lm_head", False),
@@ -2042,6 +2155,7 @@ def main() -> None:
                             adapter_path=args.adapter,
                             device=args.device,
                         )
+                tokenizer = _apply_local_options(args, source, model, tokenizer)
         except Exception as exc:
             _cli_fail(f"Failed to load model '{source}': {exc}", code=1, use_json=use_json, command="infer")
         load_time = time.perf_counter() - load_t0
@@ -2205,7 +2319,10 @@ def main() -> None:
         mode_label = "Zero-Loss 3-Tier Early-Exit" if args.mode == "early-exit" else "Native Surgical GLA + MoE"
         render_banner("TRIUNE WEIGHT TRANSMUTER", subtitle=str(args.model), badge=mode_label)
         t0 = time.perf_counter()
-        quant = "nvfp4" if args.nvfp4 else None
+        quant = (
+            getattr(args, "quantize", None)
+            or ("ggml" if getattr(args, "ggml", False) else ("nvfp4" if args.nvfp4 else None))
+        )
 
         with status_spinner(f"Loading and transmuting weights ({args.mode})..."):
             if args.mode == "native-distill":
@@ -2228,6 +2345,7 @@ def main() -> None:
                     disk_cache_dir=args.disk_cache,
                     rank=args.rank,
                     use_jev=True,
+                    calibrate=bool(getattr(args, "calibrate", False)),
                     device=args.device,
                 )
         elapsed = time.perf_counter() - t0
@@ -3331,6 +3449,20 @@ def main() -> None:
             _cli_fail(f"Profiling failed: {exc}", code=1)
 
     elif args.command == "tokenizer":
+        if getattr(args, "dynamic", False) or getattr(args, "dynamic_vocab", None):
+            from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+            from lucid_machines.data.tokenizer import load_tokenizer
+
+            base_tok = load_tokenizer(args.output) if Path(args.output).is_file() else None
+            dyn = DynamicTokenizer(base_tokenizer=base_tok, _init_curated=True)
+            dyn_out = Path(args.dynamic_vocab or (Path(args.output).with_name("dynamic_tokenizer.json")))
+            dyn.save_rules(dyn_out)
+            render_notice(
+                f"Saved DynamicTokenizer rule table -> {dyn_out} ({len(dyn.ngram_to_id)} n-grams, vocab={dyn.vocab_size})",
+                level="success",
+            )
+            return
+
         from scripts.tokenizer import main as tok_main
 
         tok_main(

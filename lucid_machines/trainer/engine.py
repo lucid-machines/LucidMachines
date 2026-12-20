@@ -12,7 +12,6 @@ import torch.nn.functional as F
 
 from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden, fast_cross_entropy
 from lucid_machines.model import MoE_FFN
-from lucid_machines.runtime.cuda_graph import CUDAGraphEngine
 from lucid_machines.runtime.resource_manager import LiveVRAMMonitor
 from lucid_machines.trainer.evaluation import forward_causal_lm
 
@@ -27,7 +26,7 @@ class TrainingEngine:
         )
         self.depth_usage_ema = self.target_depth_dist.clone()
         self.vram_monitor = LiveVRAMMonitor(trainer.device)
-        self.cuda_graph = CUDAGraphEngine(trainer.device) if trainer.config.get("cuda_graph", False) else None
+        self.cuda_graph = None
         self.sync_streaming_engine()
 
     def sync_streaming_engine(self) -> None:

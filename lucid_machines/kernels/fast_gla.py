@@ -18,12 +18,12 @@ import torch
 
 from lucid_machines.kernels.dispatcher import is_triton_available, is_turbo_mode_enabled
 
-try:
+if is_triton_available():
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
-except Exception:
+else:
     HAS_TRITON = False
     triton = None
     tl = None
@@ -724,6 +724,7 @@ def fast_chunk_gla(
         not needs_grad
         and q.is_cuda
         and _triton_chunk_gla_tc_fwd is not None
+        and is_triton_available()
         and is_turbo_mode_enabled()
         and HD == 64
         and T >= 128
@@ -926,6 +927,7 @@ def fast_chunk_gated_deltanet(
         not needs_grad
         and q.is_cuda
         and _triton_gated_deltanet_fwd is not None
+        and is_triton_available()
         and is_turbo_mode_enabled()
         and HD in (16, 32, 64, 128)
     ):

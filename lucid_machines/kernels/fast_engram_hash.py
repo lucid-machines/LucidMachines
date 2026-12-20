@@ -17,7 +17,6 @@ from .dispatcher import is_triton_available, is_turbo_mode_enabled
 # Signed int64 two's-complement equivalents of SplitMix64 constants:
 # 0xBF58476D1CE4E5B9, 0x94D049BB133111EB, 0x9E3779B97F4A7C15
 _MIX_C1: int = -0x40A7B892E31B1A47
-_MIX_C2: int = -0x6B2FB644EC4EE4AF
 _GOLDEN: int = -0x61C8864680B583EB
 _MASK34: int = 0x3FFFFFFFF
 _MASK37: int = 0x1FFFFFFFFF
@@ -33,7 +32,6 @@ if is_triton_available():
     import triton.language as tl
 
     _MIX_C1_TL = tl.constexpr(_MIX_C1)
-    _MIX_C2_TL = tl.constexpr(_MIX_C2)
     _GOLDEN_TL = tl.constexpr(_GOLDEN)
     _MASK34_TL = tl.constexpr(_MASK34)
     _MASK37_TL = tl.constexpr(_MASK37)

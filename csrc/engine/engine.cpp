@@ -143,7 +143,9 @@ struct CudaRuntimeTable {
         GraphExecDestroy = (pfn_cudaGraphExecDestroy)GetProcAddress(hMod, "cudaGraphExecDestroy");
         GraphDestroy = (pfn_cudaGraphDestroy)GetProcAddress(hMod, "cudaGraphDestroy");
 #else
-        void* hMod = dlopen("libcudart.so", RTLD_LAZY | RTLD_GLOBAL);
+        void* hMod = dlopen("libcudart.so.13", RTLD_LAZY | RTLD_GLOBAL);
+        if (!hMod) hMod = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_GLOBAL);
+        if (!hMod) hMod = dlopen("libcudart.so", RTLD_LAZY | RTLD_GLOBAL);
         if (!hMod) return;
         SetDevice = (pfn_cudaSetDevice)dlsym(hMod, "cudaSetDevice");
         Malloc = (pfn_cudaMalloc)dlsym(hMod, "cudaMalloc");

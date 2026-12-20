@@ -223,9 +223,6 @@ class TieredMoEExpertPager:
         dev_state = self._copy_to_device(cold_state, async_stream=False)
         with self._lock:
             self.cold_hits += 1
-            if self.max_ram_experts > 0 and key not in self._warm:
-                # Keep a warm copy only on eviction; insert directly into Hot now
-                pass
             self._insert_hot_locked(key, dev_state)
         return dev_state
 
@@ -255,7 +252,9 @@ class TieredMoEExpertPager:
                     ev = torch.cuda.Event()
                     ev.record(self._transfer_stream)
                     self._inflight_gpu[key] = (dev_state, ev)
-                self.prefetches_queued += 1
+                    self.prefetches_queued += 1
+                elif self.max_ram_experts > 0:
+                    self.prefetches_queued += 1
 
     def get_telemetry(self) -> dict[str, int | float]:
         """Return tier hit/eviction counters and hit ratios."""

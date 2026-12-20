@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import torch
 
-try:
+from .dispatcher import is_triton_available, is_turbo_mode_enabled
+
+if is_triton_available():
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
-except Exception:
+else:
     HAS_TRITON = False
     triton = None
     tl = None
@@ -51,6 +53,8 @@ def bf16_stochastic_round_update_(
         return
     if (
         HAS_TRITON
+        and is_turbo_mode_enabled()
+        and is_triton_available()
         and param.is_cuda
         and param.dtype == torch.bfloat16
         and param.is_contiguous()

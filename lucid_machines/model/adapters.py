@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from lucid_machines.kernels import FastRMSNorm
+from lucid_machines.kernels.fast_rmsnorm import FastRMSNorm
 from lucid_machines.model.jev import (
     ContinuousLatentExitRouter,
     JEVExitRouter,
@@ -110,6 +110,7 @@ class EarlyExitManager:
         self.limbic_head = limbic_head
         self.layer_list = layer_list
         self.intermediate_activations: Dict[int, torch.Tensor] = {}
+        self._hook_handles: List[Any] = []
 
     def capture_hook(self, layer_idx: int):
         def hook(module, input, output):
@@ -117,6 +118,16 @@ class EarlyExitManager:
             self.intermediate_activations[layer_idx] = act
 
         return hook
+
+    def remove_hooks(self) -> None:
+        """Detach all registered forward hooks and clear cached activations."""
+        for h in self._hook_handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._hook_handles.clear()
+        self.intermediate_activations.clear()
 
 
 def attach_early_exits(
@@ -169,12 +180,14 @@ def attach_early_exits(
 
     num_layers = len(layer_list)
 
-    # 2. Resolve final lm_head
+    # 2. Resolve final lm_head (supports nn.Linear, NVFP4Linear, GGMLQuantLinear, FP8Linear)
     base_head = None
     for head_attr in ("final_head", "lm_head", "embed_out", "output"):
-        if hasattr(model, head_attr) and isinstance(getattr(model, head_attr), nn.Linear):
-            base_head = getattr(model, head_attr)
-            break
+        if hasattr(model, head_attr):
+            cand = getattr(model, head_attr)
+            if isinstance(cand, nn.Linear) or type(cand).__name__ in ("NVFP4Linear", "GGMLQuantLinear", "FP8Linear"):
+                base_head = cand
+                break
 
     if base_head is None:
         raise ValueError("Could not locate final linear head (e.g. 'lm_head' or 'final_head') on model.")
@@ -194,16 +207,20 @@ def attach_early_exits(
     reflex_head = WeightTiedExitProjection(hidden_dim, base_head=base_head, rank=rank)
     limbic_head = WeightTiedExitProjection(hidden_dim, base_head=base_head, rank=rank)
 
-    # Move heads to same device and dtype as base model
-    p_first = next(model.parameters())
-    reflex_head.to(device=p_first.device, dtype=p_first.dtype)
-    limbic_head.to(device=p_first.device, dtype=p_first.dtype)
+    # Move heads to same device and floating dtype as base model (safe on meta/quantized models)
+    p_first = next((p for p in model.parameters() if p.is_floating_point() and p.device.type != "meta"), None)
+    if p_first is not None:
+        reflex_head.to(device=p_first.device, dtype=p_first.dtype)
+        limbic_head.to(device=p_first.device, dtype=p_first.dtype)
 
     model.reflex_head = reflex_head
     model.limbic_head = limbic_head
     model.reflex_layer_idx = r_idx
     model.limbic_layer_idx = l_idx
 
+    old_mgr = getattr(model, "_exit_manager", None)
+    if old_mgr is not None and hasattr(old_mgr, "remove_hooks"):
+        old_mgr.remove_hooks()
     mgr = EarlyExitManager(model, r_idx, l_idx, reflex_head, limbic_head, layer_list)
     model._exit_manager = mgr
 
@@ -213,10 +230,11 @@ def attach_early_exits(
         reflex_router = JEVExitRouter(hidden_dim, threshold=jev_threshold, predictor=reflex_pred)
         limbic_router = JEVExitRouter(hidden_dim, threshold=jev_threshold * 0.85, predictor=limbic_pred)
 
-        reflex_pred.to(device=p_first.device, dtype=p_first.dtype)
-        limbic_pred.to(device=p_first.device, dtype=p_first.dtype)
-        reflex_router.to(device=p_first.device, dtype=p_first.dtype)
-        limbic_router.to(device=p_first.device, dtype=p_first.dtype)
+        if p_first is not None:
+            reflex_pred.to(device=p_first.device, dtype=p_first.dtype)
+            limbic_pred.to(device=p_first.device, dtype=p_first.dtype)
+            reflex_router.to(device=p_first.device, dtype=p_first.dtype)
+            limbic_router.to(device=p_first.device, dtype=p_first.dtype)
 
         model.reflex_jev_predictor = reflex_pred
         model.limbic_jev_predictor = limbic_pred
@@ -224,9 +242,9 @@ def attach_early_exits(
         model.limbic_jev_router = limbic_router
         model.use_jev = True
 
-    # Register forward hooks on intermediate layers to capture activations
-    layer_list[r_idx].register_forward_hook(mgr.capture_hook(r_idx))
-    layer_list[l_idx].register_forward_hook(mgr.capture_hook(l_idx))
+    # Register forward hooks on intermediate layers and retain handles for clean removal
+    mgr._hook_handles.append(layer_list[r_idx].register_forward_hook(mgr.capture_hook(r_idx)))
+    mgr._hook_handles.append(layer_list[l_idx].register_forward_hook(mgr.capture_hook(l_idx)))
 
     # Attach dynamic adaptive generation helper
     def _generate_adaptive_bound(
@@ -291,7 +309,6 @@ def generate_adaptive(
             (getattr(model, "use_jev", False) or hasattr(model, "reflex_jev_router")) if use_jev is None else use_jev
         )
         mgr = getattr(model, "_exit_manager", None)
-        has_intermediate = mgr and r_idx in mgr.intermediate_activations and l_idx in mgr.intermediate_activations
 
         # If native TriuneTransformer with force_depth support
         if hasattr(model, "forward_all_exits"):
@@ -320,28 +337,34 @@ def generate_adaptive(
             else:
                 selected_logits = c_logits
                 exit_counts["cortex"] += 1
-        elif use_jev_active and hasattr(model, "reflex_jev_router") and has_intermediate:
+        elif use_jev_active and hasattr(model, "reflex_jev_router"):
             out = model(curr_ids)
             c_logits = out.logits[:, -1, :] if hasattr(out, "logits") else out[:, -1, :]
-            r_act = mgr.intermediate_activations[r_idx][:, -1, :]
-            exit_r, _ = model.reflex_jev_router.evaluate_latent_exit(r_act, threshold=confidence_threshold)
-            should_r = exit_r.item() if isinstance(exit_r, torch.Tensor) else bool(exit_r)
-            if should_r:
-                selected_logits = model.reflex_head(r_act)
-                exit_counts["reflex"] += 1
-            else:
-                l_act = mgr.intermediate_activations[l_idx][:, -1, :]
-                exit_l, _ = model.limbic_jev_router.evaluate_latent_exit(l_act, threshold=confidence_threshold * 0.85)
-                should_l = exit_l.item() if isinstance(exit_l, torch.Tensor) else bool(exit_l)
-                if should_l:
-                    selected_logits = model.limbic_head(l_act)
-                    exit_counts["limbic"] += 1
+            has_intermediate = bool(mgr and r_idx in mgr.intermediate_activations and l_idx in mgr.intermediate_activations)
+            if has_intermediate:
+                r_act = mgr.intermediate_activations[r_idx][:, -1, :]
+                exit_r, _ = model.reflex_jev_router.evaluate_latent_exit(r_act, threshold=confidence_threshold)
+                should_r = exit_r.item() if isinstance(exit_r, torch.Tensor) else bool(exit_r)
+                if should_r:
+                    selected_logits = model.reflex_head(r_act)
+                    exit_counts["reflex"] += 1
                 else:
-                    selected_logits = c_logits
-                    exit_counts["cortex"] += 1
+                    l_act = mgr.intermediate_activations[l_idx][:, -1, :]
+                    exit_l, _ = model.limbic_jev_router.evaluate_latent_exit(l_act, threshold=confidence_threshold * 0.85)
+                    should_l = exit_l.item() if isinstance(exit_l, torch.Tensor) else bool(exit_l)
+                    if should_l:
+                        selected_logits = model.limbic_head(l_act)
+                        exit_counts["limbic"] += 1
+                    else:
+                        selected_logits = c_logits
+                        exit_counts["cortex"] += 1
+            else:
+                selected_logits = c_logits
+                exit_counts["cortex"] += 1
         else:
             out = model(curr_ids)
             c_logits = out.logits[:, -1, :] if hasattr(out, "logits") else out[:, -1, :]
+            has_intermediate = bool(mgr and r_idx in mgr.intermediate_activations and l_idx in mgr.intermediate_activations)
             if has_intermediate:
                 r_act = mgr.intermediate_activations[r_idx][:, -1, :]
                 l_act = mgr.intermediate_activations[l_idx][:, -1, :]

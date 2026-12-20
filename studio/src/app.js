@@ -5381,6 +5381,8 @@
       setRepPenalty,
       inspectLogprobs,
       setInspectLogprobs,
+      chatSpeculative,
+      setChatSpeculative,
       systemPrompt,
       setSystemPrompt,
       maxTokens,
@@ -5712,6 +5714,18 @@
               onChange: ev => setInspectLogprobs(ev.target.checked)
             }),
             e('span', { className: 'chat-param-label' }, 'Logprobs')
+          ),
+          e('label', {
+            className: 'chat-param-control',
+            style: { cursor: 'pointer' },
+            title: 'Enable opt-in self-speculative Reflex->Cortex draft decoding for Triune models'
+          },
+            e('input', {
+              type: 'checkbox',
+              checked: Boolean(chatSpeculative),
+              onChange: ev => setChatSpeculative(ev.target.checked)
+            }),
+            e('span', { className: 'chat-param-label' }, 'Speculative')
           ),
           e('div', { className: 'chat-param-control', title: 'Sampling Temperature (0.00 - 2.00)' },
             e('span', { className: 'chat-param-label' }, 'Temp:'),
@@ -6300,6 +6314,7 @@
     const [topK, setTopK] = useState(50);
     const [repPenalty, setRepPenalty] = useState(1.2);
     const [inspectLogprobs, setInspectLogprobs] = useState(false);
+    const [chatSpeculative, setChatSpeculative] = useState(false);
     const [maxTokens, setMaxTokens] = useState(256);
     const [gpuTelemetry, setGpuTelemetry] = useState(null);
     const [mindTelemetry, setMindTelemetry] = useState(null);
@@ -7403,6 +7418,11 @@
     const [upgradeReflexRatio, setUpgradeReflexRatio] = useState(0.25);
     const [upgradeLimbicExperts, setUpgradeLimbicExperts] = useState(8);
     const [upgradeCortexGla, setUpgradeCortexGla] = useState(true);
+    const [upgradeQuantize, setUpgradeQuantize] = useState('');
+    const [upgradeDiskStream, setUpgradeDiskStream] = useState(false);
+    const [upgradeCalibrate, setUpgradeCalibrate] = useState(false);
+    const [isDistillingModel, setIsDistillingModel] = useState(false);
+    const [isCalibratingExits, setIsCalibratingExits] = useState(false);
     const [upgradeResult, setUpgradeResult] = useState(null);
     const [isUpgradingModel, setIsUpgradingModel] = useState(false);
     const [selectedInspectorLayer, setSelectedInspectorLayer] = useState(null);
@@ -7636,7 +7656,12 @@
       batch_size: 4,
       max_steps: 0,
       dataset: 'data/fineweb_sample.jsonl',
-      quantization: '4-bit NF4',
+      quantization: '4-bit NVFP4',
+      seq_len: 512,
+      grad_accum_steps: 1,
+      nvfp4: true,
+      disk_stream: false,
+      stream_layers: false,
       name: 'LoRA-Adapter-1'
     });
     const [fineTuningStatus, setFineTuningStatus] = useState(null);
@@ -7922,8 +7947,9 @@
             apply_as_active: applyAsActive,
             transfer_weights: transferWeights,
             transfer_mode: transferMode,
-            quantize: opts.quantize || null,
-            disk_stream: Boolean(opts.diskStream),
+            quantize: (opts.quantize !== undefined ? opts.quantize : (upgradeQuantize || null)),
+            disk_stream: Boolean(opts.diskStream !== undefined ? opts.diskStream : upgradeDiskStream),
+            calibrate: Boolean(opts.calibrate !== undefined ? opts.calibrate : upgradeCalibrate),
             use_jev: true
           })
         });
@@ -7983,20 +8009,68 @@
       }
     };
 
+    const handleDistillModel = async () => {
+      setIsDistillingModel(true);
+      showToast('Running on-device KL teacher-student distillation...');
+      try {
+        const res = await apiFetch('/v1/models/distill', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ steps: 3, lr: 1e-4, temperature: 2.0, max_length: 128 })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.status === 'success') {
+          showToast(data.message || `Distillation completed (${data.steps || 3} steps).`);
+        } else {
+          showToast(data.message || data.detail || 'Distillation failed');
+        }
+      } catch (err) {
+        showToast(`Distillation error: ${err.message}`);
+      } finally {
+        setIsDistillingModel(false);
+      }
+    };
+
+    const handleCalibrateExits = async () => {
+      setIsCalibratingExits(true);
+      showToast('Calibrating transmuted Reflex/Limbic early-exit thresholds...');
+      try {
+        const res = await apiFetch('/v1/models/calibrate_exits', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({})
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && (data.status === 'success' || data.calibrated)) {
+          showToast(data.message || 'Early-exit thresholds calibrated.');
+        } else {
+          showToast(data.message || data.detail || 'Exit calibration failed');
+        }
+      } catch (err) {
+        showToast(`Calibration error: ${err.message}`);
+      } finally {
+        setIsCalibratingExits(false);
+      }
+    };
+
     const handleLoadSavedModel = async (modelTarget, opts = {}) => {
       if (!modelTarget) return;
       setIsLoadingSavedModel(true);
-      const modeLabel = opts.diskStream ? 'NVFP4 Disk-Stream' : (opts.nvfp4 ? 'NVFP4' : 'Standard');
+      const modeLabel = opts.diskStream
+        ? 'NVFP4 Disk-Stream'
+        : (opts.quantize === 'ggml' ? 'GGML Direct' : (opts.nvfp4 ? 'NVFP4' : 'Standard'));
       showToast(`Loading ${modelTarget} (${modeLabel})...`);
       try {
+        const payload = {
+          checkpoint_path: modelTarget,
+          nvfp4: Boolean(opts.nvfp4),
+          disk_stream: Boolean(opts.diskStream),
+        };
+        if (opts.quantize) payload.quantize = opts.quantize;
         const res = await apiFetch('/v1/models/load', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            checkpoint_path: modelTarget,
-            nvfp4: Boolean(opts.nvfp4),
-            disk_stream: Boolean(opts.diskStream),
-          })
+          body: JSON.stringify(payload)
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.status === 'success') {
@@ -12975,6 +13049,7 @@
             repetition_penalty: repPenalty,
             logprobs: Boolean(inspectLogprobs),
             top_logprobs: 5,
+            speculative: Boolean(chatSpeculative),
             max_tokens: maxTokens,
             route: route,
             session_id: activeSessionId,
@@ -13481,7 +13556,12 @@
             batch_size: parseInt(loraConfig.batch_size) || 4,
             max_steps: parseInt(loraConfig.max_steps) || null,
             lr: parseFloat(loraConfig.lr) || 2e-4,
-            quantization: loraConfig.quantization || '4-bit NF4',
+            quantization: loraConfig.quantization || '4-bit NVFP4',
+            seq_len: parseInt(loraConfig.seq_len) || null,
+            grad_accum_steps: parseInt(loraConfig.grad_accum_steps) || 1,
+            nvfp4: Boolean(loraConfig.nvfp4 || String(loraConfig.quantization || '').toLowerCase().includes('nvfp4')),
+            disk_stream: Boolean(loraConfig.disk_stream),
+            stream_layers: Boolean(loraConfig.stream_layers),
             adapter_name: loraConfig.name || `LoRA-r${loraConfig.rank}`
           })
         });
@@ -15469,6 +15549,8 @@
                       setRepPenalty,
                       inspectLogprobs,
                       setInspectLogprobs,
+                      chatSpeculative,
+                      setChatSpeculative,
                       systemPrompt,
                       setSystemPrompt,
                       maxTokens,
@@ -18322,7 +18404,8 @@
                 ),
                 e('div', { className: 'field-group' },
                   e('label', null, 'Quantization Precision:'),
-                  e('select', { value: loraConfig.quantization, onChange: ev => setLoraConfig({ ...loraConfig, quantization: ev.target.value }) },
+                  e('select', { value: loraConfig.quantization, onChange: ev => setLoraConfig({ ...loraConfig, quantization: ev.target.value, nvfp4: ev.target.value.toLowerCase().includes('nvfp4') }) },
+                    e('option', { value: '4-bit NVFP4' }, '4-bit NVFP4 (Polysom Blackwell / Low VRAM)'),
                     e('option', { value: '4-bit NF4' }, '4-bit NF4 (QLoRA - Ultra Low VRAM)'),
                     e('option', { value: 'FP8 E4M3' }, 'FP8 E4M3 (Ada / Blackwell Tensor Cores)'),
                     e('option', { value: '8-bit' }, '8-bit Int8 Quantization'),
@@ -18353,6 +18436,28 @@
                 e('div', { className: 'field-group' },
                   e('label', null, 'Max Steps (0 for all batches):'),
                   e('input', { type: 'number', min: 0, placeholder: '0 = full epoch', value: loraConfig.max_steps || 0, onChange: ev => setLoraConfig({ ...loraConfig, max_steps: parseInt(ev.target.value) || 0 }) })
+                ),
+                e('div', { className: 'field-group' },
+                  e('label', null, 'Sequence Length (seq_len):'),
+                  e('input', { type: 'number', min: 64, max: 32768, step: 64, value: loraConfig.seq_len || 512, onChange: ev => setLoraConfig({ ...loraConfig, seq_len: parseInt(ev.target.value) || 512 }) })
+                ),
+                e('div', { className: 'field-group' },
+                  e('label', null, 'Grad Accum Steps:'),
+                  e('input', { type: 'number', min: 1, max: 64, value: loraConfig.grad_accum_steps || 1, onChange: ev => setLoraConfig({ ...loraConfig, grad_accum_steps: parseInt(ev.target.value) || 1 }) })
+                ),
+                e('div', { className: 'field-group', style: { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center', paddingTop: '18px' } },
+                  e('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px' } },
+                    e('input', { type: 'checkbox', checked: Boolean(loraConfig.nvfp4), onChange: ev => setLoraConfig({ ...loraConfig, nvfp4: ev.target.checked }) }),
+                    'NVFP4 Base'
+                  ),
+                  e('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px' } },
+                    e('input', { type: 'checkbox', checked: Boolean(loraConfig.stream_layers), onChange: ev => setLoraConfig({ ...loraConfig, stream_layers: ev.target.checked }) }),
+                    'Layer Stream'
+                  ),
+                  e('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontSize: '12px' } },
+                    e('input', { type: 'checkbox', checked: Boolean(loraConfig.disk_stream), onChange: ev => setLoraConfig({ ...loraConfig, disk_stream: ev.target.checked }) }),
+                    'Disk Stream'
+                  )
                 )
               ),
               e('div', { style: { display: 'flex', gap: '10px', marginTop: '14px', flexWrap: 'wrap' } },
@@ -18935,6 +19040,24 @@
                           const isHfOrCustom = !selectedSavedObj || ['hf_local', 'hf_cache', 'vllm', 'hermes'].includes(selectedSavedObj.kind) || ['huggingface', 'vllm', 'hermes'].includes(selectedSavedObj.source);
                           if (isGgufOrOllama) {
                             return [
+                              e('button', {
+                                key: 'load-ggml-direct',
+                                type: 'button',
+                                className: 'btn-sec',
+                                style: { padding: '4px 10px', fontSize: '11px', color: 'var(--primary)', fontWeight: 700 },
+                                disabled: isLoadingSavedModel,
+                                title: 'Load GGUF directly into Polysom Triton-GGML engine (zero Ollama dependency)',
+                                onClick: () => handleLoadSavedModel(targetId, { quantize: 'ggml' })
+                              }, 'Load Direct (GGML)'),
+                              e('button', {
+                                key: 'load-gguf-nvfp4',
+                                type: 'button',
+                                className: 'btn-sec',
+                                style: { padding: '4px 10px', fontSize: '11px', color: 'var(--accent-violet, #8b5cf6)', fontWeight: 700 },
+                                disabled: isLoadingSavedModel,
+                                title: 'Quantize & load GGUF directly into Polysom NVFP4 kernels',
+                                onClick: () => handleLoadSavedModel(targetId, { nvfp4: true, quantize: 'nvfp4' })
+                              }, 'Load in NVFP4'),
                               selectedSavedObj && selectedSavedObj.ollama_running && e('button', {
                                 key: 'run-ollama-live',
                                 type: 'button',
@@ -18947,9 +19070,7 @@
                               e('span', {
                                 key: 'gguf-note',
                                 style: { fontSize: '11px', color: 'var(--text-muted)', fontStyle: 'italic', alignSelf: 'center' }
-                              }, selectedSavedObj && selectedSavedObj.ollama_running
-                                ? 'Live in Ollama OR click Transfer Weights & Run to load real weights directly into Triune PyTorch & chat.'
-                                : 'Local GGUF archive detected — click Transfer Weights & Run to load real weights directly into Triune & open Chat.')
+                              }, 'Direct GGML/NVFP4 runs locally in Polysom; Transfer Weights & Run attaches 3-tier early exits.')
                             ];
                           }
                           return [
@@ -19011,6 +19132,19 @@
                       )
                     ),
                     e('div', { className: 'transmutation-form-field' },
+                      e('label', { className: 'transmutation-label' }, 'Quantization'),
+                      e('select', {
+                        value: upgradeQuantize,
+                        onChange: ev => setUpgradeQuantize(ev.target.value),
+                        className: 'transmutation-select'
+                      },
+                        e('option', { value: '' }, 'Auto / Native'),
+                        e('option', { value: 'nvfp4' }, '4-bit NVFP4'),
+                        e('option', { value: 'ggml' }, 'GGML Q4/Q5/Q6/Q8'),
+                        e('option', { value: 'fp8' }, 'FP8 E4M3')
+                      )
+                    ),
+                    e('div', { className: 'transmutation-form-field' },
                       e('label', { className: 'transmutation-label' }, 'Cortex Linear Attn (GLA)'),
                       e('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', height: '34px', fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-main)' } },
                         e('input', {
@@ -19019,6 +19153,24 @@
                           onChange: ev => setUpgradeCortexGla(ev.target.checked)
                         }),
                         'Enable O(S) GLA'
+                      )
+                    ),
+                    e('div', { className: 'transmutation-form-field', style: { display: 'flex', gap: '12px', alignItems: 'center', paddingTop: '18px' } },
+                      e('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontFamily: 'var(--font-mono)', fontSize: '11.5px', color: 'var(--text-main)' } },
+                        e('input', {
+                          type: 'checkbox',
+                          checked: upgradeDiskStream,
+                          onChange: ev => setUpgradeDiskStream(ev.target.checked)
+                        }),
+                        'Disk-Stream'
+                      ),
+                      e('label', { style: { display: 'flex', alignItems: 'center', gap: '6px', cursor: 'pointer', fontFamily: 'var(--font-mono)', fontSize: '11.5px', color: 'var(--text-main)' } },
+                        e('input', {
+                          type: 'checkbox',
+                          checked: upgradeCalibrate,
+                          onChange: ev => setUpgradeCalibrate(ev.target.checked)
+                        }),
+                        'Calibrate Exits'
                       )
                     ),
                     e('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
@@ -19053,7 +19205,23 @@
                       }, [
                         renderIcon('bolt', 13, { marginRight: '4px' }),
                         isUpgradingModel ? 'Transferring Weights…' : 'Transfer Weights & Run'
-                      ])
+                      ]),
+                      upgradeResult && upgradeResult.activated && e('button', {
+                        type: 'button',
+                        className: 'btn-sec',
+                        style: { padding: '6px 10px', fontSize: '11.5px', fontWeight: 600 },
+                        onClick: handleCalibrateExits,
+                        disabled: isCalibratingExits || isUpgradingModel,
+                        title: 'Calibrate Reflex/Limbic early-exit thresholds on the active model'
+                      }, isCalibratingExits ? 'Calibrating…' : 'Calibrate Exits'),
+                      upgradeResult && upgradeResult.activated && upgradeTransferMode === 'native_distill' && e('button', {
+                        type: 'button',
+                        className: 'btn-sec',
+                        style: { padding: '6px 10px', fontSize: '11.5px', fontWeight: 600, color: 'var(--accent-sage)' },
+                        onClick: handleDistillModel,
+                        disabled: isDistillingModel || isUpgradingModel,
+                        title: 'Run on-device KL teacher-student distillation on the active surgical model'
+                      }, isDistillingModel ? 'Distilling…' : 'Distill Active')
                     )
                   )
                 );

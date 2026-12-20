@@ -113,13 +113,19 @@ def get_kernel_telemetry() -> Dict[str, Any]:
 
     kernels = {
         "fast_cross_entropy": ("Chunked Linear + Cross Entropy", "Chunked autograd implementation"),
-        "fast_swiglu": ("Analytical SwiGLU / GeLU", "Analytical autograd implementation"),
-        "fast_rmsnorm": ("Fused RMSNorm", "Triton / vectorized implementation"),
-        "fast_rope": ("RoPE", "Triton / in-place implementation"),
-        "fast_muon": ("Newton-Schulz Muon", "In-place polar decomposition"),
-        "fast_gla": ("Chunked Gated Linear Attention", "Chunkwise linear attention"),
+        "fast_swiglu": ("Analytical SwiGLU / GeLU", "Analytical autograd / Triton fused"),
+        "fast_rmsnorm": ("Fused RMSNorm", "F.rms_norm / Triton fallback"),
+        "fast_rope": ("GQA RoPE", "Triton fused MHA/GQA / PyTorch fallback"),
+        "fast_muon": ("Newton-Schulz / Polar Express Muon", "In-place polar decomposition"),
+        "fast_gla": ("Chunked Gated Linear Attention", "Triton scan / chunkwise linear attention"),
         "fast_lora": ("Dual-Rank LoRA GEMM", "Analytical low-rank autograd"),
         "fast_engram_hash": ("Fused N-Gram Hash Engram Index & Lookup", "Triton atomic_cas/atomic_add / vectorized fallback"),
+        "fast_nvfp4": ("NVFP4 W4A16 GEMV/GEMM + Fused Bwd", "Triton E2M1 + in-register FWHT-16"),
+        "fast_ggml": ("GGML Q4_0/Q8_0/Q4_K/Q5_K/Q6_K GEMV", "Triton packed-byte kernels + single-pass prefill"),
+        "fast_fp8": ("FP8 Scaled Linear", "Hardware torch._scaled_mm / BF16 fallback"),
+        "fast_bf16_sr": ("BF16 Stochastic Rounding Update", "Triton Philox in-place SR kernel"),
+        "fast_triangular": ("Fused Triangular AdamW Core", "Triton register-resident core update"),
+        "fused_swiglu_moe": ("Fused SwiGLU MoE Decode", "Triton packed-expert decode kernels"),
     }
 
     return {

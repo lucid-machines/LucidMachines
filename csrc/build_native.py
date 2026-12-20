@@ -150,6 +150,8 @@ def build_posix(compiler: str, target_so: Path) -> bool:
         "-shared",
         "-fPIC",
     ]
+    if platform.system() != "Darwin":
+        cmd.append("-fopenmp")
     if arch in ("x86_64", "amd64"):
         cmd.extend(["-mavx2", "-mfma"])
     cmd.extend(

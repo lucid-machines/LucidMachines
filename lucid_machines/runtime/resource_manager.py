@@ -236,9 +236,9 @@ class DynamicResourceManager:
 
             total_params = embed_params + total_layer_params + exit_head_params + depth_router_params
 
-        # Precision bytes per param
+        # Precision bytes per param (NVFP4: 0.5 B packed E2M1 + 0.125 B BF16 scale per 16 = 0.625 B/p)
         if config.get("use_fp4"):
-            bytes_per_param = 0.5
+            bytes_per_param = 0.625
         elif config.get("use_fp8"):
             bytes_per_param = 1.0
         else:

@@ -154,6 +154,7 @@ class _FP8MatmulFn(torch.autograd.Function):
             )
             try:
                 g_fp8, scale_g = _quantize_to_fp8_e5m2(g_pad)
+                # torch._scaled_mm requires row-major A and col-major B ([N, K] / [M, K] col-major).
                 grad_x_pad = torch._scaled_mm(
                     g_fp8,
                     w_fp8.t().contiguous().t(),

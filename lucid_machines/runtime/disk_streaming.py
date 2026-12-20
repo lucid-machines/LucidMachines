@@ -38,6 +38,7 @@ _EMPTY_U8 = torch.empty(0, dtype=torch.uint8)
 _EMPTY_BF16 = torch.empty(0, dtype=torch.bfloat16)
 
 _LAYER_KEY_PATTERNS = (
+    re.compile(r"^(language_model\.model\.layers)\.(\d+)\.(.+)$"),
     re.compile(r"^(model\.layers)\.(\d+)\.(.+)$"),
     re.compile(r"^(transformer\.h)\.(\d+)\.(.+)$"),
     re.compile(r"^(model\.decoder\.layers)\.(\d+)\.(.+)$"),
@@ -718,7 +719,8 @@ def load_disk_streamed_model(
     quantize_lm_head: bool = False,
     activation_checkpointing: bool = True,
     async_prefetch: bool = True,
-    pin_memory: bool = False,
+    pin_memory: bool | None = None,
+    resident_gpu_layers: int = 0,
     local_files_only: bool = False,
 ) -> tuple[nn.Module, DiskNVFP4StreamingEngine, Path]:
     """Instantiate an HF CausalLM on meta, load root weights to device, and stream NVFP4 layers from NVMe."""
@@ -815,6 +817,7 @@ def load_disk_streamed_model(
         activation_checkpointing=activation_checkpointing,
         async_prefetch=async_prefetch,
         pin_memory=pin_memory,
+        resident_gpu_layers=int(resident_gpu_layers),
     )
     engine.attach()
     return model, engine, resolved_cache

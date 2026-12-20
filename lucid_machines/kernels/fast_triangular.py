@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import torch
 
-try:
+from .dispatcher import is_triton_available
+
+if is_triton_available():
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
-except ImportError:
+else:
     HAS_TRITON = False
+    triton = None
+    tl = None
 
 
 if HAS_TRITON:

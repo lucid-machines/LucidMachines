@@ -203,6 +203,23 @@ def load_tokenizer(path: Union[str, Path]) -> Any:
     if not p.is_file():
         raise FileNotFoundError(f"Tokenizer file not found: {path}")
 
+    # Auto-detect saved DynamicTokenizer rule tables (JSON with dynamic_id_start / merges / decomp_rules)
+    if p.suffix.lower() == ".json":
+        try:
+            peek = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(peek, dict) and (
+                "dynamic_id_start" in peek or "ngram_to_id" in peek or "decomp_rules" in peek
+            ) and "model" not in peek:
+                from .dynamic_tokenizer import DynamicTokenizer
+
+                base_tok = None
+                base_path = p.with_name("triune_tokenizer.json")
+                if base_path.is_file() and base_path.resolve() != p.resolve():
+                    base_tok = load_tokenizer(base_path)
+                return DynamicTokenizer.load_rules(p, base_tokenizer=base_tok)
+        except Exception:
+            pass
+
     try:
         from tokenizers import Tokenizer
         from tokenizers.decoders import ByteLevel as ByteLevelDecoder

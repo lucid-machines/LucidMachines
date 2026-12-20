@@ -67,6 +67,8 @@ class JunkieV2Config:
     jev_loop_foresight_weight: float = 0.0
     pointer_copy_aux_weight: float = 0.0
     pointer_copy_gate_weight: float = 0.0
+    use_mtp: bool = False
+    mtp_horizons: int = 2
 
     def validate(self) -> None:
         if self.hidden_dim != self.num_heads * self.head_dim:
@@ -271,12 +273,22 @@ class JunkieV2Transformer(nn.Module):
             if bool(config.use_pointer_copy)
             else None
         )
+        from .mtp import MultiTokenPredictionHead
+
+        self.mtp_head: Optional[MultiTokenPredictionHead] = (
+            MultiTokenPredictionHead(self.hidden_dim, num_horizons=max(2, int(config.mtp_horizons)))
+            if bool(config.use_mtp)
+            else None
+        )
+        self._expert_pager = None
         self.apply(self._init_weights)
         self.token_embed.weight = self.final_head.weight
         # Re-apply identity & zero inits after apply(_init_weights)
         with torch.no_grad():
             if self.pointer_copy_head is not None:
                 self.pointer_copy_head.reset_parameters()
+            if self.mtp_head is not None:
+                self.mtp_head.reset_parameters()
             nn.init.eye_(self.ema_target.proj.weight)
             self.recurrent_gate.zero_()
             if self.engram_gate is not None:
@@ -1579,6 +1591,64 @@ class JunkieV2Transformer(nn.Module):
             inactive_per_layer = inactive_experts * per_exp
         active = total - (inactive_per_layer * len(self.loop_core))
         return int(total), int(active)
+
+    def enable_expert_paging(
+        self,
+        store_dir: str,
+        *,
+        max_gpu_experts: int = 16,
+        max_ram_experts: int = 64,
+        dtype: Optional[torch.dtype] = None,
+        export_if_missing: bool = True,
+    ):
+        """Attach a shared three-tier ``TieredMoEExpertPager`` across all MoE loop layers."""
+        from pathlib import Path
+
+        from lucid_machines.runtime.expert_pager import TieredMoEExpertPager
+
+        store_path = Path(store_dir)
+        manifest = store_path / "manifest.json"
+        if export_if_missing and not manifest.is_file():
+            expert_states: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+            for layer_idx, blk in enumerate(self.loop_core):
+                if isinstance(blk.ffn, MoE_FFN):
+                    for e_idx, exp in enumerate(blk.ffn.experts):
+                        expert_states[(layer_idx, e_idx)] = {
+                            k: v.detach().to(device="cpu").contiguous()
+                            for k, v in exp.state_dict().items()
+                        }
+            if expert_states:
+                TieredMoEExpertPager.save_expert_store(store_path, expert_states)
+
+        ref_param = next((p for p in self.parameters() if p.is_floating_point()), None)
+        dev = ref_param.device if ref_param is not None else torch.device("cpu")
+        eff_dtype = dtype if dtype is not None else (ref_param.dtype if ref_param is not None else torch.bfloat16)
+        pager = TieredMoEExpertPager(
+            store_path,
+            device=dev,
+            max_gpu_experts=int(max_gpu_experts),
+            max_ram_experts=int(max_ram_experts),
+            dtype=eff_dtype,
+        )
+        self._expert_pager = pager
+        for layer_idx, blk in enumerate(self.loop_core):
+            if isinstance(blk.ffn, MoE_FFN):
+                blk.ffn.attach_expert_pager(pager, layer_idx=layer_idx)
+        return pager
+
+    def disable_expert_paging(self) -> None:
+        """Detach ``TieredMoEExpertPager`` from all MoE loop layers and clear caches."""
+        for blk in self.loop_core:
+            if isinstance(blk.ffn, MoE_FFN):
+                blk.ffn.detach_expert_pager()
+        if self._expert_pager is not None:
+            self._expert_pager.clear()
+            self._expert_pager = None
+
+    def pager_telemetry(self) -> dict[str, int | float] | None:
+        if self._expert_pager is None:
+            return None
+        return self._expert_pager.get_telemetry()
 
 
 def adapt_state_dict_for_model(

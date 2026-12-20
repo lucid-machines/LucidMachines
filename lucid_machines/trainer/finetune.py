@@ -192,7 +192,11 @@ class LoRAConfig:
         )
 
 
-_BASE_ADAPTER_MODULES = (nn.Linear, NVFP4Linear)
+from lucid_machines.kernels.fast_ggml import GGMLQuantLinear
+from lucid_machines.model.fp4 import FP4Linear
+from lucid_machines.model.fp8 import FP8Linear
+
+_BASE_ADAPTER_MODULES = (nn.Linear, NVFP4Linear, FP4Linear, FP8Linear, GGMLQuantLinear)
 
 
 class TriuneFineTuner:

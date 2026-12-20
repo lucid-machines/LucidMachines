@@ -18,6 +18,22 @@ _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.50, 3.50, 5.00)
 
 _H16_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_NVFP4_FREE_VRAM_CACHE: dict[int, tuple[int, int]] = {}
+_NVFP4_VRAM_REFRESH_EVERY = 64
+
+
+def _nvfp4_cached_free_vram(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    entry = _NVFP4_FREE_VRAM_CACHE.get(idx)
+    if entry is not None and entry[0] < _NVFP4_VRAM_REFRESH_EVERY:
+        _NVFP4_FREE_VRAM_CACHE[idx] = (entry[0] + 1, entry[1])
+        return entry[1]
+    try:
+        free_bytes = int(torch.cuda.mem_get_info(device)[0])
+    except Exception:
+        free_bytes = 0
+    _NVFP4_FREE_VRAM_CACHE[idx] = (1, free_bytes)
+    return free_bytes
 
 
 def _get_hadamard16(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -619,25 +635,20 @@ def nvfp4_linear(
         # For large prefill GEMMs where a transient layer dequant buffer comfortably fits in VRAM,
         # Triton dequant + cuBLAS Tensor Cores runs ~2.5x faster than custom register unpacking.
         if m >= 64 and n * k >= 524288 and x.dtype in (torch.bfloat16, torch.float16):
-            try:
-                free_bytes = torch.cuda.mem_get_info(x.device)[0]
-            except Exception:
-                free_bytes = 0
-            if free_bytes > n * k * x.element_size() * 4:
+            if _nvfp4_cached_free_vram(x.device) > n * k * x.element_size() * 4:
                 x_in = fwht_16(x) if hadamard else x
                 w_deq = nvfp4_dequantize(packed_weight, scale, dtype=x.dtype)
                 return torch.nn.functional.linear(x_in, w_deq, bias.to(dtype=x.dtype) if bias is not None else None)
 
-        # Pre-rotate input once instead of repeating FWHT-16 inside every output tile
-        x_in = fwht_16(x_2d) if hadamard else x_2d
-        x_contig = x_in.contiguous()
-        p_contig = packed_weight.contiguous()
-        s_contig = scale.contiguous()
+        p_contig = packed_weight if packed_weight.is_contiguous() else packed_weight.contiguous()
+        s_contig = scale if scale.is_contiguous() else scale.contiguous()
         out_2d = torch.empty((m, n), device=x.device, dtype=x.dtype)
         has_bias = bias is not None
-        bias_arg = bias.contiguous() if has_bias else out_2d
+        bias_arg = (bias if bias.is_contiguous() else bias.contiguous()) if has_bias else out_2d
 
         if m <= 8:
+            # Fuse FWHT-16 directly in registers (zero extra cuBLAS launch / HBM round-trip!)
+            x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
             block_n = 16 if n >= 512 else 8
             half_k = 128 if (n >= 4096 and k >= 2048 and block_n == 16) else 64
             if n >= 8192 and k <= 4096:
@@ -661,12 +672,15 @@ def nvfp4_linear(
                 out_2d.stride(0),
                 out_2d.stride(1),
                 HAS_BIAS=has_bias,
-                HADAMARD=False,
+                HADAMARD=bool(hadamard),
                 BLOCK_N=block_n,
                 HALF_K=half_k,
                 num_warps=2,
             )
         else:
+            # Pre-rotate input once instead of repeating FWHT-16 inside every output tile
+            x_in = fwht_16(x_2d) if hadamard else x_2d
+            x_contig = x_in if x_in.is_contiguous() else x_in.contiguous()
             block_m = 16 if m <= 32 else 64
             block_n = 64
             grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)

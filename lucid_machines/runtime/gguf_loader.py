@@ -322,6 +322,18 @@ def _unpack_scale_min_k4_torch(scales_u8: torch.Tensor) -> tuple[torch.Tensor, t
     return sc, mn
 
 
+_SHIFT_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _get_shift_arange(n: int, device: torch.device) -> torch.Tensor:
+    key = (device, int(n))
+    t = _SHIFT_CACHE.get(key)
+    if t is None:
+        t = torch.arange(n, device=device, dtype=torch.int32)
+        _SHIFT_CACHE[key] = t
+    return t
+
+
 def _dequantize_ggml_torch_chunk(b: torch.Tensor, ggml_type: int, target_dtype: torch.dtype) -> torch.Tensor:
     """Vectorized GPU/PyTorch block dequantizer matching the NumPy CPU paths bit-for-bit."""
     nb = b.size(0)
@@ -342,7 +354,7 @@ def _dequantize_ggml_torch_chunk(b: torch.Tensor, ggml_type: int, target_dtype: 
         qb = b[:, 2:6].to(torch.int32)
         qh = qb[:, 0:1] | (qb[:, 1:2] << 8) | (qb[:, 2:3] << 16) | (qb[:, 3:4] << 24)
         qs = b[:, 6:22]
-        bits = (qh >> torch.arange(32, device=dev, dtype=torch.int32).unsqueeze(0)) & 1
+        bits = (qh >> _get_shift_arange(32, dev).unsqueeze(0)) & 1
         q_lo = (qs & 0x0F).to(torch.int32) | (bits[:, :16] << 4)
         q_hi = (qs >> 4).to(torch.int32) | (bits[:, 16:] << 4)
         out = (torch.cat([q_lo, q_hi], dim=1).float() - 16.0) * d
@@ -361,7 +373,7 @@ def _dequantize_ggml_torch_chunk(b: torch.Tensor, ggml_type: int, target_dtype: 
         sc, mn = _unpack_scale_min_k4_torch(b[:, 4:16])
         qh = b[:, 16:48]
         qs = b[:, 48:176].reshape(nb, 4, 32)
-        bits = ((qh.unsqueeze(1) >> torch.arange(8, device=dev, dtype=torch.int32).view(1, 8, 1)) & 1) << 4
+        bits = ((qh.unsqueeze(1) >> _get_shift_arange(8, dev).view(1, 8, 1)) & 1) << 4
         q_pairs = torch.stack([qs & 0x0F, qs >> 4], dim=2).reshape(nb, 8, 32).to(torch.int32) | bits
         out = q_pairs.float() * (dm[:, 0:1] * sc).unsqueeze(-1) - (dm[:, 1:2] * mn).unsqueeze(-1)
     elif ggml_type == _GGML_Q6_K:
@@ -708,7 +720,41 @@ def _layer_gguf_to_hf_map(
         f"blk.{i}.ffn_gate.weight": (f"model.layers.{i}.mlp.gate_proj.weight", False, None),
         f"blk.{i}.ffn_up.weight": (f"model.layers.{i}.mlp.up_proj.weight", False, None),
         f"blk.{i}.ffn_down.weight": (f"model.layers.{i}.mlp.down_proj.weight", False, None),
+        f"blk.{i}.ffn_gate_inp.weight": (f"model.layers.{i}.mlp.gate.weight", False, None),
     }
+
+
+def _assign_qwen3moe_layer_experts(
+    f,
+    data_start: int,
+    tensors_idx: dict[str, dict[str, Any]],
+    layer_idx: int,
+    assign_fn,
+    target_dtype: torch.dtype,
+    *,
+    mm: mmap.mmap | None = None,
+    compute_device: torch.device | None = None,
+) -> int:
+    """Unpack GGUF 3D ``blk.{i}.ffn_{gate,up,down}_exps.weight`` into HF expert linears."""
+    assigned = 0
+    for g_suffix, hf_proj in (
+        ("ffn_gate_exps.weight", "gate_proj"),
+        ("ffn_up_exps.weight", "up_proj"),
+        ("ffn_down_exps.weight", "down_proj"),
+    ):
+        g_key = f"blk.{layer_idx}.{g_suffix}"
+        info = tensors_idx.get(g_key)
+        if info is None or len(info.get("dims", ())) != 3:
+            continue
+        t3d = _read_gguf_tensor(
+            f, data_start, info, target_dtype, mm=mm, compute_device=compute_device, return_on_device=False
+        )
+        # dequantize_ggml_tensor reverses GGUF dims [in, out, n_exp] -> [n_exp, out, in]
+        for e_idx in range(t3d.size(0)):
+            assign_fn(f"model.layers.{layer_idx}.mlp.experts.{e_idx}.{hf_proj}.weight", t3d[e_idx].contiguous())
+            assigned += 1
+        del t3d
+    return assigned
 
 
 def _reinit_hf_nonpersistent_buffers(model: nn.Module, hidden_size: int, device: torch.device) -> None:
@@ -895,16 +941,18 @@ def load_gguf_hf_model(
     data_start = directory["data_start"]
 
     arch = str(meta.get("general.architecture") or "llama").strip().lower()
-    if arch.startswith("qwen3") or arch == "qwen3":
+    if arch == "qwen3moe":
+        arch_cls_name = "qwen3moe"
+    elif arch.startswith("qwen3") or arch == "qwen3":
         arch_cls_name = "qwen3"
     else:
         arch_cls_name = arch
 
-    supported_arches = {"gemma", "gemma2", "gemma3", "llama", "mistral", "qwen2", "qwen3"}
+    supported_arches = {"gemma", "gemma2", "gemma3", "llama", "mistral", "qwen2", "qwen3", "qwen3moe"}
     if arch_cls_name not in supported_arches:
         raise ValueError(
             f"GGUF architecture '{arch}' is not supported for direct PyTorch weight transfer. "
-            "Supported architectures: Gemma 2/3, Llama, Mistral, and Qwen 2/3."
+            "Supported architectures: Gemma 2/3, Llama, Mistral, and Qwen 2/3/3-MoE."
         )
 
     n_layers = int(meta.get(f"{arch}.block_count") or meta.get("llama.block_count"))
@@ -986,6 +1034,29 @@ def load_gguf_hf_model(
             tie_word_embeddings=not has_output_head,
         )
         model_cls = Gemma2ForCausalLM
+    elif arch_cls_name == "qwen3moe":
+        from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+        n_experts = int(meta.get("qwen3moe.expert_count") or 128)
+        n_active = int(meta.get("qwen3moe.expert_used_count") or 8)
+        moe_inter = int(meta.get("qwen3moe.expert_feed_forward_length") or inter_size)
+        cfg = Qwen3MoeConfig(
+            vocab_size=vocab_size,
+            hidden_size=hidden_size,
+            intermediate_size=inter_size,
+            moe_intermediate_size=moe_inter,
+            num_hidden_layers=n_layers,
+            num_attention_heads=n_heads,
+            num_key_value_heads=n_kv_heads,
+            head_dim=head_dim,
+            num_experts=n_experts,
+            num_experts_per_tok=n_active,
+            max_position_embeddings=max_pos,
+            rms_norm_eps=rms_eps,
+            rope_theta=rope_theta,
+            tie_word_embeddings=not has_output_head,
+        )
+        model_cls = Qwen3MoeForCausalLM
     elif arch_cls_name in ("qwen2", "qwen3"):
         if arch_cls_name == "qwen3":
             try:
@@ -1089,7 +1160,7 @@ def load_gguf_hf_model(
         from lucid_machines.kernels.fast_ggml import GGML_TRITON_BLOCK_META, is_ggml_triton_supported
 
         _supported_hits = 0
-        _all_supported = True
+        _total_linear_hits = 0
         for i in range(n_layers):
             for g_key, (_hf_key, _sub_one, _unperm_h) in _layer_gguf_to_hf_map(
                 i,
@@ -1104,17 +1175,14 @@ def load_gguf_hf_model(
                 t_info = tensors_idx.get(g_key)
                 if t_info is None:
                     continue
+                _total_linear_hits += 1
                 g_type = int(t_info["ggml_type"])
                 dims = t_info["dims"]
                 if len(dims) == 2 and is_ggml_triton_supported(g_type):
                     blk_e, _ = GGML_TRITON_BLOCK_META[g_type]
                     if int(dims[0]) % blk_e == 0:
                         _supported_hits += 1
-                    else:
-                        _all_supported = False
-                else:
-                    _all_supported = False
-        if _supported_hits > 0 and _all_supported:
+        if _total_linear_hits > 0 and (_supported_hits / _total_linear_hits) >= 0.5:
             use_ggml = True
         else:
             use_nvfp4 = True
@@ -1567,6 +1635,17 @@ def load_gguf_hf_model(
                             if unperm_h is not None:
                                 t = _unpermute_llama_qk(t, unperm_h)
                             _assign(hf_key, t)
+                    if arch_cls_name == "qwen3moe":
+                        _assign_qwen3moe_layer_experts(
+                            f,
+                            data_start,
+                            tensors_idx,
+                            i,
+                            _assign,
+                            target_dtype,
+                            mm=mm,
+                            compute_device=target_dev,
+                        )
             finally:
                 if mm is not None:
                     mm.close()

@@ -294,7 +294,7 @@ def patch_hf_model_fast_kernels(
                             mod.forward = _fused_std_rms
                     mod._lm_rms_fused = True
 
-        # 2. Triton SwiGLU MLP fusion (only when activation is SiLU)
+        # 2. Triton SwiGLU MLP fusion (+ optional Gate+Up linear packing for inference)
         if _fast_swiglu is not None and cls_name in _SWIGLU_MLP_CLASSES and not getattr(mod, "_lm_swiglu_fused", False):
             act_fn = getattr(mod, "act_fn", None)
             act_name = type(act_fn).__name__.lower() if act_fn is not None else ""
@@ -305,6 +305,90 @@ def patch_hf_model_fast_kernels(
                 and hasattr(mod, "up_proj")
                 and hasattr(mod, "down_proj")
             ):
+                # Packing replaces registered projections. Only allow this on
+                # explicitly disposable inference copies, never by default.
+                if not for_training and os.environ.get("LUCID_MACHINES_PACK_HF_GATE_UP") == "1":
+                    gp, up = mod.gate_proj, mod.up_proj
+                    fused_gu = None
+                    try:
+                        if (
+                            type(gp) is type(up)
+                            and type(gp).__name__ == "NVFP4Linear"
+                            and getattr(gp, "hadamard", False) == getattr(up, "hadamard", False)
+                            and gp.bias is None
+                            and up.bias is None
+                            and gp.packed_weight.numel() > 0
+                            and up.packed_weight.numel() > 0
+                            and gp.in_features == up.in_features
+                        ):
+                            fused_gu = type(gp).empty_skeleton(
+                                gp.in_features,
+                                gp.out_features + up.out_features,
+                                bias=False,
+                                dtype=gp.dtype,
+                                hadamard=gp.hadamard,
+                            )
+                            fused_gu.packed_weight = torch.cat([gp.packed_weight, up.packed_weight], dim=0).contiguous()
+                            fused_gu.scale = torch.cat([gp.scale, up.scale], dim=0).contiguous()
+                        elif (
+                            type(gp) is type(up)
+                            and type(gp).__name__ == "GGMLQuantLinear"
+                            and gp.ggml_type == up.ggml_type
+                            and gp.bias is None
+                            and up.bias is None
+                            and gp.packed_weight.numel() > 0
+                            and up.packed_weight.numel() > 0
+                            and gp.in_features == up.in_features
+                        ):
+                            fused_gu = type(gp).empty_skeleton(
+                                gp.in_features,
+                                gp.out_features + up.out_features,
+                                gp.ggml_type,
+                                bias=False,
+                                dtype=gp.dtype,
+                            )
+                            fused_gu.packed_weight = torch.cat([gp.packed_weight, up.packed_weight], dim=0).contiguous()
+                        elif (
+                            type(gp) is torch.nn.Linear
+                            and type(up) is torch.nn.Linear
+                            and gp.bias is None
+                            and up.bias is None
+                            and gp.weight.device.type != "meta"
+                            and gp.in_features == up.in_features
+                            and gp.weight.dtype == up.weight.dtype
+                            and gp.weight.device == up.weight.device
+                        ):
+                            fused_gu = torch.nn.Linear(
+                                gp.in_features,
+                                gp.out_features + up.out_features,
+                                bias=False,
+                                device=gp.weight.device,
+                                dtype=gp.weight.dtype,
+                            )
+                            with torch.no_grad():
+                                fused_gu.weight.copy_(torch.cat([gp.weight, up.weight], dim=0))
+                    except Exception:
+                        fused_gu = None
+
+                    if fused_gu is not None:
+                        gate_dim = int(gp.out_features)
+                        mod._lm_gate_up_fused = fused_gu
+                        mod._lm_gate_dim = gate_dim
+                        # Release redundant unfused buffers so VRAM footprint stays identical
+                        del mod.gate_proj
+                        del mod.up_proj
+
+                        def _fused_packed_swiglu_mlp(
+                            x: torch.Tensor, _m=mod, _sw=_fast_swiglu, _g=gate_dim
+                        ):
+                            gu = _m._lm_gate_up_fused(x)
+                            return _m.down_proj(_sw(gu[..., :_g], gu[..., _g:]))
+
+                        mod.forward = _fused_packed_swiglu_mlp
+                        mod._lm_swiglu_fused = True
+                        mod._lm_gate_up_packed = True
+                        continue
+
                 def _fused_swiglu_mlp(x: torch.Tensor, _m=mod, _sw=_fast_swiglu):
                     return _m.down_proj(_sw(_m.gate_proj(x), _m.up_proj(x)))
 
@@ -431,6 +515,12 @@ class _HFCUDAGraphDecodeRunner:
         self.static_pos = torch.zeros((1, 1), dtype=torch.long, device=device)
         self._graph: torch.cuda.CUDAGraph | None = None
         self._static_out: torch.Tensor | None = None
+        self._cached_prefix_ids: list[int] = []
+        self._prompt_len = 0
+        self._prompt_logits = None
+        self.prefix_cache_hits: int = 0
+        self.prefix_tokens_reused: int = 0
+        self.last_prefix_reused: int = 0
 
     def _clear_exit_acts(self) -> None:
         exit_mgr = getattr(self.model, "_exit_manager", None)
@@ -478,28 +568,84 @@ class _HFCUDAGraphDecodeRunner:
         self._clear_exit_acts()
         self._graph = graph
 
+    def reset_prefix_cache(self) -> None:
+        self._cached_prefix_ids = []
+        self._prompt_logits = None
+        self._prompt_len = 0
+        self.last_prefix_reused = 0
+
+    def _prefill_forward(self, chunk_ids: torch.Tensor):
+        try:
+            return self.model(input_ids=chunk_ids, past_key_values=self.cache, use_cache=True, logits_to_keep=1)
+        except TypeError:
+            return self.model(input_ids=chunk_ids, past_key_values=self.cache, use_cache=True)
+
     def prefill(self, input_ids: torch.Tensor) -> torch.Tensor:
-        self.full_mask.fill_(self.neg_inf)
-        if self.slide_mask is not None:
-            self.slide_mask.fill_(self.neg_inf)
-
-        self.cache._prefill_mode = True
-        self.cache._seen = 0
-        self._clear_exit_acts()
-        with torch.amp.autocast("cuda", enabled=False):
-            out = self.model(input_ids=input_ids, past_key_values=self.cache, use_cache=True)
-        self._clear_exit_acts()
-
         prompt_len = int(input_ids.shape[1])
+        prompt_ids_list = input_ids[0].tolist() if prompt_len > 0 else []
+        # Replaying just the last token can round differently from batched
+        # BF16 prefill. Decode only appends KV slots, so the prompt is intact.
+        if (self._prompt_logits is not None and self._prompt_len == prompt_len
+                and self._cached_prefix_ids[:prompt_len] == prompt_ids_list):
+            self.prefix_cache_hits += 1
+            self.prefix_tokens_reused += prompt_len
+            self.last_prefix_reused = prompt_len
+            self.cache._seen = prompt_len
+            del self._cached_prefix_ids[prompt_len:]
+            self.full_mask[..., prompt_len:] = self.neg_inf
+            if self.slide_mask is not None and self.sliding_window is not None:
+                self.slide_mask.fill_(self.neg_inf)
+                self.slide_mask[..., max(0, prompt_len - self.sliding_window):prompt_len] = 0.0
+            self._clear_exit_acts()
+            return self._prompt_logits.clone()
+        common = 0
+        if self._cached_prefix_ids and prompt_len > 1:
+            max_check = min(len(self._cached_prefix_ids), prompt_len - 1, self.max_cache_len - 2)
+            while common < max_check and self._cached_prefix_ids[common] == prompt_ids_list[common]:
+                common += 1
+
+        self.reset_prefix_cache()  # A failed forward may partially overwrite KV.
+        self.cache._prefill_mode = True
+        self._clear_exit_acts()
+        if common > 0:
+            # Reuse KV cache slots [0:common] and only run prefill on the new suffix!
+            self.prefix_cache_hits += 1
+            self.prefix_tokens_reused += common
+            self.last_prefix_reused = common
+            self.cache._seen = common
+            # Ensure mask marks [0:common] active and [common:] masked
+            self.full_mask[0, 0, 0, :common] = 0.0
+            self.full_mask[0, 0, 0, common:] = self.neg_inf
+            if self.slide_mask is not None and self.sliding_window is not None:
+                self.slide_mask.fill_(self.neg_inf)
+                win_start = max(0, prompt_len - self.sliding_window)
+                self.slide_mask[0, 0, 0, win_start:prompt_len] = 0.0
+            suffix_ids = input_ids[:, common:]
+            with torch.amp.autocast("cuda", enabled=False):
+                out = self._prefill_forward(suffix_ids)
+        else:
+            self.last_prefix_reused = 0
+            self.full_mask.fill_(self.neg_inf)
+            if self.slide_mask is not None:
+                self.slide_mask.fill_(self.neg_inf)
+            self.cache._seen = 0
+            with torch.amp.autocast("cuda", enabled=False):
+                out = self._prefill_forward(input_ids)
+        self._clear_exit_acts()
+
         self.cache._seen = prompt_len
         self.cache._prefill_mode = False
         self.full_mask[0, 0, 0, :prompt_len] = 0.0
         if self.slide_mask is not None and self.sliding_window is not None:
             win_start = max(0, prompt_len - self.sliding_window)
             self.slide_mask[0, 0, 0, win_start:prompt_len] = 0.0
+        self._cached_prefix_ids = prompt_ids_list
+        if out.logits.shape[1] == 1:
+            self._prompt_len = prompt_len
+            self._prompt_logits = out.logits.detach().clone()
         return out.logits
 
-    def decode_step(self, next_input: torch.Tensor) -> torch.Tensor:
+    def decode_step(self, next_input: torch.Tensor, *, token_id: int | None = None) -> torch.Tensor:
         pos = self.cache._seen
         self.static_tok.copy_(next_input)
         self.cache._write_pos.fill_(pos)
@@ -512,9 +658,12 @@ class _HFCUDAGraphDecodeRunner:
                 self.slide_mask[0, 0, 0, pos - self.sliding_window] = self.neg_inf
         self._graph.replay()
         self.cache._seen = pos + 1
+        if len(self._cached_prefix_ids) == pos:
+            self._cached_prefix_ids.append(token_id if token_id is not None else int(next_input[0, 0].item()))
         return self._static_out
 
     def release(self) -> None:
+        self.reset_prefix_cache()
         if self._graph is not None:
             try:
                 self._graph.reset()
@@ -600,10 +749,15 @@ def _get_or_create_hf_cg_runner(
     per_tok_bytes = max(1, n_layers * 2 * n_kv_heads * head_dim * dtype_bytes)
 
     free_vram, _ = torch.cuda.mem_get_info(device)
+    # Power-of-2 buckets starting at smallest bucket >= required_len so static-mask SDPA
+    # scans ~256-512 slots on short/medium prompts instead of always scanning 2048.
+    bucket = 256
+    while bucket < required_len and bucket < max_pos:
+        bucket *= 2
+    bucket = min(max_pos, max(required_len, bucket))
     cap: int | None = None
     for desired, frac in (
-        (min(max_pos, max(required_len, 2048)), 0.25),
-        (min(max_pos, max(required_len, 1024)), 0.40),
+        (bucket, 0.40),
         (required_len, 0.50),
     ):
         if desired >= required_len and desired * per_tok_bytes <= int(free_vram * frac):
@@ -1072,15 +1226,17 @@ def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: 
                 chosen_depth = 1
             elif force_depth is None and getattr(model, "_exits_calibrated", False):
                 settled = False
+                r_thresh = float(getattr(model, "_reflex_exit_threshold", 0.85))
+                l_thresh = float(getattr(model, "_limbic_exit_threshold", 0.78))
                 if h_reflex is not None and reflex_head is not None:
                     r_logits = _compute_tier_logits(reflex_head, h_reflex)
-                    if _confidence_margin(r_logits) >= 0.85:
+                    if _confidence_margin(r_logits) >= r_thresh:
                         selected_logits = r_logits
                         chosen_depth = 0
                         settled = True
                 if not settled and h_limbic is not None and limbic_head is not None:
                     l_logits = _compute_tier_logits(limbic_head, h_limbic)
-                    if _confidence_margin(l_logits) >= 0.78:
+                    if _confidence_margin(l_logits) >= l_thresh:
                         selected_logits = l_logits
                         chosen_depth = 1
 
@@ -1318,7 +1474,7 @@ def generate_response(
                 token_counts[next_id] += 1.0
             if cg_runner is not None:
                 if step_idx + 1 < gen_limit:
-                    logits = cg_runner.decode_step(next_input)
+                    logits = cg_runner.decode_step(next_input, token_id=next_id)
             elif cache is not None:
                 logits, cache = _forward_generation_step(model, next_input, cache, decode_depth)
             else:
@@ -1352,4 +1508,5 @@ def generate_response(
         "route": route_name,
         "cancelled": cancelled,
         "cache": cache,
+        "prefix_cached_tokens": int(getattr(cg_runner, "last_prefix_reused", 0)) if cg_runner is not None else 0,
     }

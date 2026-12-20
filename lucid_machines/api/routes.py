@@ -1796,7 +1796,7 @@ if HAS_FASTAPI:
                 "architecture": self.architecture_spec,
                 "active_model": self.active_model_id,
                 "weights_loaded": True,
-                "runtime": "ollama",
+                "runtime": "pytorch",
             }
 
         def load_hf_model(
@@ -1804,10 +1804,17 @@ if HAS_FASTAPI:
             model_source: str | Path,
             *,
             nvfp4: bool = False,
+            quantize: Optional[str] = None,
             disk_stream: bool = False,
             quantize_lm_head: bool = False,
             disk_cache_dir: Optional[str] = None,
             local_files_only: bool = False,
+            expert_pager: bool = False,
+            expert_store: Optional[str] = None,
+            max_gpu_experts: int = 16,
+            max_ram_experts: int = 64,
+            cartridge_path: Optional[str] = None,
+            dynamic_tokenizer_path: Optional[str] = None,
         ) -> Dict[str, Any]:
             """Load a Hugging Face repo, local CausalLM directory, or NVFP4 disk cache."""
             from lucid_machines.inference import load_model_for_inference
@@ -1831,7 +1838,12 @@ if HAS_FASTAPI:
             self.streaming_engine = None
             self.is_training = False
 
-            quant_mode = "nvfp4" if (nvfp4 and not disk_stream) else None
+            if quantize:
+                quant_mode = str(quantize).strip().lower()
+                if quant_mode in ("none", "bf16", "fp16", "fp32"):
+                    quant_mode = None
+            else:
+                quant_mode = "nvfp4" if (nvfp4 and not disk_stream) else None
             model, tok, metadata, dev, pad_id, _eos_id = load_model_for_inference(
                 model_source,
                 device=self.device,
@@ -1841,9 +1853,24 @@ if HAS_FASTAPI:
                 quantize_lm_head=quantize_lm_head,
                 local_files_only=local_files_only,
             )
+            if dynamic_tokenizer_path:
+                from lucid_machines.data.dynamic_tokenizer import DynamicTokenizer
+
+                base_t = getattr(tok, "hf", tok)
+                tok = DynamicTokenizer.load_rules(dynamic_tokenizer_path, base_tokenizer=base_t)
+            if expert_pager and hasattr(model, "enable_expert_paging"):
+                store_target = expert_store or str(Path("checkpoints") / f"{Path(str(model_source)).stem}_experts")
+                model.enable_expert_paging(
+                    store_target, max_gpu_experts=int(max_gpu_experts), max_ram_experts=int(max_ram_experts)
+                )
+            if cartridge_path:
+                from lucid_machines.model.engram_memory import DeltaNetMemoryCartridge
+
+                self.active_cartridge = DeltaNetMemoryCartridge.load(cartridge_path)
             self.model = model
             self.tokenizer = tok
             self.pad_token_id = int(pad_id)
+            self.eos_token_id = int(_eos_id)
             source_str = str(model_source)
             self.active_checkpoint = Path(source_str).name or source_str
             self.active_model_id = source_str
@@ -1879,12 +1906,17 @@ if HAS_FASTAPI:
                 "num_experts": 0,
                 "total_params": total_params,
                 "active_params": total_params,
-                "precision": "nvfp4" if (nvfp4 or disk_stream) else self.precision,
+                "precision": "ggml" if (metadata or {}).get("quantized_ggml") else ("nvfp4" if (nvfp4 or disk_stream) else self.precision),
                 "disk_stream": bool(disk_stream or (Path(source_str) / "manifest.json").is_file()),
                 "nvfp4": bool(nvfp4 or disk_stream),
                 "metadata": {k: str(v) for k, v in (metadata or {}).items() if k != "streaming_engine"},
             }
             self._save_persisted_session_state()
+            runtime_label = (
+                "ggml"
+                if (metadata or {}).get("quantized_ggml")
+                else ("nvfp4" if ((metadata or {}).get("quantized_nvfp4") or nvfp4 or disk_stream) else "pytorch")
+            )
             return {
                 "checkpoint": self.active_checkpoint,
                 "step": 0,
@@ -1896,7 +1928,7 @@ if HAS_FASTAPI:
                 "architecture": self.architecture_spec,
                 "active_model": self.active_model_id,
                 "weights_loaded": True,
-                "runtime": "ollama",
+                "runtime": runtime_label,
             }
 
         def load_ollama_model(self, raw_tag: str) -> Dict[str, Any]:
@@ -2018,9 +2050,13 @@ if HAS_FASTAPI:
             reflex_ratio: float = 0.25,
             mode: str = "early_exit",
             num_experts: int = 8,
+            rank: int = 64,
             quantize: Optional[str] = None,
             disk_stream: bool = False,
+            disk_cache_dir: Optional[str] = None,
             use_jev: bool = True,
+            jev_threshold: float = 0.85,
+            calibrate: bool = False,
             active_model_id: Optional[str] = None,
         ) -> Dict[str, Any]:
             """Load real weights from a local/HF CausalLM and transmute them into a 3-tier Triune model."""
@@ -2063,7 +2099,11 @@ if HAS_FASTAPI:
                     reflex_ratio=reflex_ratio,
                     quantize=quantize,
                     disk_stream=disk_stream,
+                    disk_cache_dir=disk_cache_dir,
+                    rank=int(rank),
                     use_jev=use_jev,
+                    jev_threshold=float(jev_threshold),
+                    calibrate=bool(calibrate),
                     device=self.device,
                 )
                 self.distill_teacher = None
@@ -2074,7 +2114,8 @@ if HAS_FASTAPI:
                     "limbic_exit_layer": metadata.get("limbic_exit_layer"),
                     "num_layers": metadata.get("num_layers"),
                     "use_jev": bool(metadata.get("use_jev", use_jev)),
-                    "exits_calibrated": False,
+                    "exits_calibrated": bool(metadata.get("exits_calibrated", False)),
+                    "exit_calibration": metadata.get("exit_calibration"),
                     "needs_distillation": False,
                 }
 
@@ -2088,8 +2129,11 @@ if HAS_FASTAPI:
             )
             with self.worker_lock:
                 self.model = model
+                self.device = actual_dev
                 self.model_device = actual_dev
                 self.tokenizer = tokenizer
+                self.pad_token_id = int(pad_id)
+                self.eos_token_id = int(eos_id)
                 self._pad_id = pad_id
                 self._eos_id = eos_id
                 self.optimizer = None
@@ -3531,7 +3575,7 @@ if HAS_FASTAPI:
         lr: float = 2e-4
         batch_size: int = 4
         max_steps: Optional[int] = None
-        quantization: str = "4-bit NF4"
+        quantization: str = "4-bit NVFP4"
         adapter_name: Optional[str] = None
         model_name_or_path: Optional[str] = None
         seq_len: Optional[int] = None
@@ -4398,6 +4442,15 @@ if HAS_FASTAPI:
             raise HTTPException(
                 status_code=409, detail="Pause training before starting local inference to avoid competing GPU work."
             )
+        session_id = req.session_id
+        cached_cache = None
+        if session_id and is_triune_model:
+            cached_session = srsm.get_session_cache(session_id, pytorch_state.device)
+            if cached_session is not None:
+                cached_cache, _cached_depth = cached_session
+                effective_prompt = f"User: {user_prompt}\nAssistant:"
+                prompt_is_formatted = True
+
         request_id = str(uuid.uuid4())
         cancel_event = serving_queue.register_request(request_id)
 
@@ -4654,6 +4707,7 @@ if HAS_FASTAPI:
         repetition_penalty: float = 1.15
         stream: bool = False
         stop_sequences: Optional[List[str]] = None
+        session_id: Optional[str] = None
 
     def _extract_anthropic_text(content: Any) -> str:
         if isinstance(content, str):
@@ -4721,6 +4775,15 @@ if HAS_FASTAPI:
         else:
             effective_prompt = user_prompt
 
+        session_id = req.session_id
+        cached_cache = None
+        if session_id and is_triune_model:
+            cached_session = srsm.get_session_cache(session_id, pytorch_state.device)
+            if cached_session is not None:
+                cached_cache, _cached_depth = cached_session
+                effective_prompt = f"User: {user_prompt}\nAssistant:"
+                prompt_is_formatted = True
+
         request_id = str(uuid.uuid4())
         msg_id = f"msg_{uuid.uuid4().hex[:20]}"
         cancel_event = serving_queue.register_request(request_id)
@@ -4749,17 +4812,23 @@ if HAS_FASTAPI:
                                 cancel_event=cancel_event,
                                 on_text=on_text,
                             )
-                        return pytorch_state.generate_text(
+                        res_ant = pytorch_state.generate_text(
                             effective_prompt,
                             max_new_tokens=req.max_tokens,
                             temperature=req.temperature,
                             cancel_event=cancel_event,
                             prompt_is_formatted=prompt_is_formatted,
                             on_text=on_text,
+                            cache=cached_cache,
                             top_p=float(req.top_p),
                             top_k=int(req.top_k),
                             repetition_penalty=float(req.repetition_penalty),
                         )
+                        if session_id and is_triune_model and res_ant.get("cache") is not None:
+                            route_name = str(res_ant.get("route", "")).upper()
+                            tier_code = 0 if "REFLEX" in route_name else (1 if "LIMBIC" in route_name else 2)
+                            srsm.update_session_cache(session_id, res_ant["cache"], depth=tier_code)
+                        return res_ant
                     finally:
                         if getattr(pytorch_state, "active_generation_cancel", None) is cancel_event:
                             pytorch_state.active_generation_cancel = None
@@ -5111,7 +5180,7 @@ if HAS_FASTAPI:
         path: Optional[str] = None
         rank: int = 16
         alpha: float = 32.0
-        quantization: str = "4-bit NF4"
+        quantization: str = "4-bit NVFP4"
 
     @router.post("/v1/finetune/adapter")
     async def configure_active_adapter(req: AdapterActionRequest) -> Dict[str, Any]:
@@ -5784,7 +5853,7 @@ if HAS_FASTAPI:
             if ntype in ("Adapter", "LoRAAdapter") or "LoRA" in title:
                 rank_val = int(get_val("rank", "lora_rank", default=16))
                 alpha_val = float(get_val("alpha", "lora_alpha", default=32.0))
-                quant_val = str(get_val("quantization", default="4-bit NF4"))
+                quant_val = str(get_val("quantization", default="4-bit NVFP4"))
                 pytorch_state.active_adapter = {
                     "id": f"lora-r{rank_val}",
                     "name": f"LoRA Adapter (r={rank_val}, α={alpha_val})",
@@ -6972,9 +7041,16 @@ if HAS_FASTAPI:
         model: Optional[str] = None
         path: Optional[str] = None
         nvfp4: bool = False
+        quantize: Optional[str] = None
         disk_stream: bool = False
         quantize_lm_head: bool = False
         disk_cache_dir: Optional[str] = None
+        expert_pager: bool = False
+        expert_store: Optional[str] = None
+        max_gpu_experts: int = 16
+        max_ram_experts: int = 64
+        cartridge_path: Optional[str] = None
+        dynamic_tokenizer_path: Optional[str] = None
 
     class CheckpointActionRequest(BaseModel):
         checkpoint_path: Optional[str] = None
@@ -7464,6 +7540,16 @@ if HAS_FASTAPI:
                     "message": "Security restriction: path traversal is not permitted.",
                 },
             )
+        for field, value in (("expert_store", req.expert_store), ("dynamic_tokenizer_path", req.dynamic_tokenizer_path)):
+            if not value:
+                continue
+            allowed = _get_allowed_roots(
+                ("checkpoints", "checkpoints_full", "models", "exports", "outputs"), "ALLOWED_MODEL_ROOTS"
+            )
+            if field == "dynamic_tokenizer_path":
+                allowed.extend(_get_allowed_roots(("data", "datasets"), "ALLOWED_DATA_ROOTS"))
+            if _has_traversal_syntax(value) or not _is_path_confined(Path(value), allowed):
+                raise HTTPException(status_code=403, detail=f"{field} is outside allowed workspace directories.")
         if req.disk_cache_dir:
             if _has_traversal_syntax(req.disk_cache_dir) or not _is_path_confined(
                 Path(req.disk_cache_dir),
@@ -7496,7 +7582,8 @@ if HAS_FASTAPI:
                 "status": "error",
                 "message": (
                     f"{raw_source} is not running in local Ollama. Start Ollama (`ollama serve`) and pull/run the tag, "
-                    "or load a local .gguf / Hugging Face / SafeTensors / NVFP4 path directly."
+                    "load a local .gguf / Hugging Face / SafeTensors / NVFP4 path directly, "
+                    "or use Transmute with compatible local weights."
                 ),
             }
         if Path(raw_source).suffix.lower() == ".gguf":
@@ -7527,9 +7614,16 @@ if HAS_FASTAPI:
                     pytorch_state.load_hf_model,
                     str(gguf_p),
                     nvfp4=bool(req.nvfp4),
+                    quantize=req.quantize,
                     disk_stream=bool(req.disk_stream),
                     quantize_lm_head=bool(req.quantize_lm_head),
                     disk_cache_dir=req.disk_cache_dir,
+                    expert_pager=bool(req.expert_pager),
+                    expert_store=req.expert_store,
+                    max_gpu_experts=int(req.max_gpu_experts),
+                    max_ram_experts=int(req.max_ram_experts),
+                    cartridge_path=req.cartridge_path,
+                    dynamic_tokenizer_path=req.dynamic_tokenizer_path,
                 )
                 return {
                     "status": "success",
@@ -7642,9 +7736,16 @@ if HAS_FASTAPI:
                         return pytorch_state.load_hf_model(
                             p if is_hf_dir else raw_source,
                             nvfp4=bool(req.nvfp4),
+                            quantize=req.quantize,
                             disk_stream=bool(req.disk_stream),
                             quantize_lm_head=bool(req.quantize_lm_head),
                             disk_cache_dir=req.disk_cache_dir,
+                            expert_pager=bool(req.expert_pager),
+                            expert_store=req.expert_store,
+                            max_gpu_experts=int(req.max_gpu_experts),
+                            max_ram_experts=int(req.max_ram_experts),
+                            cartridge_path=req.cartridge_path,
+                            dynamic_tokenizer_path=req.dynamic_tokenizer_path,
                         )
                     return pytorch_state.load_model_checkpoint(p)
 
@@ -8138,7 +8239,11 @@ if HAS_FASTAPI:
         transfer_mode: Optional[str] = "early_exit"
         quantize: Optional[str] = None
         disk_stream: Optional[bool] = False
+        disk_cache_dir: Optional[str] = None
+        rank: Optional[int] = 64
         use_jev: Optional[bool] = True
+        jev_threshold: Optional[float] = 0.85
+        calibrate: Optional[bool] = False
 
     class ModelDistillRequest(BaseModel):
         teacher_source: Optional[str] = None
@@ -8393,7 +8498,7 @@ if HAS_FASTAPI:
                 "path": str(p).replace("\\", "/"),
                 "rank": 16,
                 "alpha": 32.0,
-                "quantization": "4-bit NF4",
+                "quantization": "4-bit NVFP4",
             }
             pytorch_state.active_adapter = adapter_info
             pytorch_state._save_persisted_session_state()
@@ -9559,11 +9664,15 @@ PARAMETER num_ctx 4096
                             reflex_ratio=reflex_ratio,
                             mode=transfer_mode,
                             num_experts=limbic_experts,
+                            rank=int(getattr(req, "rank", 64) or 64),
                             quantize=getattr(req, "quantize", None),
                             disk_stream=bool(getattr(req, "disk_stream", False)),
+                            disk_cache_dir=getattr(req, "disk_cache_dir", None),
                             use_jev=bool(
                                 getattr(req, "use_jev", True) if getattr(req, "use_jev", None) is not None else True
                             ),
+                            jev_threshold=float(getattr(req, "jev_threshold", 0.85) or 0.85),
+                            calibrate=bool(getattr(req, "calibrate", False)),
                             active_model_id=target_active_id,
                         )
                         activated = True
@@ -9672,6 +9781,54 @@ PARAMETER num_ctx 4096
                 "message": summary_msg,
             },
         }
+
+    class ExitCalibrationRequest(BaseModel):
+        texts: Optional[List[str]] = None
+        steps: int = Field(default=20, ge=1, le=1000)
+        lr: float = Field(default=3e-3, gt=0, le=1)
+        topk: int = Field(default=64, ge=2, le=4096)
+        min_agreement: float = Field(default=0.80, gt=0, le=1)
+
+    @router.post("/v1/models/calibrate_exits")
+    async def calibrate_exits_endpoint(req: ExitCalibrationRequest) -> Any:
+        """Calibrate frozen-backbone Reflex/Limbic early-exit heads on the active transmuted model."""
+        if pytorch_state.model is None or getattr(pytorch_state.model, "_exit_manager", None) is None:
+            return JSONResponse(
+                status_code=400,
+                content={"status": "error", "message": "No transmuted model with early-exit heads is currently loaded."},
+            )
+        from lucid_machines.model.transmuter import calibrate_transmuted_exits
+
+        target = pytorch_state.model
+
+        def calibrate():
+            if not pytorch_state.worker_lock.acquire(blocking=False):
+                raise HTTPException(status_code=409, detail="Wait for the current model operation to finish.")
+            try:
+                if pytorch_state.is_training or pytorch_state.model is not target:
+                    raise HTTPException(status_code=409, detail="Calibration requires an idle, unchanged model.")
+                return calibrate_transmuted_exits(
+                    target,
+                    pytorch_state.tokenizer,
+                    texts=req.texts,
+                    steps=int(req.steps),
+                    lr=float(req.lr),
+                    topk=int(req.topk),
+                    min_agreement=float(req.min_agreement),
+                    device=pytorch_state.device,
+                )
+            finally:
+                pytorch_state.worker_lock.release()
+
+        try:
+            report = await asyncio.to_thread(calibrate)
+            return {"status": "success", "calibration": report}
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception as exc:
+            return JSONResponse(status_code=500, content={"status": "error", "message": str(exc)})
 
     @router.post("/v1/models/distill")
     async def distill_native_triune_endpoint(req: ModelDistillRequest) -> Dict[str, Any]:

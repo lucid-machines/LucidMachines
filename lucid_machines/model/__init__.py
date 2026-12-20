@@ -37,6 +37,7 @@ from .jev import (
 from .junkie_v2 import JunkieV2Config, JunkieV2Output, JunkieV2Transformer
 from .manifold_embedding import UniversalAdaptiveEmbedding
 from .moe import MoE_FFN, RoutingResult
+from .mtp import MultiTokenPredictionHead
 from .norms import RMSNorm, StepConditionedRMSNorm
 from .rotary import RotaryEmbedding, apply_rotary, rotate_half
 from .router import GumbelSoftmaxRouter
@@ -56,6 +57,7 @@ __all__ = [
     "VectorisedGLA",
     "MoE_FFN",
     "RoutingResult",
+    "MultiTokenPredictionHead",
     "RMSNorm",
     "StepConditionedRMSNorm",
     "JunkieV2Config",

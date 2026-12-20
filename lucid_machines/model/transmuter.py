@@ -205,6 +205,7 @@ def transmute_hf_to_triune(
     rank: int = 64,
     use_jev: bool = True,
     jev_threshold: float = 0.85,
+    calibrate: bool = False,
     device: str | torch.device | None = None,
     local_files_only: bool = False,
     tokenizer_path: str = "triune_tokenizer.json",
@@ -252,15 +253,18 @@ def transmute_hf_to_triune(
 
     if not attached and layers is not None and lm_head is not None and len(layers) >= 3:
         hidden_dim = int(getattr(text_cfg, "hidden_size", getattr(lm_head, "in_features", 768)))
-        attach_target.reflex_head = WeightTiedExitProjection(lm_head, hidden_dim, rank=rank)
-        attach_target.limbic_head = WeightTiedExitProjection(lm_head, hidden_dim, rank=rank)
+        attach_target.reflex_head = WeightTiedExitProjection(hidden_dim, lm_head, rank=rank)
+        attach_target.limbic_head = WeightTiedExitProjection(hidden_dim, lm_head, rank=rank)
         attach_target.reflex_layer_idx = reflex_idx
         attach_target.limbic_layer_idx = limbic_idx
 
         from .adapters import EarlyExitManager
 
-        mgr = EarlyExitManager(attach_target, reflex_idx, limbic_idx)
-        mgr.attach_hooks()
+        mgr = EarlyExitManager(
+            attach_target, reflex_idx, limbic_idx, attach_target.reflex_head, attach_target.limbic_head, layers
+        )
+        mgr._hook_handles.append(layers[reflex_idx].register_forward_hook(mgr.capture_hook(reflex_idx)))
+        mgr._hook_handles.append(layers[limbic_idx].register_forward_hook(mgr.capture_hook(limbic_idx)))
         attach_target._exit_manager = mgr
 
     # Mirror attachment properties onto the outer model if attach_target was a sub-wrapper (e.g. language_model)
@@ -295,9 +299,214 @@ def transmute_hf_to_triune(
             "limbic_exit_layer": model.limbic_exit_layer,
             "num_layers": num_layers,
             "use_jev": bool(use_jev),
+            "exits_calibrated": False,
         }
     )
+    if calibrate:
+        cal_report = calibrate_transmuted_exits(model, tokenizer, device=target_dev)
+        enriched_meta["exit_calibration"] = cal_report
+        enriched_meta["exits_calibrated"] = bool(cal_report.get("calibrated", False))
     return model, tokenizer, enriched_meta, target_dev, pad_id, eos_id
+
+
+_DEFAULT_CALIBRATION_TEXTS: tuple[str, ...] = (
+    "Explain briefly how attention connects related words inside a sentence.",
+    "Write a Python function that checks whether a list of integers is sorted.",
+    "The difference between linear attention and softmax attention is memory scaling with sequence length.",
+    "A Mixture-of-Experts layer routes each token to a small subset of specialized feed-forward experts.",
+    "In computer systems, caching keeps frequently accessed data closer to the processor for lower latency.",
+    "Water freezes at zero degrees Celsius and boils at one hundred degrees Celsius at standard pressure.",
+)
+
+
+def calibrate_transmuted_exits(
+    model: nn.Module,
+    tokenizer: Any,
+    *,
+    texts: list[str] | None = None,
+    steps: int = 20,
+    lr: float = 3e-3,
+    topk: int = 64,
+    min_agreement: float = 0.80,
+    device: str | torch.device | None = None,
+) -> dict[str, Any]:
+    """Calibrate frozen-backbone Reflex/Limbic exit adapters and JEV predictors honestly.
+
+    Collects cached ``(h_reflex, h_limbic, h_cortex, topk_ids, topk_vals)`` under ``no_grad()``,
+    trains ONLY the lightweight adapter heads & JEV predictors (zero backbone backward), then
+    evaluates a held-out calibration split. Sets ``model._exits_calibrated = True`` ONLY when
+    held-out top-1 agreement reaches ``min_agreement``.
+    """
+    if texts is not None and len({text.strip() for text in texts if text.strip()}) < 2:
+        raise ValueError("Calibration requires at least two distinct nonempty texts.")
+    if not (0 < min_agreement <= 1 and steps >= 1 and topk >= 2 and lr > 0):
+        raise ValueError("Invalid calibration settings.")
+    modes = [(module, module.training) for module in model.modules()]
+    params = [(p, p.requires_grad, p.grad) for p in model.parameters()]
+    try:
+        model.eval()
+        for p, _, _ in params:
+            p.requires_grad_(False)
+        return _fit_exit_heads(model, tokenizer, texts=texts, steps=steps, lr=lr,
+                               topk=topk, min_agreement=min_agreement, device=device)
+    finally:
+        for p, requires_grad, grad in params:
+            p.requires_grad_(requires_grad)
+            p.grad = grad
+        for module, training in modes:
+            module.training = training
+        manager = getattr(model, "_exit_manager", None)
+        if manager is not None:
+            manager.intermediate_activations.clear()
+
+
+def _fit_exit_heads(model, tokenizer, *, texts, steps, lr, topk, min_agreement, device):
+    mgr = getattr(model, "_exit_manager", None)
+    reflex_head = getattr(model, "reflex_head", None)
+    limbic_head = getattr(model, "limbic_head", None)
+    if mgr is None or reflex_head is None or limbic_head is None:
+        raise ValueError("Model does not have attached transmuted early-exit heads.")
+
+    r_idx = int(getattr(model, "reflex_layer_idx", getattr(model, "reflex_exit_layer", 0)))
+    l_idx = int(getattr(model, "limbic_layer_idx", getattr(model, "limbic_exit_layer", 0)))
+    _, _, _, final_norm, _, _ = _resolve_hf_backbone(model)
+
+    ref_param = next((p for p in reflex_head.parameters() if p.is_floating_point()), None)
+    dev = torch.device(device) if device is not None else (ref_param.device if ref_param is not None else torch.device("cpu"))
+    samples = list(dict.fromkeys(t.strip() for t in (texts or _DEFAULT_CALIBRATION_TEXTS) if t.strip()))
+
+    def _encode_ids(txt: str) -> torch.Tensor:
+        enc = tokenizer.encode(txt)
+        ids = enc.ids if hasattr(enc, "ids") else list(enc)
+        ids = ids[:64] if ids else [1, 2]
+        return torch.tensor([ids], dtype=torch.long, device=dev)
+
+    # Freeze backbone during calibration
+    cached: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    with torch.no_grad():
+        for txt in samples:
+            mgr.intermediate_activations.clear()
+            inp = _encode_ids(txt)
+            # Capture final norm output via a temporary hook when available
+            final_h_box: list[torch.Tensor] = []
+            h_handle = None
+            if final_norm is not None:
+                h_handle = final_norm.register_forward_hook(
+                    lambda _m, _i, out: final_h_box.append((out[0] if isinstance(out, tuple) else out).detach())
+                )
+            try:
+                out = model(input_ids=inp, use_cache=False)
+            finally:
+                if h_handle is not None:
+                    h_handle.remove()
+            if r_idx not in mgr.intermediate_activations or l_idx not in mgr.intermediate_activations:
+                continue
+            c_logits = (out.logits if hasattr(out, "logits") else out[0]).detach().float()
+            k_eff = min(int(topk), int(c_logits.size(-1)))
+            tk_vals, tk_ids = torch.topk(c_logits, k=k_eff, dim=-1)
+            h_r = mgr.intermediate_activations[r_idx].detach().float()
+            h_l = mgr.intermediate_activations[l_idx].detach().float()
+            h_c = final_h_box[-1].float() if final_h_box else h_l
+            cached.append((h_r, h_l, h_c, tk_ids.detach(), tk_vals.detach()))
+        mgr.intermediate_activations.clear()
+
+    if len(cached) < 2:
+        report = {
+            "calibrated": False,
+            "reason": "insufficient_captured_activations",
+            "samples": len(cached),
+        }
+        model._exits_calibrated = False
+        model._exit_calibration_report = report
+        return report
+
+    split = max(1, int(len(cached) * 0.75))
+    train_set = cached[:split]
+    val_set = cached[split:] or cached[-1:]
+
+    trainable: list[torch.nn.Parameter] = []
+    trainable.extend(reflex_head.adapter_parameters())
+    trainable.extend(limbic_head.adapter_parameters())
+    r_pred = getattr(model, "reflex_jev_predictor", None)
+    l_pred = getattr(model, "limbic_jev_predictor", None)
+    if r_pred is not None:
+        trainable.extend(r_pred.parameters())
+    if l_pred is not None:
+        trainable.extend(l_pred.parameters())
+    for p in trainable:
+        p.requires_grad_(True)
+
+    opt = torch.optim.AdamW(trainable, lr=float(lr))
+    head_dtype = ref_param.dtype if ref_param is not None else torch.float32
+    last_loss = 0.0
+
+    for step_idx in range(max(1, int(steps))):
+        h_r, h_l, h_c, tk_ids, tk_vals = train_set[step_idx % len(train_set)]
+        opt.zero_grad(set_to_none=True)
+        r_logits = reflex_head(h_r.to(dtype=head_dtype)).float()
+        l_logits = limbic_head(h_l.to(dtype=head_dtype)).float()
+        target_p = F.softmax(tk_vals, dim=-1)
+        r_tk = r_logits.gather(-1, tk_ids)
+        l_tk = l_logits.gather(-1, tk_ids)
+        loss = (
+            F.kl_div(F.log_softmax(r_tk, dim=-1), target_p, reduction="batchmean")
+            + F.kl_div(F.log_softmax(l_tk, dim=-1), target_p, reduction="batchmean")
+        )
+        if r_pred is not None:
+            pr = r_pred(h_r.to(dtype=head_dtype)).float()
+            loss = loss + 0.25 * (1.0 - F.cosine_similarity(pr, h_c, dim=-1).mean())
+        if l_pred is not None:
+            pl = l_pred(h_l.to(dtype=head_dtype)).float()
+            loss = loss + 0.25 * (1.0 - F.cosine_similarity(pl, h_c, dim=-1).mean())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        opt.step()
+        last_loss = float(loss.detach().item())
+
+    # Evaluate honest held-out top-1 agreement and margin thresholds
+    r_correct = l_correct = total_tok = 0
+    r_margins: list[float] = []
+    l_margins: list[float] = []
+    with torch.no_grad():
+        for h_r, h_l, _h_c, tk_ids, _tk_vals in val_set:
+            c_top1 = tk_ids[..., 0]
+            r_log = reflex_head(h_r.to(dtype=head_dtype)).float()
+            l_log = limbic_head(h_l.to(dtype=head_dtype)).float()
+            r_top1 = r_log.argmax(dim=-1)
+            l_top1 = l_log.argmax(dim=-1)
+            r_correct += int((r_top1 == c_top1).sum().item())
+            l_correct += int((l_top1 == c_top1).sum().item())
+            total_tok += int(c_top1.numel())
+
+            r_p = F.softmax(r_log.reshape(-1, r_log.size(-1)), dim=-1).topk(2, dim=-1).values
+            l_p = F.softmax(l_log.reshape(-1, l_log.size(-1)), dim=-1).topk(2, dim=-1).values
+            r_margins.extend((r_p[:, 0] - r_p[:, 1]).tolist())
+            l_margins.extend((l_p[:, 0] - l_p[:, 1]).tolist())
+
+    r_agree = r_correct / max(1, total_tok)
+    l_agree = l_correct / max(1, total_tok)
+    r_thresh = float(max(0.55, min(0.95, sorted(r_margins)[int(len(r_margins) * 0.7)]))) if r_margins else 0.85
+    l_thresh = float(max(0.50, min(0.92, sorted(l_margins)[int(len(l_margins) * 0.5)]))) if l_margins else 0.78
+
+    # Both exits become eligible together; neither may bypass the agreement floor.
+    calibrated = min(r_agree, l_agree) >= float(min_agreement)
+    model._exits_calibrated = calibrated
+    model._reflex_exit_threshold = r_thresh
+    model._limbic_exit_threshold = l_thresh
+    report = {
+        "calibrated": calibrated,
+        "train_samples": len(train_set),
+        "val_samples": len(val_set),
+        "val_tokens": total_tok,
+        "final_loss": round(last_loss, 4),
+        "reflex_agreement": round(r_agree, 4),
+        "limbic_agreement": round(l_agree, 4),
+        "reflex_threshold": round(r_thresh, 4),
+        "limbic_threshold": round(l_thresh, 4),
+        "min_agreement": float(min_agreement),
+    }
+    model._exit_calibration_report = report
+    return report
 
 
 def _weights_are_tied(emb_w: torch.Tensor | None, head_w: torch.Tensor | None) -> bool:
@@ -567,17 +776,33 @@ def transfer_weights_to_native_triune(
             if down_w is not None and hasattr(ffn[2], "weight"):
                 _record_copy(_copy_matrix_projected(ffn[2].weight, down_w))
         elif ffn is not None and hasattr(ffn, "experts"):
-            if getattr(ffn, "shared", None) is not None and len(ffn.shared) >= 3:
-                if fc1_src is not None:
-                    _record_copy(_copy_matrix_projected(ffn.shared[0].weight, fc1_src))
-                if down_w is not None:
-                    _record_copy(_copy_matrix_projected(ffn.shared[2].weight, down_w))
+            if getattr(ffn, "shared", None) is not None:
+                sh = ffn.shared
+                if hasattr(sh, "gate_proj") and hasattr(sh, "up_proj") and hasattr(sh, "down_proj"):
+                    if gate_w is not None:
+                        _record_copy(_copy_matrix_projected(sh.gate_proj.weight, gate_w))
+                    if up_w is not None:
+                        _record_copy(_copy_matrix_projected(sh.up_proj.weight, up_w))
+                    if down_w is not None:
+                        _record_copy(_copy_matrix_projected(sh.down_proj.weight, down_w))
+                elif len(sh) >= 3:
+                    if fc1_src is not None:
+                        _record_copy(_copy_matrix_projected(sh[0].weight, fc1_src))
+                    if down_w is not None:
+                        _record_copy(_copy_matrix_projected(sh[2].weight, down_w))
 
             n_exp = len(ffn.experts)
             for e_idx, exp in enumerate(ffn.experts):
-                if len(exp) >= 3:
-                    # Slight deterministic specialization factor across experts avoids dead collapse
-                    spec_scale = 1.0 + (e_idx - (n_exp - 1) / 2.0) * 1e-3
+                # Slight deterministic specialization factor across experts avoids dead collapse
+                spec_scale = 1.0 + (e_idx - (n_exp - 1) / 2.0) * 1e-3
+                if hasattr(exp, "gate_proj") and hasattr(exp, "up_proj") and hasattr(exp, "down_proj"):
+                    if gate_w is not None:
+                        _record_copy(_copy_matrix_projected(exp.gate_proj.weight, gate_w * spec_scale))
+                    if up_w is not None:
+                        _record_copy(_copy_matrix_projected(exp.up_proj.weight, up_w * spec_scale))
+                    if down_w is not None:
+                        _record_copy(_copy_matrix_projected(exp.down_proj.weight, down_w / spec_scale))
+                elif len(exp) >= 3:
                     if fc1_src is not None:
                         _record_copy(_copy_matrix_projected(exp[0].weight, fc1_src * spec_scale))
                     if down_w is not None:
@@ -636,9 +861,12 @@ def distill_native_triune_step(
 
     optimizer.zero_grad(set_to_none=True)
 
-    logits_cortex, _ = student(input_ids, force_depth=2)
-    logits_limbic, _ = student(input_ids, force_depth=1)
-    logits_reflex, _ = student(input_ids, force_depth=0)
+    if hasattr(student, "forward_all_exits"):
+        logits_reflex, logits_limbic, logits_cortex, _ = student.forward_all_exits(input_ids)
+    else:
+        logits_cortex, _ = student(input_ids, force_depth=2)
+        logits_limbic, _ = student(input_ids, force_depth=1)
+        logits_reflex, _ = student(input_ids, force_depth=0)
 
     def _kl_loss(student_logits: torch.Tensor) -> torch.Tensor:
         # Align vocab slice if student & teacher differ in padding vocab length,

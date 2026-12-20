@@ -87,75 +87,6 @@ class _ZeroCopyPackedStack(torch.autograd.Function):
     """Zero-copy view of a packed [E, d_out, d_in] buffer linked cleanly to individual Parameter grads."""
 
     @staticmethod
-    def _get_te_grouped_linears(
-        self,
-        device: torch.device,
-        dtype: torch.dtype,
-        has_b1: bool,
-        has_b2: bool,
-    ) -> tuple[Any, Any]:
-        """Return zero-copy cached TE GroupedLinear pair bound to self.experts parameters."""
-        w1_ptrs = []
-        w2_ptrs = []
-        b1_ptrs = []
-        b2_ptrs = []
-        for e in self.experts:
-            sub1, sub2 = e[0], e[2]
-            w1 = getattr(getattr(sub1, "original_layer", sub1), "weight")
-            b1 = getattr(getattr(sub1, "original_layer", sub1), "bias", None)
-            w2 = getattr(getattr(sub2, "original_layer", sub2), "weight")
-            b2 = getattr(getattr(sub2, "original_layer", sub2), "bias", None)
-            w1_ptrs.append((w1.data_ptr(), b1.data_ptr() if b1 is not None else 0))
-            w2_ptrs.append((w2.data_ptr(), b2.data_ptr() if b2 is not None else 0))
-            b1_ptrs.append(b1)
-            b2_ptrs.append(b2)
-
-        sig = (
-            device.type,
-            device.index,
-            dtype,
-            self.num_experts,
-            self.dim,
-            self.hidden_dim,
-            has_b1,
-            has_b2,
-            tuple(w1_ptrs),
-            tuple(w2_ptrs),
-        )
-        cached = self.__dict__.get("_te_grouped_cache")
-        if cached is not None and cached[0] == sig:
-            te_w1, te_w2 = cached[1], cached[2]
-        else:
-            te_w1 = _te.GroupedLinear(
-                self.num_experts,
-                self.dim,
-                self.hidden_dim,
-                bias=has_b1,
-                params_dtype=dtype,
-            ).to(device)
-            te_w2 = _te.GroupedLinear(
-                self.num_experts,
-                self.hidden_dim,
-                self.dim,
-                bias=has_b2,
-                params_dtype=dtype,
-            ).to(device)
-            for idx, e in enumerate(self.experts):
-                sub1, sub2 = e[0], e[2]
-                w1 = getattr(getattr(sub1, "original_layer", sub1), "weight")
-                w2 = getattr(getattr(sub2, "original_layer", sub2), "weight")
-                setattr(te_w1, f"weight{idx}", w1)
-                setattr(te_w2, f"weight{idx}", w2)
-                if has_b1:
-                    setattr(te_w1, f"bias{idx}", b1_ptrs[idx])
-                if has_b2:
-                    setattr(te_w2, f"bias{idx}", b2_ptrs[idx])
-            self.__dict__["_te_grouped_cache"] = (sig, te_w1, te_w2)
-
-        te_w1.train(self.training)
-        te_w2.train(self.training)
-        return te_w1, te_w2
-
     def forward(ctx, packed_buf: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
         return packed_buf.view_as(packed_buf)
 
@@ -168,75 +99,6 @@ class _GroupedLinearFn(torch.autograd.Function):
     """Zero-padding grouped GEMM autograd wrapper over torch._grouped_mm."""
 
     @staticmethod
-    def _get_te_grouped_linears(
-        self,
-        device: torch.device,
-        dtype: torch.dtype,
-        has_b1: bool,
-        has_b2: bool,
-    ) -> tuple[Any, Any]:
-        """Return zero-copy cached TE GroupedLinear pair bound to self.experts parameters."""
-        w1_ptrs = []
-        w2_ptrs = []
-        b1_ptrs = []
-        b2_ptrs = []
-        for e in self.experts:
-            sub1, sub2 = e[0], e[2]
-            w1 = getattr(getattr(sub1, "original_layer", sub1), "weight")
-            b1 = getattr(getattr(sub1, "original_layer", sub1), "bias", None)
-            w2 = getattr(getattr(sub2, "original_layer", sub2), "weight")
-            b2 = getattr(getattr(sub2, "original_layer", sub2), "bias", None)
-            w1_ptrs.append((w1.data_ptr(), b1.data_ptr() if b1 is not None else 0))
-            w2_ptrs.append((w2.data_ptr(), b2.data_ptr() if b2 is not None else 0))
-            b1_ptrs.append(b1)
-            b2_ptrs.append(b2)
-
-        sig = (
-            device.type,
-            device.index,
-            dtype,
-            self.num_experts,
-            self.dim,
-            self.hidden_dim,
-            has_b1,
-            has_b2,
-            tuple(w1_ptrs),
-            tuple(w2_ptrs),
-        )
-        cached = self.__dict__.get("_te_grouped_cache")
-        if cached is not None and cached[0] == sig:
-            te_w1, te_w2 = cached[1], cached[2]
-        else:
-            te_w1 = _te.GroupedLinear(
-                self.num_experts,
-                self.dim,
-                self.hidden_dim,
-                bias=has_b1,
-                params_dtype=dtype,
-            ).to(device)
-            te_w2 = _te.GroupedLinear(
-                self.num_experts,
-                self.hidden_dim,
-                self.dim,
-                bias=has_b2,
-                params_dtype=dtype,
-            ).to(device)
-            for idx, e in enumerate(self.experts):
-                sub1, sub2 = e[0], e[2]
-                w1 = getattr(getattr(sub1, "original_layer", sub1), "weight")
-                w2 = getattr(getattr(sub2, "original_layer", sub2), "weight")
-                setattr(te_w1, f"weight{idx}", w1)
-                setattr(te_w2, f"weight{idx}", w2)
-                if has_b1:
-                    setattr(te_w1, f"bias{idx}", b1_ptrs[idx])
-                if has_b2:
-                    setattr(te_w2, f"bias{idx}", b2_ptrs[idx])
-            self.__dict__["_te_grouped_cache"] = (sig, te_w1, te_w2)
-
-        te_w1.train(self.training)
-        te_w2.train(self.training)
-        return te_w1, te_w2
-
     def forward(
         ctx,
         x_2d: torch.Tensor,
@@ -2086,6 +1948,49 @@ class MoE_FFN(nn.Module):
             shared_handled = True
         return out.view(1, -1), shared_handled
 
+    def attach_expert_pager(self, pager: Any, layer_idx: int) -> None:
+        """Attach an opt-in ``TieredMoEExpertPager`` for Hot/Warm/Cold routed expert serving."""
+        self.expert_pager = pager
+        self.pager_layer_idx = int(layer_idx)
+
+    def detach_expert_pager(self) -> None:
+        self.expert_pager = None
+        self.pager_layer_idx = -1
+
+    def export_experts_to_store(self, store_dir: str, layer_idx: int = 0) -> None:
+        from lucid_machines.runtime.expert_pager import TieredMoEExpertPager
+
+        states = {
+            (int(layer_idx), int(e_idx)): {
+                k: v.detach().to(device="cpu").contiguous() for k, v in exp.state_dict().items()
+            }
+            for e_idx, exp in enumerate(self.experts)
+        }
+        TieredMoEExpertPager.save_expert_store(store_dir, states)
+
+    def _run_paged_expert_functional(self, x_sel: torch.Tensor, state: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Execute a single routed expert functionally over fetched Hot/Warm/Cold tensors."""
+        dt = x_sel.dtype
+        if "gate_proj.weight" in state and "up_proj.weight" in state and "down_proj.weight" in state:
+            gw = state["gate_proj.weight"].to(dtype=dt)
+            gb = state["gate_proj.bias"].to(dtype=dt) if "gate_proj.bias" in state else None
+            uw = state["up_proj.weight"].to(dtype=dt)
+            ub = state["up_proj.bias"].to(dtype=dt) if "up_proj.bias" in state else None
+            dw = state["down_proj.weight"].to(dtype=dt)
+            db = state["down_proj.bias"].to(dtype=dt) if "down_proj.bias" in state else None
+            h = fast_swiglu(F.linear(x_sel, gw, gb), F.linear(x_sel, uw, ub))
+            return F.linear(h, dw, db)
+        # nn.Sequential expert: [0.weight, act, 2.weight]
+        w0 = state.get("0.weight")
+        w2 = state.get("2.weight")
+        if w0 is not None and w2 is not None:
+            b0 = state["0.bias"].to(dtype=dt) if "0.bias" in state else None
+            b2 = state["2.bias"].to(dtype=dt) if "2.bias" in state else None
+            h_pre = F.linear(x_sel, w0.to(dtype=dt), b0)
+            act_fn = self.experts[0][1] if (len(self.experts) > 0 and isinstance(self.experts[0], nn.Sequential)) else F.gelu
+            return F.linear(act_fn(h_pre), w2.to(dtype=dt), b2)
+        raise ValueError(f"Unsupported paged expert state keys: {sorted(state.keys())}")
+
     def sparse_forward(
         self,
         x: torch.Tensor,
@@ -2107,6 +2012,27 @@ class MoE_FFN(nn.Module):
         top_idx, weights = self._select_top_k(logits + self.expert_bias, gate_weights)
         if r_scale != 1.0:
             weights = weights * r_scale
+
+        # Opt-in three-tier paged expert execution (Hot VRAM -> Warm RAM -> Cold disk mmap)
+        pager = getattr(self, "expert_pager", None)
+        if pager is not None:
+            if torch.is_grad_enabled() and self.training:
+                raise RuntimeError("TieredMoEExpertPager functional execution is inference/eval-only.")
+            needed = sorted(set(top_idx.reshape(-1).tolist()))
+            fetched = pager.fetch_experts(int(getattr(self, "pager_layer_idx", 0)), needed)
+            out_flat = torch.zeros_like(flat_x)
+            for eid in needed:
+                mask = top_idx == eid
+                tok_idx, k_idx = mask.nonzero(as_tuple=True)
+                if tok_idx.numel() == 0:
+                    continue
+                x_e = flat_x[tok_idx]
+                y_e = self._run_paged_expert_functional(x_e, fetched[eid])
+                w_e = weights[tok_idx, k_idx].to(dtype=out_flat.dtype).unsqueeze(-1)
+                out_flat.index_add_(0, tok_idx, (y_e * w_e).to(dtype=out_flat.dtype))
+            if self.shared_expert and self.shared is not None:
+                out_flat = out_flat + (self.shared_scale * self.shared(flat_x)).to(dtype=out_flat.dtype)
+            return out_flat.view(B, T, D)
 
         is_seq_experts = all(isinstance(e, nn.Sequential) for e in self.experts)
         if (
@@ -2316,6 +2242,8 @@ class MoE_FFN(nn.Module):
         if (getattr(self, "dense_core_only", False) or r_scale <= 0.0) and self.shared_expert and self.shared is not None:
             return (self.shared_scale * self.shared(x)).to(x.dtype)
         is_capturing = bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
+        if not self.training and getattr(self, "expert_pager", None) is not None:
+            return self.sparse_forward(x, loop_context=loop_context, surprise_bonus=surprise_bonus)
         if (
             not self.training
             and not is_capturing
