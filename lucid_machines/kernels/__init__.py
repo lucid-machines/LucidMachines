@@ -2,7 +2,7 @@
 
 Co-optimizes speed and memory with fused Triton kernels on CUDA/Linux,
 native CUDA C++ kernels, and zero-crash analytical in-place PyTorch autograd kernels.
-Outperforms standard Unsloth baselines across speed, VRAM compression, and sequence length.
+Outperforms standard External Baseline baselines across speed, VRAM compression, and sequence length.
 """
 
 from __future__ import annotations

@@ -4,7 +4,7 @@ Provides automatic zero-crash dispatch between ultra-fast OpenAI Triton kernels
 (on Linux + CUDA), native CUDA C++ kernels, and high-performance analytical in-place
 autograd kernels (on Windows/CPU/MPS).
 
-Empowers LucidMachines to surpass Unsloth levels of throughput and memory compression across
+Empowers LucidMachines to surpass External Baseline levels of throughput and memory compression across
 both dense and sparse MoE architectures.
 """
 

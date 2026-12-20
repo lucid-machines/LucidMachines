@@ -52,7 +52,7 @@ _FineTuner = (
 LoRAConfig = _finetune_mod.LoRAConfig
 
 # =========================================================================
-# Native BitsAndBytes 8-bit AdamW (Unsloth Core Optimizer)
+# Native BitsAndBytes 8-bit AdamW (External Baseline Core Optimizer)
 # =========================================================================
 try:
     import bitsandbytes as bnb
@@ -62,11 +62,11 @@ except (ImportError, Exception):
     BnbAdamW8bit = None
 
 
-def get_unsloth_optimizer(trainable_params, lr=1e-3, weight_decay=0.01):
-    """Instantiates genuine native BitsAndBytes 8-bit AdamW used by Unsloth.
+def get_external_baseline_optimizer(trainable_params, lr=1e-3, weight_decay=0.01):
+    """Instantiates genuine native BitsAndBytes 8-bit AdamW used by External Baseline.
 
     CRITICAL REPRODUCIBILITY INVARIANT: Silent fallback to torch.optim.AdamW is forbidden.
-    If the selected stack is 'bnb_8bit' or 'unsloth', bitsandbytes must be installed and loadable.
+    If the selected stack is 'bnb_8bit' or 'external_baseline', bitsandbytes must be installed and loadable.
     """
     if BnbAdamW8bit is None:
         raise RuntimeError(
@@ -268,8 +268,8 @@ def run_benchmark_cell(
     # Instantiate Optimizer according to Stack and Mode
     if stack == "adamw":
         optimizer = torch.optim.AdamW(trainable_params, lr=1e-3, weight_decay=0.01)
-    elif stack in ("bnb_8bit", "unsloth"):
-        optimizer = get_unsloth_optimizer(trainable_params, lr=1e-3, weight_decay=0.01)
+    elif stack in ("bnb_8bit", "external_baseline"):
+        optimizer = get_external_baseline_optimizer(trainable_params, lr=1e-3, weight_decay=0.01)
     elif stack in ("triune", "lucid"):
         if task == "pretrain":
             optimizer = CentroidSteerOptimizer(
@@ -342,7 +342,7 @@ def run_benchmark_cell(
                 else:
                     out = active_model(x)
                     logits = out[0] if isinstance(out, tuple) else out
-                    if stack in ("bnb_8bit", "unsloth"):
+                    if stack in ("bnb_8bit", "external_baseline"):
                         loss = fast_cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1), chunk_size=512)
                     else:
                         loss = F.cross_entropy(logits.reshape(-1, vocab_size).float(), y.reshape(-1))
@@ -494,12 +494,12 @@ def generate_master_report(
         qr_rel = Path(
             os.path.relpath(bench_dir / "triangular_qr_residual_results.json", output_path.resolve().parent)
         ).as_posix()
-        unsloth_rel = Path(
-            os.path.relpath(bench_dir / "GENUINE_UNSLOTH_VS_TRIUNE_REPORT.md", output_path.resolve().parent)
+        external_rel = Path(
+            os.path.relpath(bench_dir / "EXTERNAL_BASELINE_VS_TRIUNE_REPORT.md", output_path.resolve().parent)
         ).as_posix()
     except ValueError:
         qr_rel = "benchmarks/triangular_qr_residual_results.json"
-        unsloth_rel = "benchmarks/GENUINE_UNSLOTH_VS_TRIUNE_REPORT.md"
+        external_rel = "benchmarks/EXTERNAL_BASELINE_VS_TRIUNE_REPORT.md"
 
     md = f"""# Lucid Machines vs. BitsAndBytes 8-bit AdamW vs. Standard AdamW — Master 3x2x2 Competitive Matrix
 
@@ -523,7 +523,7 @@ def generate_master_report(
 > 2. **Full-Stack Systems Benchmark (Section 2)**: Evaluates complete execution pipelines where Lucid Machines activates its fused Chunked Cross-Entropy and Fused LoRA kernels against standard PyTorch and BitsAndBytes 8-bit baselines.
 > 3. **Microbenchmark Scope vs. Convergence Evidence**: 15 timed steps are designed strictly for steady-state step latency, throughput, and PyTorch allocator peak memory profiling. **For rigorous statistical convergence and loss equivalence testing, see the 12-seed, 4-Latin-square, 600-step evaluation in [`benchmarks/triangular_qr_residual_results.json`]({qr_rel})** (which proves Schuirmann TOST equivalence within $\\pm 0.01$ nats, $p = 1.52 \\times 10^{-7}$).
 > 4. **Memory Accounting**: All memory metrics report PyTorch CUDA allocator measurements (`torch.cuda.max_memory_allocated()` / `torch.cuda.max_memory_reserved()`), measuring allocated tensor memory and caching-allocator pool in an isolated OS subprocess, distinct from physical CUDA driver context footprint.
-> 5. **Competitor Baseline Scope**: Category B tests native `bitsandbytes.optim.AdamW8bit` (the core 8-bit optimizer used by Unsloth) on identical Triune model architectures. For full framework testing with Unsloth's custom Triton LoRA/RoPE kernels, see [`benchmarks/GENUINE_UNSLOTH_VS_TRIUNE_REPORT.md`]({unsloth_rel}).
+> 5. **Competitor Baseline Scope**: Category B tests native `bitsandbytes.optim.AdamW8bit` (the core 8-bit optimizer used by External Baseline) on identical Triune model architectures. For full framework testing with the external baseline's custom Triton LoRA/RoPE kernels, see [`benchmarks/EXTERNAL_BASELINE_VS_TRIUNE_REPORT.md`]({external_rel}).
 > 6. **MFU Reference**: Estimated against a 140 TFLOP/s theoretical peak reference for dense BF16 Tensor Core throughput on NVIDIA GeForce RTX 5070 Laptop GPU (~2.3 GHz boost $\\times$ 64 FP16/BF16 Tensor Core MACs per SM).
 
 ---
@@ -553,7 +553,7 @@ In this controlled ablation, **all models and loss functions are strictly identi
             if r["stack"] in ("triune", "lucid")
             else (
                 f"BitsAndBytes 8-bit AdamW (`{r.get('optimizer', 'AdamW8bit')}`)"
-                if r["stack"] in ("bnb_8bit", "unsloth")
+                if r["stack"] in ("bnb_8bit", "external_baseline")
                 else f"Standard AdamW (`{r.get('optimizer', 'AdamW')}`)"
             )
         )
@@ -586,7 +586,7 @@ In this controlled ablation, **all models and loss functions are strictly identi
             if r["stack"] in ("triune", "lucid")
             else (
                 f"BitsAndBytes 8-bit AdamW (`{r.get('optimizer', 'AdamW8bit')}`)"
-                if r["stack"] in ("bnb_8bit", "unsloth")
+                if r["stack"] in ("bnb_8bit", "external_baseline")
                 else f"Standard AdamW (`{r.get('optimizer', 'AdamW')}`)"
             )
         )
@@ -626,7 +626,7 @@ Evaluates complete framework pipelines: Lucid Machines utilizes Chunked Vocabula
                 if r["stack"] in ("triune", "lucid")
                 else (
                     "BitsAndBytes 8-bit Stack (Fast CE + 8-bit AdamW)"
-                    if r["stack"] in ("bnb_8bit", "unsloth")
+                    if r["stack"] in ("bnb_8bit", "external_baseline")
                     else "Standard PyTorch Stack (PyTorch CE + AdamW)"
                 )
             )
@@ -659,7 +659,7 @@ Evaluates complete framework pipelines: Lucid Machines utilizes Chunked Vocabula
                 if r["stack"] in ("triune", "lucid")
                 else (
                     "BitsAndBytes 8-bit Stack (Fast CE + 8-bit AdamW)"
-                    if r["stack"] in ("bnb_8bit", "unsloth")
+                    if r["stack"] in ("bnb_8bit", "external_baseline")
                     else "Standard PyTorch Stack (PyTorch CE + AdamW)"
                 )
             )

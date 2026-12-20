@@ -6,7 +6,7 @@ Guarantees:
 3. All reports include valid hardware metadata (GPU model, VRAM capacity, CUDA, PyTorch).
 4. Mathematical consistency: tokens/sec == (batch_size * seq_len) / latency_sec within numerical tolerances.
 5. Monotonic hierarchy: Reflex exit latency < Limbic exit latency < Cortex exit latency.
-6. Real baseline integrity: PyTorch AdamW and BitsAndBytes 8-bit AdamW (Unsloth) are verified.
+6. Real baseline integrity: PyTorch AdamW and BitsAndBytes 8-bit AdamW (External Baseline) are verified.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class BenchmarkValidityTest(unittest.TestCase):
             "long_context_results.json",
             "layer_streaming_results.json",
             "master_matrix_results.json",
-            "genuine_unsloth_vs_triune_results.json",
+            "external_baseline_vs_triune_results.json",
         ]
         for fname in required_files:
             fpath = BENCHMARK_DIR / fname
@@ -53,7 +53,7 @@ class BenchmarkValidityTest(unittest.TestCase):
             "long_context_results.json",
             "layer_streaming_results.json",
             "master_matrix_results.json",
-            "genuine_unsloth_vs_triune_results.json",
+            "external_baseline_vs_triune_results.json",
         ]
         for fname in files_with_hw:
             fpath = BENCHMARK_DIR / fname
@@ -226,7 +226,7 @@ class BenchmarkValidityTest(unittest.TestCase):
             self.assertTrue(hasattr(bnb.optim, "AdamW8bit"), "BitsAndBytes AdamW8bit must exist")
         except ImportError:
             if torch.cuda.is_available():
-                self.fail("BitsAndBytes must be installed and functional for Unsloth baselines on CUDA")
+                self.fail("BitsAndBytes must be installed and functional for External Baseline baselines on CUDA")
             self.skipTest("bitsandbytes not installed on CPU-only environment")
 
     def test_master_matrix_provenance_and_competitor_integrity(self):
@@ -255,14 +255,14 @@ class BenchmarkValidityTest(unittest.TestCase):
             self.assertFalse(math.isnan(cell["peak_vram_mb"]))
             if cell["stack"] == "adamw":
                 self.assertIn("AdamW", cell["optimizer"])
-            elif cell["stack"] in ("unsloth", "bnb_8bit"):
+            elif cell["stack"] in ("external_baseline", "bnb_8bit"):
                 self.assertIn("AdamW8bit", cell["optimizer"])
             elif cell["stack"] == "triune" and cell["task"] == "pretrain":
                 self.assertIn("CentroidSteer", cell["optimizer"])
 
-    def test_genuine_unsloth_results_validity(self):
-        """Verifies genuine Unsloth vs Triune benchmark provenance, metrics, and parameters."""
-        fpath = BENCHMARK_DIR / "genuine_unsloth_vs_triune_results.json"
+    def test_external_baseline_results_validity(self):
+        """Verifies external baseline vs Triune benchmark provenance, metrics, and parameters."""
+        fpath = BENCHMARK_DIR / "external_baseline_vs_triune_results.json"
         with open(fpath, "r", encoding="utf-8") as f:
             data = json.load(f)
 
@@ -275,7 +275,7 @@ class BenchmarkValidityTest(unittest.TestCase):
         self.assertEqual(len(results), 7, "Must have exactly 7 benchmark cells")
 
         frameworks = {r["framework"] for r in results}
-        self.assertEqual(frameworks, {"pytorch", "unsloth", "triune"})
+        self.assertEqual(frameworks, {"pytorch", "external_baseline", "triune"})
 
         for r in results:
             self.assertGreater(r["step_time_ms"], 0.0)
@@ -283,7 +283,7 @@ class BenchmarkValidityTest(unittest.TestCase):
             self.assertGreater(r["peak_vram_mb"], 0.0)
             self.assertFalse(math.isnan(r["step_time_ms"]))
             self.assertFalse(math.isnan(r["peak_vram_mb"]))
-            if r["framework"] == "unsloth":
+            if r["framework"] == "external_baseline":
                 self.assertEqual(r["optimizer"], "AdamW8bit")
             elif r["framework"] == "triune" and r["task"] == "pretrain":
                 self.assertIn("CentroidSteer", r["optimizer"])

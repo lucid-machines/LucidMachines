@@ -8598,7 +8598,7 @@ if HAS_FASTAPI:
         return round(elapsed_ms, 4), None
 
     def _execute_live_kernel_benchmarks(mode: str = "quick") -> Dict[str, Any]:
-        """Run genuine micro-benchmarks across all 7 Triune kernels against PyTorch (and Unsloth if CUDA+available)."""
+        """Run genuine micro-benchmarks across all 7 Triune kernels against PyTorch (and External Baseline if CUDA+available)."""
         if not HAS_TORCH:
             return {
                 "status": "unavailable",
@@ -8610,7 +8610,7 @@ if HAS_FASTAPI:
                 "backend": "unavailable",
                 "vram_measured": False,
                 "triune_kernel_path": None,
-                "unsloth_baseline": {
+                "external_baseline": {
                     "status": "unavailable",
                     "available": False,
                     "speedup": None,
@@ -8668,31 +8668,31 @@ if HAS_FASTAPI:
 
         import sys
 
-        unsloth_ce_fn = None
-        unsloth_norm_fn = None
-        unsloth_swiglu_fn = None
+        external_ce_fn = None
+        external_norm_fn = None
+        external_swiglu_fn = None
         if not use_cuda:
-            unsloth_reason = "CPU host mode"
+            external_reason = "CPU host mode"
         elif mode_norm != "full" and "unsloth" not in sys.modules:
-            unsloth_reason = "Unsloth comparison deferred in quick mode (pass mode='full' to benchmark Unsloth)."
+            external_reason = "External Baseline comparison deferred in quick mode (pass mode='full' to benchmark External Baseline)."
         else:
-            unsloth_reason = "unsloth not installed"
+            external_reason = "external baseline not installed"
             try:
                 from unsloth.kernels.cross_entropy_loss import fast_cross_entropy_loss as _u_ce
 
-                unsloth_ce_fn = _u_ce
+                external_ce_fn = _u_ce
             except Exception as exc:
-                unsloth_reason = str(exc)
+                external_reason = str(exc)
             try:
                 from unsloth.kernels.rms_layernorm import fast_rms_layernorm as _u_norm
 
-                unsloth_norm_fn = _u_norm
+                external_norm_fn = _u_norm
             except Exception:
                 pass
             try:
                 from unsloth.kernels.swiglu import swiglu_fg_kernel as _u_swiglu
 
-                unsloth_swiglu_fn = _u_swiglu
+                external_swiglu_fn = _u_swiglu
             except Exception:
                 pass
 
@@ -8702,15 +8702,15 @@ if HAS_FASTAPI:
             key: str,
             triune_fn,
             pytorch_fn,
-            unsloth_fn=None,
+            external_fn=None,
         ) -> None:
             t_ms, t_vram = _measure_kernel_op(triune_fn, use_cuda=use_cuda, warmup=warmup, reps=reps)
             p_ms, p_vram = _measure_kernel_op(pytorch_fn, use_cuda=use_cuda, warmup=warmup, reps=reps)
             u_ms: Optional[float] = None
             u_vram: Optional[float] = None
-            if unsloth_fn is not None:
+            if external_fn is not None:
                 try:
-                    u_ms, u_vram = _measure_kernel_op(unsloth_fn, use_cuda=use_cuda, warmup=warmup, reps=reps)
+                    u_ms, u_vram = _measure_kernel_op(external_fn, use_cuda=use_cuda, warmup=warmup, reps=reps)
                 except Exception:
                     u_ms, u_vram = None, None
             speedup = round(p_ms / max(t_ms, 1e-6), 3) if t_ms > 0 else None
@@ -8721,11 +8721,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": t_ms,
                 "pytorch_ms": p_ms,
-                "unsloth_ms": u_ms,
+                "external_ms": u_ms,
                 "speedup_vs_pytorch": speedup,
                 "triune_vram_mb": t_vram,
                 "pytorch_vram_mb": p_vram,
-                "unsloth_vram_mb": u_vram,
+                "external_vram_mb": u_vram,
                 "vram_saved_pct": vram_saved,
                 "measured_at": measured_at,
             }
@@ -8743,15 +8743,15 @@ if HAS_FASTAPI:
                 logits = torch.nn.functional.linear(ce_h, ce_w)
                 return torch.nn.functional.cross_entropy(logits.float(), ce_y)
 
-            _unsloth_ce = None
-            if unsloth_ce_fn is not None:
-                def _unsloth_ce_call():
+            _external_ce = None
+            if external_ce_fn is not None:
+                def _external_ce_call():
                     logits = torch.nn.functional.linear(ce_h, ce_w)
-                    return unsloth_ce_fn(logits.unsqueeze(0), ce_y.unsqueeze(0))
+                    return external_ce_fn(logits.unsqueeze(0), ce_y.unsqueeze(0))
 
-                _unsloth_ce = _unsloth_ce_call
+                _external_ce = _external_ce_call
 
-            _record_kernel("fast_cross_entropy", _triune_ce, _pytorch_ce, _unsloth_ce)
+            _record_kernel("fast_cross_entropy", _triune_ce, _pytorch_ce, _external_ce)
 
             # 2. fast_rmsnorm
             rn_x = torch.randn(norm_b, norm_s, norm_d, device=device, dtype=dtype)
@@ -8764,17 +8764,17 @@ if HAS_FASTAPI:
                 xf = rn_x.float()
                 return (xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + 1e-6)).to(rn_x.dtype) * rn_w
 
-            _unsloth_rn = None
-            if unsloth_norm_fn is not None:
+            _external_rn = None
+            if external_norm_fn is not None:
                 class _NormStub:
                     def __init__(self, w):
                         self.weight = w
                         self.variance_epsilon = 1e-6
 
                 _rn_stub = _NormStub(rn_w)
-                _unsloth_rn = lambda: unsloth_norm_fn(_rn_stub, rn_x)
+                _external_rn = lambda: external_norm_fn(_rn_stub, rn_x)
 
-            _record_kernel("fast_rmsnorm", _triune_rn, _pytorch_rn, _unsloth_rn)
+            _record_kernel("fast_rmsnorm", _triune_rn, _pytorch_rn, _external_rn)
 
             # 3. fast_swiglu
             sw_g = torch.randn(norm_b, norm_s, norm_d * 2, device=device, dtype=dtype)
@@ -8786,8 +8786,8 @@ if HAS_FASTAPI:
             def _pytorch_sw():
                 return torch.nn.functional.silu(sw_g) * sw_u
 
-            _unsloth_sw = (lambda: unsloth_swiglu_fn(sw_g, sw_u)) if unsloth_swiglu_fn is not None else None
-            _record_kernel("fast_swiglu", _triune_sw, _pytorch_sw, _unsloth_sw)
+            _external_sw = (lambda: external_swiglu_fn(sw_g, sw_u)) if external_swiglu_fn is not None else None
+            _record_kernel("fast_swiglu", _triune_sw, _pytorch_sw, _external_sw)
 
             # 4. fast_gla
             gl_q = torch.randn(gla_b, gla_t, gla_h, gla_hd, device=device, dtype=dtype)
@@ -8866,22 +8866,22 @@ if HAS_FASTAPI:
             else None
         )
 
-        unsloth_matched = [v for v in per_kernel.values() if v.get("unsloth_ms") is not None]
-        if unsloth_matched:
-            u_total_ms = round(sum(float(v["unsloth_ms"]) for v in unsloth_matched), 3)
-            p_matched_ms = sum(float(v["pytorch_ms"]) for v in unsloth_matched)
+        external_matched = [v for v in per_kernel.values() if v.get("external_ms") is not None]
+        if external_matched:
+            u_total_ms = round(sum(float(v["external_ms"]) for v in external_matched), 3)
+            p_matched_ms = sum(float(v["pytorch_ms"]) for v in external_matched)
             u_speedup = round(p_matched_ms / max(u_total_ms, 1e-6), 3)
-            u_vram_vals = [float(v["unsloth_vram_mb"]) for v in unsloth_matched if v.get("unsloth_vram_mb") is not None]
-            p_u_vram_vals = [float(v["pytorch_vram_mb"]) for v in unsloth_matched if v.get("pytorch_vram_mb") is not None]
+            u_vram_vals = [float(v["external_vram_mb"]) for v in external_matched if v.get("external_vram_mb") is not None]
+            p_u_vram_vals = [float(v["pytorch_vram_mb"]) for v in external_matched if v.get("pytorch_vram_mb") is not None]
             u_vram_red_pct = (
                 round(((sum(p_u_vram_vals) - sum(u_vram_vals)) / sum(p_u_vram_vals)) * 100.0, 2)
                 if (use_cuda and p_u_vram_vals and sum(p_u_vram_vals) > 0.0)
                 else None
             )
-            unsloth_baseline = {
+            external_baseline = {
                 "status": "measured",
                 "available": True,
-                "kernels_measured": len(unsloth_matched),
+                "kernels_measured": len(external_matched),
                 "speedup": u_speedup,
                 "vram_reduction_pct": u_vram_red_pct,
                 "total_time_ms": u_total_ms,
@@ -8890,13 +8890,13 @@ if HAS_FASTAPI:
         else:
             u_speedup = None
             u_vram_red_pct = None
-            unsloth_baseline = {
+            external_baseline = {
                 "status": "unavailable",
                 "available": False,
                 "speedup": None,
                 "vram_reduction_pct": None,
                 "total_time_ms": None,
-                "reason": unsloth_reason,
+                "reason": external_reason,
             }
 
         benchmarks_vs_baselines = {
@@ -8906,8 +8906,8 @@ if HAS_FASTAPI:
             "measured_at": measured_at,
             "triune_native_speedup": overall_speedup,
             "triune_vram_reduction_pct": triune_vram_red_pct,
-            "unsloth_speedup": u_speedup,
-            "unsloth_vram_reduction_pct": u_vram_red_pct,
+            "external_speedup": u_speedup,
+            "external_vram_reduction_pct": u_vram_red_pct,
             "vanilla_pytorch_speedup": 1.0,
         }
 
@@ -8928,7 +8928,7 @@ if HAS_FASTAPI:
                 "peak_vram_mb": triune_peak_vram,
                 "vram_reduction_pct": triune_vram_red_pct,
             },
-            "unsloth_baseline": unsloth_baseline,
+            "external_baseline": external_baseline,
             "standard_pytorch": {
                 "status": "measured",
                 "speedup": 1.0,
@@ -8958,11 +8958,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": ce_last.get("triune_time_ms"),
                 "pytorch_ms": ce_last.get("standard_time_ms"),
-                "unsloth_ms": ce_last.get("unsloth_time_ms"),
+                "external_ms": ce_last.get("external_time_ms"),
                 "speedup_vs_pytorch": ce_last.get("speedup"),
                 "triune_vram_mb": ce_last.get("triune_vram_mb"),
                 "pytorch_vram_mb": ce_last.get("standard_vram_mb"),
-                "unsloth_vram_mb": ce_last.get("unsloth_vram_mb"),
+                "external_vram_mb": ce_last.get("external_vram_mb"),
                 "vram_saved_pct": ce_last.get("vram_saved_pct"),
                 "measured_at": mtime_iso,
             }
@@ -8973,11 +8973,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": rn_t,
                 "pytorch_ms": rn_p,
-                "unsloth_ms": fused.get("unsloth_norm_time_ms"),
+                "external_ms": fused.get("external_norm_time_ms"),
                 "speedup_vs_pytorch": round(float(rn_p) / max(float(rn_t), 1e-6), 3) if (rn_p and rn_t) else fused.get("norm_speedup"),
                 "triune_vram_mb": fused.get("triune_norm_vram_mb"),
                 "pytorch_vram_mb": fused.get("standard_norm_vram_mb"),
-                "unsloth_vram_mb": fused.get("unsloth_norm_vram_mb"),
+                "external_vram_mb": fused.get("external_norm_vram_mb"),
                 "vram_saved_pct": fused.get("norm_vram_saved_pct"),
                 "measured_at": mtime_iso,
             }
@@ -8989,11 +8989,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": sw_t,
                 "pytorch_ms": sw_p,
-                "unsloth_ms": fused.get("unsloth_swiglu_time_ms"),
+                "external_ms": fused.get("external_swiglu_time_ms"),
                 "speedup_vs_pytorch": fused.get("swiglu_speedup"),
                 "triune_vram_mb": sw_t_v,
                 "pytorch_vram_mb": sw_p_v,
-                "unsloth_vram_mb": fused.get("unsloth_swiglu_vram_mb"),
+                "external_vram_mb": fused.get("external_swiglu_vram_mb"),
                 "vram_saved_pct": round(((float(sw_p_v) - float(sw_t_v)) / float(sw_p_v)) * 100.0, 2)
                 if (sw_p_v and sw_t_v is not None)
                 else None,
@@ -9004,11 +9004,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": gla_last.get("triune_gla_time_ms"),
                 "pytorch_ms": gla_last.get("standard_time_ms"),
-                "unsloth_ms": None,
+                "external_ms": None,
                 "speedup_vs_pytorch": gla_last.get("speedup"),
                 "triune_vram_mb": gla_last.get("triune_vram_mb"),
                 "pytorch_vram_mb": gla_last.get("standard_vram_mb"),
-                "unsloth_vram_mb": None,
+                "external_vram_mb": None,
                 "vram_saved_pct": gla_last.get("vram_saved_pct"),
                 "measured_at": mtime_iso,
             }
@@ -9019,11 +9019,11 @@ if HAS_FASTAPI:
                 "status": "measured",
                 "triune_ms": m_t,
                 "pytorch_ms": s_p,
-                "unsloth_ms": None,
+                "external_ms": None,
                 "speedup_vs_pytorch": round(float(s_p) / max(float(m_t), 1e-6), 3) if (m_t and s_p) else opt.get("subspace_algo_speedup"),
                 "triune_vram_mb": opt.get("centroid_steer_state_mb"),
                 "pytorch_vram_mb": opt.get("adamw_fp32_state_mb"),
-                "unsloth_vram_mb": None,
+                "external_vram_mb": None,
                 "vram_saved_pct": opt.get("memory_reduction_vs_fp32_pct"),
                 "measured_at": mtime_iso,
             }
@@ -9035,11 +9035,11 @@ if HAS_FASTAPI:
                     "status": "not_in_artifact",
                     "triune_ms": None,
                     "pytorch_ms": None,
-                    "unsloth_ms": None,
+                    "external_ms": None,
                     "speedup_vs_pytorch": None,
                     "triune_vram_mb": None,
                     "pytorch_vram_mb": None,
-                    "unsloth_vram_mb": None,
+                    "external_vram_mb": None,
                     "vram_saved_pct": None,
                     "measured_at": mtime_iso,
                 },
@@ -9053,22 +9053,22 @@ if HAS_FASTAPI:
         vram_saved_vals = [float(v["vram_saved_pct"]) for v in per_kernel.values() if v.get("vram_saved_pct") is not None]
         avg_vram_saved = round(sum(vram_saved_vals) / len(vram_saved_vals), 2) if vram_saved_vals else None
 
-        unsloth_rows = [v for v in per_kernel.values() if v.get("unsloth_ms") is not None]
-        if unsloth_rows:
-            u_total = round(sum(float(v["unsloth_ms"]) for v in unsloth_rows), 3)
-            p_u_total = sum(float(v["pytorch_ms"]) for v in unsloth_rows if v.get("pytorch_ms") is not None)
+        external_rows = [v for v in per_kernel.values() if v.get("external_ms") is not None]
+        if external_rows:
+            u_total = round(sum(float(v["external_ms"]) for v in external_rows), 3)
+            p_u_total = sum(float(v["pytorch_ms"]) for v in external_rows if v.get("pytorch_ms") is not None)
             u_speedup = round(p_u_total / max(u_total, 1e-6), 3) if u_total > 0 and p_u_total > 0 else None
-            u_vram_vals = [float(v["unsloth_vram_mb"]) for v in unsloth_rows if v.get("unsloth_vram_mb") is not None]
-            p_u_vram_vals = [float(v["pytorch_vram_mb"]) for v in unsloth_rows if v.get("pytorch_vram_mb") is not None]
+            u_vram_vals = [float(v["external_vram_mb"]) for v in external_rows if v.get("external_vram_mb") is not None]
+            p_u_vram_vals = [float(v["pytorch_vram_mb"]) for v in external_rows if v.get("pytorch_vram_mb") is not None]
             u_vram_red = (
                 round(((sum(p_u_vram_vals) - sum(u_vram_vals)) / sum(p_u_vram_vals)) * 100.0, 2)
                 if (p_u_vram_vals and sum(p_u_vram_vals) > 0)
                 else None
             )
-            unsloth_baseline = {
+            external_baseline = {
                 "status": "measured",
                 "available": True,
-                "kernels_measured": len(unsloth_rows),
+                "kernels_measured": len(external_rows),
                 "speedup": u_speedup,
                 "vram_reduction_pct": u_vram_red,
                 "total_time_ms": u_total,
@@ -9077,7 +9077,7 @@ if HAS_FASTAPI:
         else:
             u_speedup = None
             u_vram_red = None
-            unsloth_baseline = {
+            external_baseline = {
                 "status": "unavailable",
                 "available": False,
                 "speedup": None,
@@ -9093,8 +9093,8 @@ if HAS_FASTAPI:
             "measured_at": mtime_iso,
             "triune_native_speedup": speedup,
             "triune_vram_reduction_pct": avg_vram_saved,
-            "unsloth_speedup": u_speedup,
-            "unsloth_vram_reduction_pct": u_vram_red,
+            "external_speedup": u_speedup,
+            "external_vram_reduction_pct": u_vram_red,
             "vanilla_pytorch_speedup": 1.0,
         }
 
@@ -9111,7 +9111,7 @@ if HAS_FASTAPI:
                     "total_time_ms": total_t,
                     "vram_reduction_pct": avg_vram_saved,
                 },
-                "unsloth_baseline": unsloth_baseline,
+                "external_baseline": external_baseline,
                 "standard_pytorch": {
                     "status": "measured",
                     "speedup": 1.0,
@@ -9194,7 +9194,7 @@ if HAS_FASTAPI:
             "source": "none",
             "measured_at": None,
             "triune_kernel_path": None,
-            "unsloth_baseline": None,
+            "external_baseline": None,
             "standard_pytorch": None,
             "per_kernel_timings": {},
             "message": "Run POST /v1/engine/benchmarks/run or python scripts/benchmark_competitors.py to generate live benchmarks.",

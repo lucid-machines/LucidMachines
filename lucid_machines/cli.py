@@ -434,7 +434,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     serve_parser.add_argument("--cartridge", default=None, help="Seed served Junkie model with a memory cartridge")
     serve_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
 
-    # 2b. Launch command (Strata/PolyStrata one-command serve UX)
+    # 2b. Launch command (one-command local serve UX)
     launch_parser = subparsers.add_parser(
         "launch",
         help="Load a model (HF, GGUF, Ollama, checkpoint, or preset) and serve OpenAI + Anthropic APIs",
@@ -484,7 +484,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "pull",
         help="Download a Hugging Face model repository or single GGUF file locally",
     )
-    pull_parser.add_argument("repo_id", help="Hugging Face repo ID (e.g. unsloth/Qwen2.5-3B-Instruct-GGUF)")
+    pull_parser.add_argument("repo_id", help="Hugging Face repo ID (e.g. Qwen/Qwen2.5-3B-Instruct-GGUF)")
     pull_parser.add_argument("--file", default=None, help="Specific filename to download (e.g. model-Q4_K_M.gguf)")
     pull_parser.add_argument("--revision", default="main", help="Git revision/branch/tag (default: main)")
     pull_parser.add_argument("--local-dir", default=None, help="Optional target directory")

@@ -2,7 +2,7 @@
 """Benchmark Category B: Training-Step & Optimizer Microbenchmarks.
 
 Rigorous comparison between CentroidSteerOptimizer, Muon, PyTorch AdamW,
-and bitsandbytes/Unsloth 8-bit AdamW (when available).
+and bitsandbytes/External Baseline 8-bit AdamW (when available).
 
 Measures:
 - Experiment A: Exact optimizer state memory footprint (MB)

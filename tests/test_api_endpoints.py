@@ -742,7 +742,7 @@ class TestStudioApiEndpoints(unittest.TestCase):
         self.assertIn("memory", data)
         for field in ("steer_mode", "num_steer_dirs", "steer_update_gap", "steer_scale", "use_rms_steer"):
             self.assertIn(field, data)
-        self.assertNotIn("comparison_vs_unsloth", data)
+        self.assertNotIn("comparison_vs_external", data)
         self.assertNotIn("triune/kernels/fast_muon.py", response.text)
 
 

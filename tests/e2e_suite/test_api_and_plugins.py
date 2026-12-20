@@ -699,7 +699,7 @@ def test_t1_f5_engine_benchmarks_and_run_structured_payload(
     assert get_status == 200, get_data
     expected_keys = {
         "triune_kernel_path",
-        "unsloth_baseline",
+        "external_baseline",
         "standard_pytorch",
         "per_kernel_timings",
         "cross_entropy",

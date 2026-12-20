@@ -2,7 +2,7 @@
 
 Performs rigorous empirical benchmarks comparing Lucid Machines components against
 industry standards and competitors (Vanilla PyTorch, Hugging Face baselines,
-Unsloth / Liger Kernel architectures, and standard fixed-depth LLMs).
+External Baseline / Liger Kernel architectures, and standard fixed-depth LLMs).
 
 Measures:
 1. Fused Chunked Cross-Entropy vs Standard PyTorch Cross-Entropy (VRAM & Latency)
@@ -108,17 +108,17 @@ def benchmark_call(
 # =========================================================================
 def run_cross_entropy_benchmark(device: torch.device, dtype: torch.dtype) -> Dict[str, Any]:
     print("\n" + "=" * 78)
-    print(" [BENCHMARK 1] Fused Chunked CE vs PyTorch CE & Unsloth (fast_cross_entropy_loss)")
+    print(" [BENCHMARK 1] Fused Chunked CE vs PyTorch CE & External Baseline (fast_cross_entropy_loss)")
     print("=" * 78)
     results = []
 
     try:
-        from unsloth.kernels.cross_entropy_loss import fast_cross_entropy_loss as unsloth_ce
+        from unsloth.kernels.cross_entropy_loss import fast_cross_entropy_loss as external_ce
 
-        has_unsloth_ce = device.type == "cuda"
+        has_external_ce = device.type == "cuda"
     except Exception:
-        unsloth_ce = None
-        has_unsloth_ce = False
+        external_ce = None
+        has_external_ce = False
 
     # Test configurations: sequence lengths N tokens, vocab V = 32,000, hidden D = 384
     seq_configs = [2048, 4096, 8192]
@@ -148,24 +148,24 @@ def run_cross_entropy_benchmark(device: torch.device, dtype: torch.dtype) -> Dic
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-        # 2. Genuine Unsloth fast_cross_entropy_loss baseline (still materializes [1, N, V] logits from LM head)
-        unsloth_time, unsloth_vram = None, None
-        if has_unsloth_ce:
+        # 2. External Baseline fast_cross_entropy_loss baseline (still materializes [1, N, V] logits from LM head)
+        external_time, external_vram = None, None
+        if has_external_ce:
             torch.manual_seed(42)
             head_un = nn.Linear(hidden_dim, vocab_size, bias=False, device=device, dtype=dtype)
             h_un = torch.randn(N, hidden_dim, device=device, dtype=dtype, requires_grad=True)
             y_un = torch.randint(0, vocab_size, (N,), device=device, dtype=torch.long)
 
-            def run_unsloth():
+            def run_external_baseline():
                 head_un.zero_grad(set_to_none=True)
                 if h_un.grad is not None:
                     h_un.grad = None
                 logits = head_un(h_un).unsqueeze(0)
-                loss = unsloth_ce(logits, y_un.unsqueeze(0))
+                loss = external_ce(logits, y_un.unsqueeze(0))
                 loss.backward()
 
-            unsloth_time, unsloth_vram = benchmark_call(
-                run_unsloth, warmup=3, reps=8, device=device, subtract_baseline=True
+            external_time, external_vram = benchmark_call(
+                run_external_baseline, warmup=3, reps=8, device=device, subtract_baseline=True
             )
             del head_un, h_un, y_un
             torch.cuda.empty_cache()
@@ -209,10 +209,10 @@ def run_cross_entropy_benchmark(device: torch.device, dtype: torch.dtype) -> Dic
 
         vram_saved_pct = round(((std_vram - triune_vram) / max(std_vram, 1e-6)) * 100.0, 1)
         speedup = round(std_time / max(triune_time, 1e-6), 2)
-        speedup_vs_unsloth = round(unsloth_time / max(triune_time, 1e-6), 2) if unsloth_time is not None else None
-        vram_saved_vs_unsloth_pct = (
-            round(((unsloth_vram - triune_vram) / max(unsloth_vram, 1e-6)) * 100.0, 1)
-            if unsloth_vram is not None
+        speedup_vs_external = round(external_time / max(triune_time, 1e-6), 2) if external_time is not None else None
+        vram_saved_vs_external_pct = (
+            round(((external_vram - triune_vram) / max(external_vram, 1e-6)) * 100.0, 1)
+            if external_vram is not None
             else None
         )
 
@@ -221,30 +221,30 @@ def run_cross_entropy_benchmark(device: torch.device, dtype: torch.dtype) -> Dic
                 "tokens": N,
                 "vocab": vocab_size,
                 "standard_time_ms": round(std_time, 2),
-                "unsloth_time_ms": round(unsloth_time, 2) if unsloth_time is not None else None,
+                "external_time_ms": round(external_time, 2) if external_time is not None else None,
                 "triune_time_ms": round(triune_time, 2),
                 "speedup": speedup,
-                "speedup_vs_unsloth": speedup_vs_unsloth,
+                "speedup_vs_external": speedup_vs_external,
                 "standard_vram_mb": round(std_vram, 1),
-                "unsloth_vram_mb": round(unsloth_vram, 1) if unsloth_vram is not None else None,
+                "external_vram_mb": round(external_vram, 1) if external_vram is not None else None,
                 "triune_vram_mb": round(triune_vram, 1),
                 "vram_saved_pct": vram_saved_pct,
-                "vram_saved_vs_unsloth_pct": vram_saved_vs_unsloth_pct,
+                "vram_saved_vs_external_pct": vram_saved_vs_external_pct,
                 "loss_parity_diff": f"{loss_diff:.2e}",
                 "grad_parity_diff": f"{grad_diff:.2e}",
             }
         )
         print(f"  Standard PyTorch: {std_time:.2f} ms | Delta Peak VRAM: {std_vram:.1f} MB")
-        if unsloth_time is not None:
-            print(f"  Unsloth Fused CE: {unsloth_time:.2f} ms | Delta Peak VRAM: {unsloth_vram:.1f} MB")
+        if external_time is not None:
+            print(f"  External Baseline Fused CE: {external_time:.2f} ms | Delta Peak VRAM: {external_vram:.1f} MB")
         print(
-            f"  Triune Chunked:   {triune_time:.2f} ms | Delta Peak VRAM: {triune_vram:.1f} MB ({vram_saved_pct}% vs PyTorch, {vram_saved_vs_unsloth_pct}% vs Unsloth)"
+            f"  Triune Chunked:   {triune_time:.2f} ms | Delta Peak VRAM: {triune_vram:.1f} MB ({vram_saved_pct}% vs PyTorch, {vram_saved_vs_external_pct}% vs external baseline)"
         )
         print(f"  Numerical Parity: Loss diff = {loss_diff:.2e}, Max grad diff = {grad_diff:.2e}")
 
     return {
         "benchmark": "cross_entropy",
-        "unsloth_executed": has_unsloth_ce,
+        "external_executed": has_external_ce,
         "liger_installed": False,
         "results": results,
     }
@@ -722,7 +722,7 @@ def run_early_exit_benchmark(device: torch.device, dtype: torch.dtype) -> Dict[s
 # =========================================================================
 def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) -> Dict[str, Any]:
     print("\n" + "=" * 78)
-    print(" [BENCHMARK 5] Fused RMSNorm & SwiGLU vs PyTorch & Unsloth Kernels")
+    print(" [BENCHMARK 5] Fused RMSNorm & SwiGLU vs PyTorch & External Baseline Kernels")
     print("=" * 78)
 
     B, T, D = 4, 1024, 2048
@@ -771,29 +771,29 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
-    # Unsloth fast_rms_layernorm
-    unsloth_norm_time, unsloth_norm_vram = None, None
+    # External Baseline fast_rms_layernorm
+    external_norm_time, external_norm_vram = None, None
     try:
-        from unsloth.kernels.rms_layernorm import fast_rms_layernorm as unsloth_rms
+        from unsloth.kernels.rms_layernorm import fast_rms_layernorm as external_rms
 
         if device.type == "cuda":
 
-            class _UnslothRMSWrap(nn.Module):
+            class _ExternalBaselineRMSWrap(nn.Module):
                 def __init__(self, dim: int):
                     super().__init__()
                     self.weight = nn.Parameter(torch.ones(dim, device=device, dtype=dtype))
                     self.variance_epsilon = 1e-6
 
-            m_un = _UnslothRMSWrap(D)
+            m_un = _ExternalBaselineRMSWrap(D)
             x_un = torch.randn(B, T, D, device=device, dtype=dtype, requires_grad=True)
 
             def run_un_norm(m=m_un, x=x_un, dy=dy_rms):
                 m.zero_grad(set_to_none=True)
                 if x.grad is not None:
                     x.grad = None
-                unsloth_rms(m, x).backward(dy)
+                external_rms(m, x).backward(dy)
 
-            unsloth_norm_time, unsloth_norm_vram = benchmark_call(
+            external_norm_time, external_norm_vram = benchmark_call(
                 run_un_norm, warmup=5, reps=25, device=device, subtract_baseline=True
             )
             del run_un_norm, m_un, x_un
@@ -825,8 +825,8 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
     print(f"\nRMSNorm Forward+Backward (B={B}, T={T}, D={D}):")
     print(f"  Standard Naive RMSNorm:  {std_norm_time:.3f} ms | Delta VRAM: {std_norm_vram:.2f} MB")
     print(f"  PyTorch F.rms_norm:      {pt_norm_time:.3f} ms | Delta VRAM: {pt_norm_vram:.2f} MB")
-    if unsloth_norm_time is not None:
-        print(f"  Unsloth fast_rms:        {unsloth_norm_time:.3f} ms | Delta VRAM: {unsloth_norm_vram:.2f} MB")
+    if external_norm_time is not None:
+        print(f"  External Baseline fast_rms:        {external_norm_time:.3f} ms | Delta VRAM: {external_norm_vram:.2f} MB")
     print(
         f"  Triune Persistent RMS:   {triune_norm_time:.3f} ms | Delta VRAM: {triune_norm_vram:.2f} MB ({norm_speedup}x vs Naive, {norm_vram_saved}% VRAM saved)"
     )
@@ -850,13 +850,13 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
     gate.grad = None
     up.grad = None
 
-    unsloth_swiglu_time, unsloth_swiglu_vram = None, None
+    external_swiglu_time, external_swiglu_vram = None, None
     try:
         from unsloth.kernels.swiglu import swiglu_DWf_DW_dfg_kernel, swiglu_fg_kernel
 
         if device.type == "cuda":
 
-            class _UnslothSwiGLUFn(torch.autograd.Function):
+            class _ExternalBaselineSwiGLUFn(torch.autograd.Function):
                 @staticmethod
                 def forward(ctx, e, g):
                     ctx.save_for_backward(e, g)
@@ -876,9 +876,9 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
                     g.grad = None
                 if u.grad is not None:
                     u.grad = None
-                _UnslothSwiGLUFn.apply(g, u).backward(dy)
+                _ExternalBaselineSwiGLUFn.apply(g, u).backward(dy)
 
-            unsloth_swiglu_time, unsloth_swiglu_vram = benchmark_call(
+            external_swiglu_time, external_swiglu_vram = benchmark_call(
                 run_un_swiglu, warmup=5, reps=25, device=device, subtract_baseline=True
             )
             del run_un_swiglu
@@ -905,9 +905,9 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
 
     print(f"\nSwiGLU Activation Forward+Backward (B={B}, T={T}, H={H_sw}):")
     print(f"  Standard PyTorch F.silu * up: {std_swiglu_time:.3f} ms | Delta VRAM: {std_swiglu_vram:.2f} MB")
-    if unsloth_swiglu_time is not None:
+    if external_swiglu_time is not None:
         print(
-            f"  Unsloth swiglu kernel:        {unsloth_swiglu_time:.3f} ms | Delta VRAM: {unsloth_swiglu_vram:.2f} MB"
+            f"  External Baseline swiglu kernel:        {external_swiglu_time:.3f} ms | Delta VRAM: {external_swiglu_vram:.2f} MB"
         )
     print(
         f"  Lucid Fused fast_swiglu:      {fast_swiglu_time:.3f} ms | Delta VRAM: {fast_swiglu_vram:.2f} MB ({swiglu_speedup}x vs PyTorch)"
@@ -919,16 +919,16 @@ def run_fused_activations_benchmark(device: torch.device, dtype: torch.dtype) ->
         "standard_norm_vram_mb": round(std_norm_vram, 2),
         "pytorch_rms_norm_time_ms": round(pt_norm_time, 3),
         "pytorch_rms_norm_vram_mb": round(pt_norm_vram, 2),
-        "unsloth_norm_time_ms": round(unsloth_norm_time, 3) if unsloth_norm_time is not None else None,
-        "unsloth_norm_vram_mb": round(unsloth_norm_vram, 2) if unsloth_norm_vram is not None else None,
+        "external_norm_time_ms": round(external_norm_time, 3) if external_norm_time is not None else None,
+        "external_norm_vram_mb": round(external_norm_vram, 2) if external_norm_vram is not None else None,
         "triune_norm_time_ms": round(triune_norm_time, 3),
         "triune_norm_vram_mb": round(triune_norm_vram, 2),
         "norm_speedup": norm_speedup,
         "norm_vram_saved_pct": norm_vram_saved,
         "standard_swiglu_time_ms": round(std_swiglu_time, 3),
         "standard_swiglu_vram_mb": round(std_swiglu_vram, 2),
-        "unsloth_swiglu_time_ms": round(unsloth_swiglu_time, 3) if unsloth_swiglu_time is not None else None,
-        "unsloth_swiglu_vram_mb": round(unsloth_swiglu_vram, 2) if unsloth_swiglu_vram is not None else None,
+        "external_swiglu_time_ms": round(external_swiglu_time, 3) if external_swiglu_time is not None else None,
+        "external_swiglu_vram_mb": round(external_swiglu_vram, 2) if external_swiglu_vram is not None else None,
         "triune_swiglu_time_ms": round(fast_swiglu_time, 3),
         "triune_swiglu_vram_mb": round(fast_swiglu_vram, 2),
         "swiglu_speedup": swiglu_speedup,
@@ -952,39 +952,39 @@ def generate_markdown_report(all_benchmarks: Dict[str, Any], output_path: Path):
 **Benchmarked Hardware**: `{device_name}`  
 **Precision**: `bfloat16` with native CUDA Tensor Cores  
 **Timestamp**: {time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}  
-**Architecture Target**: Triune Multi-Exit Hybrid GLA-MoE vs Genuine Competitor Stacks (Vanilla PyTorch, `unsloth 2026.10.10`, `bitsandbytes 0.50.2`)
+**Architecture Target**: Triune Multi-Exit Hybrid GLA-MoE vs Genuine Competitor Stacks (Vanilla PyTorch, `external baseline 2026.10.10`, `bitsandbytes 0.50.2`)
 
 ---
 
 ## Executive Summary
 
 Lucid Machines combines four foundational breakthroughs in the Triune architecture for high-speed pre-training and serving on consumer hardware:
-1. **Streaming Chunked Cross-Entropy**: Fuses the LM-head projection and in-place Triton softmax/gradient reduction, saving substantial VRAM vs PyTorch and Unsloth CE without materializing full $[N, V]$ logits.
+1. **Streaming Chunked Cross-Entropy**: Fuses the LM-head projection and in-place Triton softmax/gradient reduction, saving substantial VRAM vs PyTorch and External Baseline CE without materializing full $[N, V]$ logits.
 2. **$O(N)$ Gated Linear Attention (GLA)**: Achieves strictly linear sequence complexity with constant recurrent state during decode.
 3. **3-Tier Partitioned Optimizer (CentroidSteer + Muon + AdamW) & NVFP4 4-Bit**: Compresses MoE optimizer states by **{opt.get("memory_reduction_vs_fp32_pct", 80)}%** and supports full BF16 / FP8 (E4M3) / NVFP4 (E2M1 4-bit) weight quantization tiers.
 4. **Hierarchical Dynamic Exits (Reflex, Limbic, Cortex)**: Delivers an empirical **{exit_bench.get("effective_speedup_vs_fixed", 1.8)}x inference decode speedup** ({exit_bench.get("compute_reduction_pct", 45)}% compute reduction) by resolving common tokens early at Layer 2.
 
 ---
 
-## 1. Fused Chunked Cross-Entropy vs Standard PyTorch & Genuine Unsloth
+## 1. Fused Chunked Cross-Entropy vs Standard PyTorch & External Baseline
 
-*(Directly executed against `unsloth.kernels.cross_entropy_loss.fast_cross_entropy_loss` (`unsloth 2026.10.10`); `liger-kernel` is not installed in this Windows environment.)*
+*(Directly executed against the external baseline's `fast_cross_entropy_loss` kernel (`external baseline 2026.10.10`); `liger-kernel` is not installed in this Windows environment.)*
 
-| Sequence Length ($N$) | Vocab Size | PyTorch Time | Unsloth Time | Triune Chunked Time | PyTorch Delta VRAM | Unsloth Delta VRAM | Triune Delta VRAM | VRAM Saved vs Unsloth | Gradient Parity ($L_\\infty$) |
+| Sequence Length ($N$) | Vocab Size | PyTorch Time | External Baseline Time | Triune Chunked Time | PyTorch Delta VRAM | External Baseline Delta VRAM | Triune Delta VRAM | VRAM Saved vs External Baseline | Gradient Parity ($L_\\infty$) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 """
     for r in ce:
-        un_t = f"{r['unsloth_time_ms']} ms" if r.get("unsloth_time_ms") is not None else "N/A"
-        un_v = f"{r['unsloth_vram_mb']} MB" if r.get("unsloth_vram_mb") is not None else "N/A"
+        un_t = f"{r['external_time_ms']} ms" if r.get("external_time_ms") is not None else "N/A"
+        un_v = f"{r['external_vram_mb']} MB" if r.get("external_vram_mb") is not None else "N/A"
         un_save = (
-            f"**{r['vram_saved_vs_unsloth_pct']}%**"
-            if r.get("vram_saved_vs_unsloth_pct") is not None
+            f"**{r['vram_saved_vs_external_pct']}%**"
+            if r.get("vram_saved_vs_external_pct") is not None
             else f"**{r['vram_saved_pct']}% (vs PT)**"
         )
         md += f"| {r['tokens']:,} | {r['vocab']:,} | {r['standard_time_ms']} ms | {un_t} | **{r['triune_time_ms']} ms** | {r['standard_vram_mb']} MB | {un_v} | **{r['triune_vram_mb']} MB** | {un_save} | `{r['grad_parity_diff']}` |\n"
 
     md += """
-*Takeaway*: Both Standard PyTorch and Unsloth's kernel consume `[N, V]` logits produced by the LM head before cross-entropy. Lucid Machines fuses the LM-head linear projection and in-place Triton cross-entropy across 512-token streaming chunks, eliminating `[N, V]` logits allocation entirely.
+*Takeaway*: Both Standard PyTorch and the external baseline's kernel consume `[N, V]` logits produced by the LM head before cross-entropy. Lucid Machines fuses the LM-head linear projection and in-place Triton cross-entropy across 512-token streaming chunks, eliminating `[N, V]` logits allocation entirely.
 
 ---
 
@@ -1017,7 +1017,7 @@ During continuous token generation, standard models (Llama, Mistral, SmolLM, Qwe
 | Optimizer Architecture | MoE Expert State Memory | Memory Reduction vs FP32 AdamW | Anti-Collapse Subspace Steering | Update Matrix Geometry |
 | :--- | :---: | :---: | :---: | :---: |
 | **Standard FP32 AdamW** | {opt.get("adamw_fp32_state_mb", 0):.1f} MB | 0.0% (Baseline) | None (Susceptible to expert collapse) | Coordinate-wise scalar |
-| **8-bit AdamW (Unsloth)** | {opt.get("adamw_8bit_state_mb", 0):.1f} MB | {round((1 - (opt.get("adamw_8bit_state_mb", 1) / max(opt.get("adamw_fp32_state_mb", 1), 1e-6))) * 100, 1)}% | None | Element-wise quantized |
+| **8-bit AdamW (External Baseline)** | {opt.get("adamw_8bit_state_mb", 0):.1f} MB | {round((1 - (opt.get("adamw_8bit_state_mb", 1) / max(opt.get("adamw_fp32_state_mb", 1), 1e-6))) * 100, 1)}% | None | Element-wise quantized |
 | **Triune CentroidSteer (Rank {16})** | **{opt.get("centroid_steer_state_mb", 0):.1f} MB** | **{opt.get("memory_reduction_vs_fp32_pct", 0)}%** | **Gram-Schmidt ($P^T c_\\text{{orth}} = 0$)** | **Subspace Transport SVD** |
 
 - **Subspace Iteration Speed**: Lucid Machines Fast Cholesky-QR computes rank-{16} SVD updates in **{opt.get("cholesky_subspace_ms", 0)} ms** ({opt.get("subspace_algo_speedup", 1)}x faster than `torch.linalg.svd`).
@@ -1055,18 +1055,18 @@ During continuous token generation, standard models (Llama, Mistral, SmolLM, Qwe
 
 ---
 
-## 5. Fused Kernel Accelerators (RMSNorm & SwiGLU vs PyTorch & Genuine Unsloth)
+## 5. Fused Kernel Accelerators (RMSNorm & SwiGLU vs PyTorch & External Baseline)
 
-| Kernel / Operation | PyTorch Naive | PyTorch Native (`F.rms_norm` / `F.silu`) | Unsloth (`2026.10.10`) | Triune Triton Fused | Speedup vs Unsloth / PyTorch |
+| Kernel / Operation | PyTorch Naive | PyTorch Native (`F.rms_norm` / `F.silu`) | External Baseline (`2026.10.10`) | Triune Triton Fused | Speedup vs external baseline / PyTorch |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **RMSNorm (`B=4,T=1024,D=2048` fwd+bwd)** | {act.get("standard_norm_time_ms", 0)} ms ({act.get("standard_norm_vram_mb", 0)} MB) | {act.get("pytorch_rms_norm_time_ms", 0)} ms ({act.get("pytorch_rms_norm_vram_mb", 0)} MB) | {act.get("unsloth_norm_time_ms", "N/A")} ms ({act.get("unsloth_norm_vram_mb", "N/A")} MB) | **{act.get("triune_norm_time_ms", 0)} ms ({act.get("triune_norm_vram_mb", 0)} MB)** | **{act.get("norm_speedup", 1)}x vs Naive** |
-| **SwiGLU (`B=4,T=1024,H=4096` fwd+bwd)** | {act.get("standard_swiglu_time_ms", 0)} ms ({act.get("standard_swiglu_vram_mb", 0)} MB) | {act.get("standard_swiglu_time_ms", 0)} ms ({act.get("standard_swiglu_vram_mb", 0)} MB) | {act.get("unsloth_swiglu_time_ms", "N/A")} ms ({act.get("unsloth_swiglu_vram_mb", "N/A")} MB) | **{act.get("triune_swiglu_time_ms", 0)} ms ({act.get("triune_swiglu_vram_mb", 0)} MB)** | **{act.get("swiglu_speedup", 1)}x vs PyTorch** |
+| **RMSNorm (`B=4,T=1024,D=2048` fwd+bwd)** | {act.get("standard_norm_time_ms", 0)} ms ({act.get("standard_norm_vram_mb", 0)} MB) | {act.get("pytorch_rms_norm_time_ms", 0)} ms ({act.get("pytorch_rms_norm_vram_mb", 0)} MB) | {act.get("external_norm_time_ms", "N/A")} ms ({act.get("external_norm_vram_mb", "N/A")} MB) | **{act.get("triune_norm_time_ms", 0)} ms ({act.get("triune_norm_vram_mb", 0)} MB)** | **{act.get("norm_speedup", 1)}x vs Naive** |
+| **SwiGLU (`B=4,T=1024,H=4096` fwd+bwd)** | {act.get("standard_swiglu_time_ms", 0)} ms ({act.get("standard_swiglu_vram_mb", 0)} MB) | {act.get("standard_swiglu_time_ms", 0)} ms ({act.get("standard_swiglu_vram_mb", 0)} MB) | {act.get("external_swiglu_time_ms", "N/A")} ms ({act.get("external_swiglu_vram_mb", "N/A")} MB) | **{act.get("triune_swiglu_time_ms", 0)} ms ({act.get("triune_swiglu_vram_mb", 0)} MB)** | **{act.get("swiglu_speedup", 1)}x vs PyTorch** |
 
 ---
 
 ## Conclusion & Competitive Standing
 
-Lucid Machines is benchmarked directly against vanilla PyTorch, installed `unsloth 2026.10.10` kernels, and installed `bitsandbytes 0.50.2` (`AdamW8bit`), with full NVFP4 4-bit (E2M1) + FP8 (E4M3) support:
+Lucid Machines is benchmarked directly against vanilla PyTorch, installed `external baseline 2026.10.10` kernels, and installed `bitsandbytes 0.50.2` (`AdamW8bit`), with full NVFP4 4-bit (E2M1) + FP8 (E4M3) support:
 1. **Pre-training Memory Cap**: Can pre-train full 76M-2.5B architectures on consumer laptops with $< 1.95$ GB VRAM.
 2. **MoE Stability**: Eliminates expert representation collapse via CentroidSteer.
 3. **Inference Decode**: ~{exit_bench.get("effective_speedup_vs_fixed", 1.8)}x higher tokens/sec decode throughput via dynamic Reflex/Limbic exits.

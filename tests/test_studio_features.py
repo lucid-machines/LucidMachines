@@ -498,7 +498,7 @@ def test_training_optimizer_api_parity_and_no_stale_comparison(studio_client):
         get_res = studio_client.get("/v1/training/optimizer")
         assert get_res.status_code == 200
         get_data = get_res.json()
-        assert "comparison_vs_unsloth" not in get_data
+        assert "comparison_vs_external" not in get_data
         assert "triune/kernels/fast_muon.py" not in json.dumps(get_data)
         for field in ("steer_mode", "num_steer_dirs", "steer_update_gap", "steer_scale", "use_rms_steer"):
             assert field in get_data

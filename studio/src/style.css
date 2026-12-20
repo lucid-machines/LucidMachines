@@ -6538,21 +6538,21 @@ body {
   color: var(--text-main);
 }
 
-.optimizer-unsloth-table {
+.optimizer-baseline-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
   margin-top: 14px;
 }
 
-.optimizer-unsloth-table th,
-.optimizer-unsloth-table td {
+.optimizer-baseline-table th,
+.optimizer-baseline-table td {
   padding: 8px 12px;
   text-align: left;
   border-bottom: 1px solid var(--border-color);
 }
 
-.optimizer-unsloth-table th {
+.optimizer-baseline-table th {
   font-family: var(--font-mono);
   font-size: 11px;
   text-transform: uppercase;
@@ -6561,14 +6561,14 @@ body {
   background: rgba(0, 0, 0, 0.02);
 }
 
-.optimizer-unsloth-table td.lucid_machines-cell,
-.optimizer-unsloth-table td.triune-cell {
+.optimizer-baseline-table td.lucid_machines-cell,
+.optimizer-baseline-table td.triune-cell {
   font-weight: 600;
   color: var(--accent-sage, #3f8f70);
   background: rgba(43, 76, 63, 0.04);
 }
 
-.optimizer-unsloth-table td.unsloth-cell {
+.optimizer-baseline-table td.baseline-cell {
   color: var(--text-muted);
 }
 

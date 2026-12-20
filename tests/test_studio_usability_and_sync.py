@@ -52,7 +52,7 @@ def test_optimizer_telemetry_and_update_sync(app_client):
     res_get = app_client.get("/v1/training/optimizer")
     assert res_get.status_code == 200
     telemetry = res_get.json()
-    assert "comparison_vs_unsloth" not in telemetry
+    assert "comparison_vs_external" not in telemetry
     assert "triune/kernels/fast_muon.py" not in res_get.text
     for field in ("steer_mode", "num_steer_dirs", "steer_update_gap", "steer_scale", "use_rms_steer"):
         assert field in telemetry

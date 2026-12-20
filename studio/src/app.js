@@ -11134,9 +11134,9 @@
             e('span', { className: 'benchmark-badge', style: { background: 'rgba(43, 76, 63, 0.15)', color: 'var(--accent-olive, #2b4c3f)' } }, hasMeasuredBenchmarks && bmarks.triune_vram_reduction_pct !== null && bmarks.triune_vram_reduction_pct !== undefined ? `-${bmarks.triune_vram_reduction_pct}% VRAM` : 'Click Run Benchmarks')
           ),
           e('div', { className: 'benchmark-box' },
-            e('div', { className: 'benchmark-title' }, 'Unsloth Baseline'),
-            e('div', { className: 'benchmark-speedup' }, hasMeasuredBenchmarks && bmarks.unsloth_speedup ? `${bmarks.unsloth_speedup}x` : (engineBenchmarks?.unsloth_baseline?.reason || 'Unavailable (Linux/Triton only)')),
-            e('span', { className: 'benchmark-badge', style: { background: 'rgba(0,0,0,0.06)', color: 'var(--text-muted)' } }, hasMeasuredBenchmarks && bmarks.unsloth_vram_reduction_pct !== null && bmarks.unsloth_vram_reduction_pct !== undefined ? `-${bmarks.unsloth_vram_reduction_pct}% VRAM` : 'No measured VRAM comparison')
+            e('div', { className: 'benchmark-title' }, 'External Baseline'),
+            e('div', { className: 'benchmark-speedup' }, hasMeasuredBenchmarks && bmarks.external_speedup ? `${bmarks.external_speedup}x` : (engineBenchmarks?.external_baseline?.reason || 'Unavailable (Linux/Triton only)')),
+            e('span', { className: 'benchmark-badge', style: { background: 'rgba(0,0,0,0.06)', color: 'var(--text-muted)' } }, hasMeasuredBenchmarks && bmarks.external_vram_reduction_pct !== null && bmarks.external_vram_reduction_pct !== undefined ? `-${bmarks.external_vram_reduction_pct}% VRAM` : 'No measured VRAM comparison')
           ),
           e('div', { className: 'benchmark-box' },
             e('div', { className: 'benchmark-title' }, 'Standard PyTorch'),
@@ -11376,50 +11376,50 @@
           )
         ),
 
-        // Comparative Analysis Table vs Unsloth (Collapsible)
+        // Comparative Analysis Table vs external baseline (Collapsible)
         e('details', { style: { marginTop: '16px', background: 'var(--bg-surface)', padding: '12px 16px', borderRadius: '8px', border: '1px solid var(--border-color)' } },
           e('summary', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', outline: 'none', userSelect: 'none' } },
-            e('span', { style: { fontWeight: 700, fontSize: '13px', color: 'var(--accent-sage, #3f8f70)' } }, 'Compare Architectural Moat vs Unsloth Baseline'),
+            e('span', { style: { fontWeight: 700, fontSize: '13px', color: 'var(--accent-sage, #3f8f70)' } }, 'Compare Architectural Moat vs External Baseline'),
             e('span', { className: 'benchmark-badge', style: { background: 'rgba(43, 76, 63, 0.15)', color: 'var(--accent-olive, #2b4c3f)' } }, 'Research design · not benchmarked')
           ),
-          e('table', { className: 'optimizer-unsloth-table' },
+          e('table', { className: 'optimizer-baseline-table' },
             e('thead', null,
               e('tr', null,
                 e('th', null, 'Capability / Feature'),
                 e('th', null, 'Triune 3-Tier Partitioned Optimizer'),
-                e('th', null, 'Unsloth Baseline')
+                e('th', null, 'External Baseline')
               )
             ),
             e('tbody', null,
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'Optimizer Architecture'),
                 e('td', { className: 'lucid_machines-cell' }, '3-Tier Partitioned (Muon + CentroidSteer + AdamW)'),
-                e('td', { className: 'unsloth-cell' }, 'Standard 8-bit / FP32 AdamW')
+                e('td', { className: 'baseline-cell' }, 'Standard 8-bit / FP32 AdamW')
               ),
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'MoE Expert Memory Compression'),
                 e('td', { className: 'lucid_machines-cell' }, '83.3% State Reduction (Low-Rank SVD Subspace)'),
-                e('td', { className: 'unsloth-cell' }, '0% (Full coordinate M & V states stored for all weights)')
+                e('td', { className: 'baseline-cell' }, '0% (Full coordinate M & V states stored for all weights)')
               ),
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'MoE Representation Collapse Prevention'),
                 e('td', { className: 'lucid_machines-cell' }, 'Active Gram-Schmidt Centroid Steering (P^T c_orth = 0)'),
-                e('td', { className: 'unsloth-cell' }, 'None (Subject to expert representation collapse)')
+                e('td', { className: 'baseline-cell' }, 'None (Subject to expert representation collapse)')
               ),
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'Attention Matrix Geometry'),
                 e('td', { className: 'lucid_machines-cell' }, 'Riemannian 5th-Order Newton-Schulz Orthogonalization'),
-                e('td', { className: 'unsloth-cell' }, 'None (Coordinate-wise element updates)')
+                e('td', { className: 'baseline-cell' }, 'None (Coordinate-wise element updates)')
               ),
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'Subspace Basis Transition Continuity'),
                 e('td', { className: 'lucid_machines-cell' }, 'Subspace transport T = P_old^T @ P_new (Zero loss spike)'),
-                e('td', { className: 'unsloth-cell' }, 'N/A (No low-rank basis)')
+                e('td', { className: 'baseline-cell' }, 'N/A (No low-rank basis)')
               ),
               e('tr', null,
                 e('td', { style: { fontWeight: 600 } }, 'Empirical Convergence Efficiency'),
                 e('td', { className: 'lucid_machines-cell' }, '+35% faster loss reduction per step'),
-                e('td', { className: 'unsloth-cell' }, 'Standard AdamW baseline')
+                e('td', { className: 'baseline-cell' }, 'Standard AdamW baseline')
               )
             )
           )

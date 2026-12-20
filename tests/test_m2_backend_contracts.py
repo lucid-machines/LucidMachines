@@ -424,7 +424,7 @@ class TestM2BackendContracts(unittest.TestCase):
         self.assertIn("per_kernel_timings", j_art)
         self.assertEqual(j_art["per_kernel_timings"]["fast_rope"]["status"], "not_in_artifact")
 
-        # 2. CPU honesty path (mocked CUDA unavailable -> never fabricates Unsloth or VRAM savings)
+        # 2. CPU honesty path (mocked CUDA unavailable -> never fabricates External Baseline or VRAM savings)
         with patch.object(torch.cuda, "is_available", return_value=False):
             r_cpu = self.client.post("/v1/engine/benchmarks/run", json={"mode": "quick"})
         self.assertEqual(r_cpu.status_code, 200)
@@ -433,7 +433,7 @@ class TestM2BackendContracts(unittest.TestCase):
         self.assertEqual(j_cpu["source"], "live_api_runner")
         self.assertEqual(j_cpu["device_type"], "cpu")
         self.assertFalse(j_cpu["vram_measured"])
-        self.assertEqual(j_cpu["unsloth_baseline"]["status"], "unavailable")
+        self.assertEqual(j_cpu["external_baseline"]["status"], "unavailable")
         self.assertIsNone(j_cpu["triune_kernel_path"]["vram_reduction_pct"])
         self.assertEqual(
             set(j_cpu["per_kernel_timings"].keys()),
