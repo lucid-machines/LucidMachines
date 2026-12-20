@@ -50,7 +50,7 @@ _FINETUNE_DEFAULTS: dict[str, Any] = {
     "seq_len": 256,
     "grad_accum": 1,
     "output_dir": "checkpoints/adapters/lora_finetuned",
-    "quantization": "4-bit NF4",
+    "quantization": "BF16",
     "stream_chunk": 1,
     "wandb_project": "lucid_machines",
 }
@@ -370,12 +370,14 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     hub.add_argument("--split")
     hub.add_argument("--subset")
     hub.add_argument("--text-column")
+    hub.add_argument("--api-key", default=None, help="Bearer token for protected Studio servers")
     engine = subparsers.add_parser("engine", help="Use the running Polysom engine without loading a second model")
     engine.add_argument("operation", nargs="?", default="list", help="list, describe, chat, get, post, put, patch or delete")
     engine.add_argument("target", nargs="?", help="Filter, route (e.g. training/status), or quoted chat prompt")
     engine.add_argument("--port", type=int, default=8000, help="Local Polysom API port")
     engine.add_argument("--body", help="JSON object, @file.json or - for stdin")
     engine.add_argument("--max-tokens", type=int, default=128, help="Chat response budget")
+    engine.add_argument("--api-key", default=None, help="Bearer token for protected Studio servers")
     engine.add_argument("--json", action="store_true", help="Machine-readable output")
     sessions = subparsers.add_parser("sessions", help="List saved Polysom and KCX chats without loading a model")
     sessions.add_argument("--workspace", default=".")
@@ -410,6 +412,46 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     serve_parser.add_argument("--nvfp4", action="store_true", help="Quantize preloaded HF model to NVFP4")
     serve_parser.add_argument("--disk-stream", action="store_true", help="Stream preloaded NVFP4 shards from disk")
 
+    # 2b. Launch command (Strata/PolyStrata one-command serve UX)
+    launch_parser = subparsers.add_parser(
+        "launch",
+        help="Load a model (HF, GGUF, Ollama, checkpoint, or preset) and serve OpenAI + Anthropic APIs",
+    )
+    launch_parser.add_argument("model", help="Model path, GGUF file, HF repo ID, ollama:tag, or Triune/Junkie preset")
+    launch_parser.add_argument("--host", default="127.0.0.1", help="Host address (default: 127.0.0.1)")
+    launch_parser.add_argument("--port", type=int, default=8000, help="Port number (default: 8000)")
+    launch_parser.add_argument("--concurrency", type=int, default=16, help="Maximum concurrent requests (default: 16)")
+    launch_parser.add_argument("--api-key", default=None, help="Bearer token for remote API authentication")
+    launch_parser.add_argument("--nvfp4", action="store_true", help="Quantize preloaded HF/GGUF model to NVFP4")
+    launch_parser.add_argument("--disk-stream", action="store_true", help="Stream NVFP4 shards directly from disk")
+
+    # 2c. Connect command (wire coding agents like Claude Code, OpenCode, Cursor to local server)
+    connect_parser = subparsers.add_parser(
+        "connect",
+        help="Print ready-to-paste setup for Claude Code, OpenCode, Cursor, OpenAI, or Anthropic clients",
+    )
+    connect_parser.add_argument(
+        "client",
+        nargs="?",
+        default="claude-code",
+        choices=("claude-code", "opencode", "cursor", "openai", "anthropic"),
+        help="Target agent/client (default: claude-code)",
+    )
+    connect_parser.add_argument("--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)")
+    connect_parser.add_argument("--port", type=int, default=8000, help="Server port (default: 8000)")
+    connect_parser.add_argument("--model", default="lucid-local", help="Model alias to advertise")
+    connect_parser.add_argument("--json", action="store_true", help="Emit machine-readable config JSON")
+
+    # 2d. Pull command (download HF repo or specific GGUF file)
+    pull_parser = subparsers.add_parser(
+        "pull",
+        help="Download a Hugging Face model repository or single GGUF file locally",
+    )
+    pull_parser.add_argument("repo_id", help="Hugging Face repo ID (e.g. unsloth/Qwen2.5-3B-Instruct-GGUF)")
+    pull_parser.add_argument("--file", default=None, help="Specific filename to download (e.g. model-Q4_K_M.gguf)")
+    pull_parser.add_argument("--revision", default="main", help="Git revision/branch/tag (default: main)")
+    pull_parser.add_argument("--local-dir", default=None, help="Optional target directory")
+
     # 3. Chat command
     chat_parser = subparsers.add_parser(
         "chat", help="Interactive terminal chat session with Triune, HF/transmuted models, or local Ollama"
@@ -421,6 +463,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Model checkpoint path (auto-resolves active/latest checkpoint when omitted)",
     )
     chat_parser.add_argument("--tokenizer", default="triune_tokenizer.json", help="Tokenizer path")
+    chat_parser.add_argument("--cartridge", default=None, help="Seed local Junkie chat with a kcx learn cartridge")
     chat_parser.add_argument(
         "--adapter", default=None, help="LoRA adapter directory or safetensors path to attach for chat"
     )
@@ -567,6 +610,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "-p", "--prompt", default=None, help="Optional test prompt to generate after transmuting"
     )
     transmute_parser.add_argument("--max-tokens", type=int, default=64, help="Max tokens when --prompt is given")
+    transmute_parser.add_argument("--save", default=None, help="Optional output path/dir to save transmuted model")
     transmute_parser.add_argument("--device", default=None, help="Target device (cuda / cpu)")
 
     # 5. Fine-Tuning command
@@ -603,9 +647,26 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         help="Output directory for adapter weights (default: checkpoints/adapters/lora_finetuned)",
     )
     finetune_parser.add_argument(
-        "--quantization", default=None, help="Quantization precision (e.g. '4-bit NVFP4', 'BF16', default: 4-bit NF4)"
+        "--quantization", default=None, help="Quantization precision (e.g. '4-bit NVFP4', 'BF16', default: BF16)"
     )
     finetune_parser.add_argument("--qlora", action="store_true", help="Enable true packed 4-bit NVFP4 base QLoRA")
+    finetune_parser.add_argument(
+        "--target-modules",
+        default=None,
+        help="Comma-separated LoRA target module suffixes (e.g. q_proj,k_proj,v_proj,o_proj)",
+    )
+    finetune_parser.add_argument("--dropout", type=float, default=None, help="LoRA dropout probability (default: 0.05)")
+    finetune_parser.add_argument("--weight-decay", type=float, default=None, help="AdamW weight decay (default: 0.0)")
+    finetune_parser.add_argument("--use-8bit", action="store_true", help="Use 8-bit AdamW optimizer if available")
+    finetune_parser.add_argument(
+        "--no-mask-prompt", action="store_true", help="Compute loss on prompt tokens as well as assistant tokens"
+    )
+    finetune_parser.add_argument(
+        "--no-pack", action="store_true", help="Disable padding-free SFT sequence packing"
+    )
+    finetune_parser.add_argument(
+        "--merge", action="store_true", help="Merge LoRA adapter back into base weights after fine-tuning completes"
+    )
     finetune_parser.add_argument("--stream", action="store_true", help="Enable RAM-to-VRAM LayerStreamingEngine")
     finetune_parser.add_argument(
         "--stream-chunk", type=int, default=None, help="Layer chunk size for LayerStreamingEngine (default: 1)"
@@ -656,6 +717,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         default=None,
         help="Source checkpoint path (auto-resolves active/latest checkpoint when omitted)",
     )
+    ckpt_export_parser.add_argument("--model", default=None, help="HF repo ID or local model directory to export")
     ckpt_export_parser.add_argument("--output", default=None, help="Destination file or bundle path")
     ckpt_export_parser.add_argument(
         "--format",
@@ -675,6 +737,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         default=None,
         help="Source checkpoint path (auto-resolves active/latest checkpoint when omitted)",
     )
+    export_parser.add_argument("--model", default=None, help="HF repo ID or local model directory to export")
     export_parser.add_argument("--output", default=None, help="Destination output path")
     export_parser.add_argument(
         "--format",
@@ -682,6 +745,20 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
         choices=("safetensors", "gguf", "onnx", "hf", "vllm"),
         help="Target format",
     )
+
+    # 8b. GRPO Verifiable RL Post-Training command
+    grpo_parser = subparsers.add_parser(
+        "grpo",
+        help="Run verifiable GRPO RL post-training on a checkpoint using GRPOHarnessTrainer",
+    )
+    grpo_parser.add_argument("--checkpoint", default=None, help="Starting checkpoint path")
+    grpo_parser.add_argument("--tokenizer", default="triune_tokenizer.json", help="Tokenizer path")
+    grpo_parser.add_argument("--steps", type=int, default=20, help="GRPO optimization steps (default: 20)")
+    grpo_parser.add_argument("--group-size", type=int, default=4, help="Rollouts per task (default: 4)")
+    grpo_parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate (default: 5e-5)")
+    grpo_parser.add_argument("--max-new-tokens", type=int, default=64, help="Max rollout tokens (default: 64)")
+    grpo_parser.add_argument("--output-dir", default="checkpoints/grpo_run", help="Output directory")
+    grpo_parser.add_argument("--device", default="auto", help="Target device (auto / cuda / cpu)")
 
     # 9. Model Zoo command
     models_parser = subparsers.add_parser("models", help="Display architecture presets from the Triune Model Zoo")
@@ -1280,7 +1357,7 @@ def main() -> None:
 
         options = {"rows": args.rows, "split": args.split, "config": args.subset, "text_column": args.text_column}
         try:
-            print(hub_json.dumps(Hub(args.port).call(args.action, args.target, **{k: v for k, v in options.items() if v is not None}), indent=2))
+            print(hub_json.dumps(Hub(args.port, api_key=getattr(args, "api_key", None)).call(args.action, args.target, **{k: v for k, v in options.items() if v is not None}), indent=2))
         except (OSError, ValueError, RuntimeError) as exc:
             parser.error(str(exc))
         return
@@ -1328,10 +1405,16 @@ def main() -> None:
             allow_wsl=getattr(args, "use_wsl", False),
         )
 
-    elif args.command == "serve":
+    elif args.command in ("serve", "launch"):
         import os
 
         if args.api_key:
+            is_loopback = str(args.host).strip().lower() in {"127.0.0.1", "localhost", "::1"}
+            if not is_loopback and len(str(args.api_key).strip()) < 32:
+                _cli_fail(
+                    "Remote --host requires an --api-key (LUCID_MACHINES_API_TOKEN) of at least 32 characters.",
+                    code=2,
+                )
             os.environ["LUCID_MACHINES_API_TOKEN"] = args.api_key
 
         preload_model = getattr(args, "model", None)
@@ -1417,7 +1500,146 @@ def main() -> None:
         if preload_model:
             serve_rows.append(("Preloaded Model", preload_model))
         render_kv_panel("Server Configuration", serve_rows, border_style="cyan")
+        if args.command == "launch":
+            display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+            render_kv_panel(
+                "Lucid Machines Local Server",
+                [
+                    ("Model", str(preload_model)),
+                    ("OpenAI API", f"http://{display_host}:{args.port}/v1/chat/completions"),
+                    ("Anthropic API", f"http://{display_host}:{args.port}/v1/messages"),
+                    ("Connect Agent", f"{prog} connect claude-code --port {args.port}"),
+                ],
+                border_style="green",
+            )
         run_server(host=args.host, port=args.port, concurrency=args.concurrency)
+
+    elif args.command == "connect":
+        import urllib.request as _urlreq
+
+        display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+        base_url = f"http://{display_host}:{args.port}"
+        live = False
+        try:
+            with _urlreq.urlopen(f"{base_url}/healthz", timeout=1.5) as resp:
+                live = resp.status == 200
+        except Exception:
+            live = False
+
+        client = str(args.client).lower()
+        if client == "claude-code":
+            env_map = {
+                "ANTHROPIC_BASE_URL": base_url,
+                "ANTHROPIC_API_KEY": "lucid-local",
+                "ANTHROPIC_MODEL": args.model,
+            }
+            snippet = (
+                f'# bash / zsh / WSL:\n'
+                f'export ANTHROPIC_BASE_URL="{base_url}"\n'
+                f'export ANTHROPIC_API_KEY="lucid-local"\n'
+                f'claude --model {args.model}\n\n'
+                f'# PowerShell:\n'
+                f'$env:ANTHROPIC_BASE_URL="{base_url}"\n'
+                f'$env:ANTHROPIC_API_KEY="lucid-local"\n'
+                f'claude --model {args.model}'
+            )
+        elif client == "anthropic":
+            env_map = {"ANTHROPIC_BASE_URL": base_url, "ANTHROPIC_API_KEY": "lucid-local"}
+            snippet = (
+                f'POST {base_url}/v1/messages\n'
+                f'ANTHROPIC_BASE_URL="{base_url}"\n'
+                f'ANTHROPIC_API_KEY="lucid-local"'
+            )
+        elif client == "cursor":
+            env_map = {"OPENAI_BASE_URL": f"{base_url}/v1", "OPENAI_API_KEY": "lucid-local", "MODEL": args.model}
+            snippet = (
+                f'Override OpenAI Base URL: {base_url}/v1\n'
+                f'OpenAI API Key: lucid-local\n'
+                f'Model name: {args.model}'
+            )
+        else:
+            env_map = {"OPENAI_BASE_URL": f"{base_url}/v1", "OPENAI_API_KEY": "lucid-local", "MODEL": args.model}
+            snippet = (
+                f'export OPENAI_BASE_URL="{base_url}/v1"\n'
+                f'export OPENAI_API_KEY="lucid-local"\n'
+                f'# Model: {args.model}'
+            )
+
+        if args.json:
+            _emit_json({"client": client, "base_url": base_url, "server_live": live, "env": env_map})
+            return
+        if not live:
+            render_notice(
+                f"No running server detected at {base_url}. Start one with `{prog} launch <model> --port {args.port}`.",
+                level="warning",
+            )
+        render_kv_panel(f"Connect {client}", list(env_map.items()), border_style="cyan")
+        print("\n" + snippet + "\n")
+
+    elif args.command == "pull":
+        try:
+            from huggingface_hub import hf_hub_download, snapshot_download
+        except ImportError:
+            _cli_fail("Install huggingface_hub (`pip install huggingface-hub`) to use `kcx pull`.", code=1)
+
+        try:
+            if args.file:
+                with status_spinner(f"Downloading {args.repo_id}/{args.file}..."):
+                    local_path = hf_hub_download(
+                        repo_id=args.repo_id,
+                        filename=args.file,
+                        revision=args.revision,
+                        local_dir=args.local_dir,
+                    )
+            else:
+                with status_spinner(f"Downloading snapshot {args.repo_id}..."):
+                    local_path = snapshot_download(
+                        repo_id=args.repo_id,
+                        revision=args.revision,
+                        local_dir=args.local_dir,
+                    )
+        except Exception as exc:
+            _cli_fail(f"Failed to pull '{args.repo_id}': {exc}", code=1)
+
+        render_notice(f"Downloaded to: {local_path}", level="success")
+        render_notice(f"Next: `{prog} launch \"{local_path}\"` or `{prog} chat --model \"{local_path}\"`", level="info")
+
+    elif args.command == "grpo":
+        import torch
+
+        from lucid_machines.inference import load_checkpoint_model
+        from lucid_machines.trainer.grpo import GRPOHarnessTrainer, default_verifiable_task_bank
+
+        try:
+            ckpt_path = resolve_default_checkpoint(args.checkpoint)
+            with status_spinner(f"Loading checkpoint {ckpt_path} for GRPO..."):
+                model, tokenizer, _, device, _, _ = load_checkpoint_model(ckpt_path, args.tokenizer)
+        except Exception as exc:
+            _cli_fail(f"Failed to load checkpoint for GRPO: {exc}", code=1)
+
+        target_dev = (
+            torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if str(args.device).lower() == "auto"
+            else torch.device(args.device)
+        )
+        model = model.to(target_dev)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=float(args.lr))
+        tasks = default_verifiable_task_bank()
+        trainer = GRPOHarnessTrainer(
+            model=model,
+            optimizer=opt,
+            tokenizer=tokenizer,
+            tasks=tasks,
+            device=target_dev,
+            output_dir=args.output_dir,
+            group_size=int(args.group_size),
+            max_new_tokens=int(args.max_new_tokens),
+        )
+        render_banner("GRPO RL POST-TRAINING", subtitle=str(ckpt_path), badge=f"{args.steps} steps · G={args.group_size}")
+        stats = trainer.train(steps=int(args.steps))
+        out_ckpt = Path(args.output_dir) / "grpo_final.pt"
+        torch.save({"model_state": model.state_dict()}, str(out_ckpt))
+        render_notice(f"GRPO complete! Saved -> {out_ckpt} (mean reward: {stats.get('mean_reward', 0.0):.3f})", level="success")
 
     elif args.command == "chat":
         from scripts.chat import main as chat_main
@@ -1429,9 +1651,17 @@ def main() -> None:
             else:
                 try:
                     ckpt_path = resolve_default_checkpoint(args.checkpoint)
+                    chat_args.extend(["--checkpoint", str(ckpt_path)])
                 except FileNotFoundError as exc:
-                    _cli_fail(str(exc), code=1)
-                chat_args.extend(["--checkpoint", str(ckpt_path)])
+                    from lucid_machines.runtime.model_scanner import query_ollama_running_tags
+
+                    live_tags = sorted(query_ollama_running_tags() or [])
+                    if live_tags:
+                        chosen = f"ollama:{live_tags[0]}"
+                        render_notice(f"No local .pt checkpoint found; using live Ollama model {chosen}.", level="info")
+                        chat_args.extend(["--model", chosen])
+                    else:
+                        _cli_fail(str(exc), code=1)
         else:
             chat_args.extend(["--model", args.model])
             if args.checkpoint:
@@ -1459,8 +1689,10 @@ def main() -> None:
                 str(getattr(args, "max_steps", 8)),
             ]
         )
-        if args.adapter:
+        if getattr(args, "adapter", None):
             chat_args.extend(["--adapter", args.adapter])
+        if getattr(args, "cartridge", None):
+            chat_args.extend(["--cartridge", str(args.cartridge)])
         if getattr(args, "speculative", False):
             chat_args.append("--speculative")
         if getattr(args, "k_draft", None):
@@ -2049,6 +2281,25 @@ def main() -> None:
                 latency_ms=float(res.get("latency_ms", 0.0)),
             )
 
+        if getattr(args, "save", None):
+            import torch as _torch
+
+            save_p = Path(args.save)
+            if args.mode == "native-distill" or save_p.suffix.lower() in {".pt", ".pth"}:
+                save_p.parent.mkdir(parents=True, exist_ok=True)
+                _torch.save({"model_state": model.state_dict(), "transmute_metadata": metadata}, str(save_p))
+                render_notice(f"Saved transmuted Triune checkpoint -> {save_p}", level="success")
+            else:
+                save_p.mkdir(parents=True, exist_ok=True)
+                if hasattr(model, "save_pretrained"):
+                    model.save_pretrained(str(save_p))
+                else:
+                    _torch.save({"model_state": model.state_dict()}, str(save_p / "pytorch_model.bin"))
+                if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+                    tokenizer.save_pretrained(str(save_p))
+                (save_p / "triune_transmute_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+                render_notice(f"Saved transmuted early-exit model -> {save_p}", level="success")
+
         if getattr(model, "_streaming_engine", None) is not None:
             model._streaming_engine.detach()
         if getattr(model, "_exit_manager", None) is not None and hasattr(model._exit_manager, "remove_hooks"):
@@ -2086,7 +2337,21 @@ def main() -> None:
             eff_max_steps = int(eff_max_steps)
         eff_output_dir = str(_pick(args.output_dir, "output_dir"))
         eff_quantization = str(_pick(args.quantization, "quantization"))
-        eff_qlora = bool(args.qlora or recipe.get("qlora", False))
+        q_low = eff_quantization.lower()
+        eff_qlora = bool(args.qlora or recipe.get("qlora", False) or ("nvfp4" in q_low) or ("4-bit" in q_low))
+        eff_target_modules_raw = args.target_modules if args.target_modules is not None else recipe.get("target_modules")
+        eff_target_modules = (
+            [m.strip() for m in eff_target_modules_raw.split(",") if m.strip()]
+            if isinstance(eff_target_modules_raw, str)
+            else (list(eff_target_modules_raw) if isinstance(eff_target_modules_raw, (list, tuple)) else None)
+        )
+        eff_dropout = float(args.dropout if args.dropout is not None else recipe.get("dropout", 0.05))
+        eff_weight_decay = float(
+            args.weight_decay if args.weight_decay is not None else recipe.get("weight_decay", 0.0)
+        )
+        eff_use_8bit = bool(getattr(args, "use_8bit", False) or recipe.get("use_8bit", False))
+        eff_mask_prompt = not bool(getattr(args, "no_mask_prompt", False) or recipe.get("no_mask_prompt", False))
+        eff_merge = bool(getattr(args, "merge", False) or recipe.get("merge", False))
         eff_stream = bool(args.stream or recipe.get("stream", False))
         eff_stream_chunk = int(_pick(args.stream_chunk, "stream_chunk"))
         eff_disk_stream = bool(args.disk_stream or recipe.get("disk_stream", False))
@@ -2172,9 +2437,11 @@ def main() -> None:
         lora_cfg = LoRAConfig(
             rank=eff_rank,
             alpha=eff_alpha,
+            dropout=eff_dropout,
+            target_modules=eff_target_modules,
             use_qlora=eff_qlora,
             quantization=("4-bit NVFP4" if eff_qlora else eff_quantization),
-            quantize_base=(True if eff_qlora else None),
+            quantize_base=(True if eff_qlora else False),
         )
         tuner = TriuneFineTuner(
             model,
@@ -2218,6 +2485,8 @@ def main() -> None:
                 batch_size=eff_batch_size,
                 seq_len=eff_seq_len,
                 lr=eff_lr,
+                weight_decay=eff_weight_decay,
+                use_8bit=eff_use_8bit,
                 max_steps=eff_max_steps,
                 on_step=_cli_on_step,
                 tokenizer=tokenizer,
@@ -2227,7 +2496,19 @@ def main() -> None:
                 stream_layers=bool(eff_stream and not eff_disk_stream),
                 stream_chunk_size=eff_stream_chunk,
                 gradient_checkpointing=eff_checkpointing,
+                mask_prompt_tokens=eff_mask_prompt,
+                pack_sequences=not bool(getattr(args, "no_pack", False) or recipe.get("no_pack", False)),
             )
+            if eff_merge:
+                from lucid_machines.trainer.finetune import merge_adapter_checkpoint
+
+                src_base = eff_model or eff_checkpoint
+                if src_base:
+                    merged_out = merge_adapter_checkpoint(eff_output_dir, src_base, tokenizer_path="triune_tokenizer.json")
+                    render_notice(f"Merged adapter into base weights -> {merged_out}", level="success")
+                else:
+                    tuner.merge_and_unload()
+                    render_notice("Merged adapter in-memory (no base path supplied to persist).", level="warning")
             render_notice(
                 f"Fine-tuning finished! Final Loss: {res['final_loss']:.4f} -> Saved to: {res['output_dir']}",
                 level="success",
@@ -2455,31 +2736,49 @@ def main() -> None:
             )
             raise SystemExit(2)
 
-        try:
-            ckpt_path = resolve_default_checkpoint(args.checkpoint)
-        except FileNotFoundError as exc:
-            _cli_fail(str(exc), code=1)
-
         from lucid_machines.export import export_model
-        from lucid_machines.inference import load_checkpoint_model
+        from lucid_machines.inference import load_checkpoint_model, load_model_for_inference
 
-        try:
-            with status_spinner(f"Loading checkpoint {ckpt_path}..."):
-                model, tokenizer, _, _, _, _ = load_checkpoint_model(ckpt_path)
-        except Exception as exc:
-            _cli_fail(f"Failed to load checkpoint '{ckpt_path}': {exc}", code=1)
+        src_model = getattr(args, "model", None)
+        if src_model:
+            ckpt_label = Path(str(src_model)).name or str(src_model).replace("/", "__")
+            try:
+                with status_spinner(f"Loading model {src_model}..."):
+                    model, tokenizer, _, _, _, _ = load_model_for_inference(src_model)
+            except Exception as exc:
+                _cli_fail(f"Failed to load model '{src_model}': {exc}", code=1)
+        else:
+            try:
+                ckpt_path = resolve_default_checkpoint(args.checkpoint)
+            except FileNotFoundError as exc:
+                _cli_fail(str(exc), code=1)
+            ckpt_label = ckpt_path.stem
+            try:
+                with status_spinner(f"Loading checkpoint {ckpt_path}..."):
+                    model, tokenizer, _, _, _, _ = load_checkpoint_model(ckpt_path)
+            except Exception as exc:
+                _cli_fail(f"Failed to load checkpoint '{ckpt_path}': {exc}", code=1)
         try:
             if args.format == "hf":
-                from lucid_machines.export.hf_compat import export_to_huggingface
+                out = args.output or f"exports/{ckpt_label}_hf"
+                if type(model).__name__ == "JunkieV2Transformer":
+                    from lucid_machines.export.junkie_hf_export import export_junkie_v2_to_huggingface
 
-                out = args.output or f"exports/{ckpt_path.stem}_hf"
-                out_p = export_to_huggingface(model, out, tokenizer=tokenizer)
+                    tok_p = Path("triune_tokenizer.json")
+                    export_junkie_v2_to_huggingface(
+                        model, out, tokenizer_path=tok_p if tok_p.is_file() else None
+                    )
+                    out_p = Path(out)
+                else:
+                    from lucid_machines.export.hf_compat import export_to_huggingface
+
+                    out_p = export_to_huggingface(model, out, tokenizer=tokenizer)
                 render_notice(f"Exported Hugging Face bundle to: {out_p}", level="success")
             elif args.format == "vllm":
                 from lucid_machines.export.vllm_bridge import export_vllm_bundle
 
-                out = args.output or f"exports/{ckpt_path.stem}_vllm"
-                out_p = export_vllm_bundle(model, out, model_id=ckpt_path.stem, tokenizer=tokenizer)
+                out = args.output or f"exports/{ckpt_label}_vllm"
+                out_p = export_vllm_bundle(model, out, model_id=ckpt_label, tokenizer=tokenizer)
                 vllm_cfg = json.loads((Path(out_p) / "vllm_serving.json").read_text(encoding="utf-8"))
                 render_kv_panel(
                     "vLLM Serving Bundle Ready",
@@ -2493,7 +2792,7 @@ def main() -> None:
                 )
                 render_notice(f"Exported vLLM serving bundle to: {out_p}", level="success")
             else:
-                out = args.output or f"exports/{ckpt_path.stem}.{args.format}"
+                out = args.output or f"exports/{ckpt_label}.{args.format}"
                 out_p = export_model(model, out, fmt=args.format)
                 render_notice(f"Exported checkpoint to: {out_p}", level="success")
         except NotImplementedError as exc:

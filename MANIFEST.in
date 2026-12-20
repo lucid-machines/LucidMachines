@@ -1,0 +1,6 @@
+global-exclude *.so *.dll *.dylib *.pyd *.pyc __pycache__
+prune checkpoints
+prune data
+prune benchmarks
+prune release
+prune dist

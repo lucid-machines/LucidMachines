@@ -108,7 +108,7 @@ public partial class MainWindow : Window
             // WebView2 costs a second or more, and it has nothing to do with the
             // engine, so overlapping them shortens time-to-first-paint.
             _webViewWarmup ??= WarmWebViewEnvironmentAsync();
-            StartBackend(_workspaceRoot, _pythonPath, _port);
+            await StartBackendAsync(_workspaceRoot, _pythonPath, _port);
 
             var baseUri = new Uri($"http://127.0.0.1:{_port}/");
             // Match the launcher's 90-second cold-start allowance for WSL and
@@ -210,7 +210,7 @@ public partial class MainWindow : Window
                 try
                 {
                     _port = await FindStudioPortAsync();
-                    StartBackend(_workspaceRoot, _pythonPath, _port);
+                    await StartBackendAsync(_workspaceRoot, _pythonPath, _port);
                     var baseUri = new Uri($"http://127.0.0.1:{_port}/");
                     if (await WaitForBackendReadyAsync(baseUri, TimeSpan.FromSeconds(105)))
                     {
@@ -247,10 +247,13 @@ public partial class MainWindow : Window
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "LucidMachines", "PolysomStudio", "WebView2");
 
-    private static CoreWebView2EnvironmentOptions WebViewEnvironmentOptions() => new()
+    private static CoreWebView2EnvironmentOptions WebViewEnvironmentOptions()
     {
-        AdditionalBrowserArguments = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan --renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-extensions --disable-component-update"
-    };
+        var args = "--renderer-process-limit=1 --disable-background-networking --disable-features=AudioServiceOutOfProcess,TranslateUI,MediaEngagementBypassAutoplayPolicies --disable-extensions --disable-component-update";
+        if (string.Equals(Environment.GetEnvironmentVariable("POLYSOM_WEBVIEW_VULKAN"), "1", StringComparison.Ordinal))
+            args = "--use-angle=vulkan --use-vulkan --enable-features=Vulkan " + args;
+        return new() { AdditionalBrowserArguments = args };
+    }
 
     private async Task WarmWebViewEnvironmentAsync()
     {
@@ -438,17 +441,17 @@ public partial class MainWindow : Window
         throw new IOException("No free local Studio port is available (8000–8019).");
     }
 
-    private void StartBackend(string root, string python, int port)
+    private async Task StartBackendAsync(string root, string python, int port)
     {
         var logsDirectory = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "LucidMachines", "PolysomStudio", "logs");
+            "Lucid Machines", "logs");
         Directory.CreateDirectory(logsDirectory);
         _logPath = Path.Combine(logsDirectory, $"studio-native-{DateTime.Now:yyyyMMdd-HHmmss}.log");
 
         try
         {
-            if (IsStudioHealthyAsync(new Uri($"http://127.0.0.1:{port}/healthz")).GetAwaiter().GetResult())
+            if (await IsStudioHealthyAsync(new Uri($"http://127.0.0.1:{port}/healthz")))
             {
                 AppendBackendLog($"Attached to existing active Studio backend on port {port}.");
                 return;
@@ -477,10 +480,10 @@ public partial class MainWindow : Window
         start.ArgumentList.Add(port.ToString());
         start.ArgumentList.Add("--native-host");
 
-        _backendLog = new StreamWriter(_logPath, append: true) { AutoFlush = true };
+        _backendLog = new StreamWriter(_logPath, append: true) { AutoFlush = false };
         _backendProcess = new Process { StartInfo = start, EnableRaisingEvents = true };
         _backendProcess.OutputDataReceived += (_, e) => { if (e.Data is not null && _backendLog is { } log) lock (log) log.WriteLine(e.Data); };
-        _backendProcess.ErrorDataReceived += (_, e) => { if (e.Data is not null && _backendLog is { } log) lock (log) log.WriteLine(e.Data); };
+        _backendProcess.ErrorDataReceived += (_, e) => { if (e.Data is not null && _backendLog is { } log) lock (log) { log.WriteLine(e.Data); log.Flush(); } };
         if (!_backendProcess.Start())
             throw new InvalidOperationException("Could not start the Python backend process.");
         JobTracker.TrackProcess(_backendProcess);
@@ -753,7 +756,8 @@ internal static class NativeCoreInterop
         {
             SetWorkspaceRoot(workspaceRoot);
             var versionPtr = lucid_machines_engine_version();
-            var version = versionPtr != IntPtr.Zero ? Marshal.PtrToStringAnsi(versionPtr) : "1.0.0";
+            var fallbackVer = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.1.1";
+            var version = versionPtr != IntPtr.Zero ? (Marshal.PtrToStringAnsi(versionPtr) ?? fallbackVer) : fallbackVer;
             var cudaReady = lucid_machines_has_cuda_runtime() != 0;
             return cudaReady ? $"C/CUDA {version}" : $"Native C {version}";
         }
@@ -782,7 +786,11 @@ public class PolysomNativeBridge
 
     public PolysomNativeBridge(string? workspaceRoot) => _workspaceRoot = workspaceRoot;
 
-    public string GetEngineVersion() => NativeCoreInterop.TryGetEngineStatus(_workspaceRoot ?? "") ?? "Native C 1.0.0";
+    public string GetEngineVersion()
+    {
+        var fallbackVer = typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.1.1";
+        return NativeCoreInterop.TryGetEngineStatus(_workspaceRoot ?? "") ?? $"Native C {fallbackVer}";
+    }
     public bool HasCudaRuntime() => NativeCoreInterop.HasCudaRuntime(_workspaceRoot ?? "");
     public string GetGraphicsStatus() => NativeCoreInterop.HasCudaRuntime(_workspaceRoot ?? "") ? "CUDA Zero-Copy Interop Ready (120 FPS)" : "Vulkan Zero-Copy Interop Ready (120 FPS)";
     public string GetDirectXStatus() => GetGraphicsStatus();

@@ -2947,16 +2947,48 @@
         resizeObserver.observe(wrapRef.current || canvas);
       }
 
+      let cachedThemeColors = null;
+      const readThemeColors = () => {
+        const cs = window.getComputedStyle(canvas);
+        const cssVar = (name, fb) => cs.getPropertyValue(name).trim() || fb;
+        cachedThemeColors = {
+          bg: cssVar('--bg-dark', '#0b0a14'),
+          card: cssVar('--bg-card', '#141322'),
+          text: cssVar('--text-main', '#e2e8f0'),
+          muted: cssVar('--text-muted', '#94a3b8'),
+          border: cssVar('--border-color', '#2d294a'),
+          primary: cssVar('--primary', '#8b7cff'),
+          emerald: cssVar('--accent-emerald', '#10b981'),
+          amber: cssVar('--accent-amber', '#f59e0b'),
+          cyan: cssVar('--chart-4', '#06b6d4')
+        };
+      };
+      readThemeColors();
+
+      let themeObserver = null;
+      if (typeof MutationObserver !== 'undefined') {
+        themeObserver = new MutationObserver(readThemeColors);
+        themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'style'] });
+      }
+
+      const scheduleRenderIfActive = () => {
+        if (isVisibleRef.current && isInViewRef.current && animIdRef.current == null) {
+          animIdRef.current = requestAnimationFrame(render);
+        }
+      };
+
       let ioObserver = null;
       if (typeof IntersectionObserver !== 'undefined' && wrapRef.current) {
         ioObserver = new IntersectionObserver(entries => {
           isInViewRef.current = entries.some(entry => entry.isIntersecting);
+          scheduleRenderIfActive();
         }, { threshold: 0.01 });
         ioObserver.observe(wrapRef.current);
       }
 
       const onVisibilityChange = () => {
         isVisibleRef.current = !document.hidden;
+        scheduleRenderIfActive();
       };
       document.addEventListener('visibilitychange', onVisibilityChange);
 
@@ -2965,7 +2997,7 @@
 
       const render = () => {
         if (!isVisibleRef.current || !isInViewRef.current) {
-          animIdRef.current = requestAnimationFrame(render);
+          animIdRef.current = null;
           return;
         }
         const now = performance.now();
@@ -2983,7 +3015,7 @@
         } = livePropsRef.current;
         const motionPaused = liveEffects === 'off';
         const hasActiveMotion = !motionPaused && (isDraggingRef.current || isPanning2dRef.current || dragNodeIdRef.current !== null || isResettingRef.current || liveIsGenerating
-          || pulsesRef.current.length > 0 || ripplesRef.current.length > 0 || layoutMode === 'atlas2d');
+          || pulsesRef.current.length > 0 || ripplesRef.current.length > 0);
         if (!hasActiveMotion && now - lastDrawAt < 66) {
           animIdRef.current = requestAnimationFrame(render);
           return;
@@ -2991,19 +3023,8 @@
         lastDrawAt = now;
 
         const { width, height, dpr } = sizeRef.current;
-        const cs = window.getComputedStyle(canvas);
-        const cssVar = (name, fb) => cs.getPropertyValue(name).trim() || fb;
-        const tColors = {
-          bg: cssVar('--bg-dark', '#0b0a14'),
-          card: cssVar('--bg-card', '#141322'),
-          text: cssVar('--text-main', '#e2e8f0'),
-          muted: cssVar('--text-muted', '#94a3b8'),
-          border: cssVar('--border-color', '#2d294a'),
-          primary: cssVar('--primary', '#8b7cff'),
-          emerald: cssVar('--accent-emerald', '#10b981'),
-          amber: cssVar('--accent-amber', '#f59e0b'),
-          cyan: cssVar('--chart-4', '#06b6d4')
-        };
+        if (!cachedThemeColors) readThemeColors();
+        const tColors = cachedThemeColors;
 
         ctx.save();
         ctx.scale(dpr, dpr);
@@ -3603,9 +3624,10 @@
 
       animIdRef.current = requestAnimationFrame(render);
       return () => {
-        if (animIdRef.current) cancelAnimationFrame(animIdRef.current);
+        if (animIdRef.current) { cancelAnimationFrame(animIdRef.current); animIdRef.current = null; }
         if (resizeObserver) resizeObserver.disconnect();
         if (ioObserver) ioObserver.disconnect();
+        if (themeObserver) themeObserver.disconnect();
         document.removeEventListener('visibilitychange', onVisibilityChange);
       };
     }, [isExpanded, layoutMode, studioTheme, effectsLevel]);
@@ -5058,7 +5080,7 @@
           e('button', {
             className: 'btn-fork-bubble',
             title: 'Fork conversation from this turn into a new branch',
-            onClick: onFork
+            onClick: () => onFork(idx)
           }, [renderIcon('branch', 11, { marginRight: '4px' }), 'Fork Path']),
           e('button', {
             className: 'btn-copy-bubble',
@@ -5073,7 +5095,7 @@
         e('button', {
           type: 'button',
           className: 'ps-thought-header reasoning-header',
-          onClick: onToggleThought
+          onClick: () => onToggleThought(m.id || idx)
         },
           e('div', { className: 'reasoning-header-left' },
             e('span', { className: 'reasoning-label' }, [
@@ -8581,6 +8603,9 @@
       let lastDiagSig = '';
       let lastHwSig = '';
       let lastStatusSig = '';
+      let lastGpuSig = '';
+      let lastKernSig = '';
+      let lastOptSig = '';
 
       const fetchJsonQuiet = async (url) => {
         try {
@@ -8619,8 +8644,7 @@
           const needEnvOrTrain = forceHeavy || pollCounter === 0 || curTab === 'environment' || curTab === 'training' || (pollCounter % 4 === 0);
           pollCounter += 1;
 
-          const [dataVram, statusData, dataGpu, dataDiag, dataHw, dataKern, dataOpt] = await Promise.all([
-            fetchJsonQuiet('/v1/vram/stats'),
+          const [statusData, dataGpu, dataDiag, dataHw, dataKern, dataOpt] = await Promise.all([
             fetchJsonQuiet('/v1/training/status'),
             fetchJsonQuiet('/v1/telemetry/gpu'),
             needEnvOrTrain ? fetchJsonQuiet('/v1/system/diagnostics') : Promise.resolve(null),
@@ -8628,9 +8652,14 @@
             (curTab === 'environment') ? fetchJsonQuiet('/v1/engine/kernels') : Promise.resolve(null),
             (curTab === 'training' || curTab === 'environment') ? fetchJsonQuiet('/v1/training/optimizer') : Promise.resolve(null)
           ]);
+          const dataVram = (dataGpu && dataGpu.vram) ? dataGpu.vram : await fetchJsonQuiet('/v1/vram/stats');
 
           if (dataGpu && (dataGpu.device_name || dataGpu.device_type)) {
-            setGpuTelemetry(dataGpu);
+            const gpuSig = `${dataGpu.device_name || ''}|${dataGpu.gpu_util_pct ?? ''}|${dataGpu.step || 0}|${dataGpu.training_throughput ?? ''}|${dataGpu.vram ? dataGpu.vram.allocated_gb : ''}|${dataGpu.vram ? dataGpu.vram.reserved_gb : ''}`;
+            if (gpuSig !== lastGpuSig) {
+              lastGpuSig = gpuSig;
+              setGpuTelemetry(dataGpu);
+            }
           }
 
           if (dataDiag && dataDiag.device_name) {
@@ -8662,8 +8691,20 @@
               setHardwareProfile(dataHw);
             }
           }
-          if (dataKern) setKernelTelemetry(dataKern);
-          if (dataOpt) setOptimizerTelemetry(dataOpt);
+          if (dataKern) {
+            const kernSig = JSON.stringify(dataKern);
+            if (kernSig !== lastKernSig) {
+              lastKernSig = kernSig;
+              setKernelTelemetry(dataKern);
+            }
+          }
+          if (dataOpt) {
+            const optSig = JSON.stringify(dataOpt);
+            if (optSig !== lastOptSig) {
+              lastOptSig = optSig;
+              setOptimizerTelemetry(dataOpt);
+            }
+          }
 
           if (statusData) {
             const histLen = Array.isArray(statusData.history) ? statusData.history.length : 0;
@@ -9921,9 +9962,9 @@
       if (!isTraining) return undefined;
       let trainPollInFlight = false;
       let lastTrainSig = '';
-      const pollMs = wsConnectedRef.current ? 1500 : 600;
+      const pollMs = wsConnectedRef.current ? 8000 : 1000;
       const interval = setInterval(async () => {
-        if (trainPollInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+        if (trainPollInFlight || wsConnectedRef.current || (typeof document !== 'undefined' && document.hidden)) return;
         trainPollInFlight = true;
         try {
           const res = await apiFetch('/v1/training/status');
@@ -13381,6 +13422,30 @@
       }
     };
 
+    const forkSessionRef = useRef(null);
+    const copyMessageRef = useRef(null);
+    const inspectTokensRef = useRef(null);
+    forkSessionRef.current = handleForkSession;
+    copyMessageRef.current = handleCopyMessage;
+    inspectTokensRef.current = (msgObj) => {
+      const txt = msgObj.text || '';
+      setTokenLabText(txt);
+      setPlaygroundMode('tokens');
+      handleInspectTokens(txt);
+    };
+    const handleToggleThoughtStable = useCallback((key) => {
+      setExpandedThoughts(prev => ({ ...prev, [key]: !prev[key] }));
+    }, []);
+    const handleInspectMsgTokensStable = useCallback((msgObj) => {
+      if (inspectTokensRef.current) inspectTokensRef.current(msgObj);
+    }, []);
+    const handleForkStable = useCallback((messageIdx) => {
+      if (forkSessionRef.current) forkSessionRef.current(messageIdx);
+    }, []);
+    const handleCopyStable = useCallback((text) => {
+      if (copyMessageRef.current) copyMessageRef.current(text);
+    }, []);
+
     const handleRegenerateLast = () => {
       if (isGenerating) return;
       for (let i = messages.length - 1; i >= 0; i--) {
@@ -15291,17 +15356,12 @@
                           isLastAssistant,
                           isGenerating,
                           isThoughtExpanded,
-                          onToggleThought: () => setExpandedThoughts(prev => ({ ...prev, [m.id || idx]: !isThoughtExpanded })),
-                          onInspectMessageTokens: (msgObj) => {
-                            const txt = msgObj.text || '';
-                            setTokenLabText(txt);
-                            setPlaygroundMode('tokens');
-                            handleInspectTokens(txt);
-                          },
+                          onToggleThought: handleToggleThoughtStable,
+                          onInspectMessageTokens: handleInspectMsgTokensStable,
                           onResolveApproval: handleResolveAgentApproval,
                           pendingApprovals: wsPendingApprovals,
-                          onFork: () => handleForkSession(idx),
-                          onCopy: text => handleCopyMessage(text)
+                          onFork: handleForkStable,
+                          onCopy: handleCopyStable
                         });
                       }),
                       !isGenerating && !messages.some(m => !m.isAssistant && m.sender !== 'System') && e('div', { className: 'ps-chat-launchpad' },
@@ -19109,7 +19169,7 @@
                         className: 'btn-sec',
                         style: { flex: '1 1 50%', fontSize: '11.5px', fontWeight: 600, borderColor: 'var(--accent-terracotta)', color: 'var(--accent-terracotta)' },
                         disabled: !isCurrent,
-                        title: isCurrent ? 'Export ready-to-run Ollama Modelfile and copy CLI launch command.' : 'Activate this architecture first.',
+                        title: isCurrent ? 'Export Ollama Modelfile (standard Hugging Face architectures only; use vLLM/HF or kcx launch for Triune/Junkie).' : 'Activate this architecture first.',
                         onClick: () => handleExportModel(m.id, 'ollama')
                       }, [renderIcon('bolt', 12, { marginRight: '4px' }), 'Export to Ollama']),
                       e('button', {
@@ -19120,13 +19180,22 @@
                         onClick: () => handleExportModel(m.id, 'safetensors')
                       }, isCurrent ? 'Export SafeTensors' : 'Activate to Export')
                     ),
-                    e('button', {
-                      className: 'btn-sec',
-                      style: { flex: '1 1 100%', fontSize: '11.5px', fontWeight: 500, borderColor: 'var(--border-color)', color: 'var(--text-muted)' },
-                      disabled: !isCurrent,
-                      title: isCurrent ? 'Export vLLM / SGLang high-throughput production engine configuration.' : 'Activate this architecture first.',
-                      onClick: () => handleExportModel(m.id, 'vllm')
-                    }, 'Export vLLM Serving Config')
+                    e('div', { style: { display: 'flex', gap: '6px', width: '100%' } },
+                      e('button', {
+                        className: 'btn-sec',
+                        style: { flex: '1 1 50%', fontSize: '11.5px', fontWeight: 500, borderColor: 'var(--border-color)', color: 'var(--text-muted)' },
+                        disabled: !isCurrent,
+                        title: isCurrent ? 'Export standalone Hugging Face directory (uses standalone Junkie exporter for Junkie v2+ models).' : 'Activate this architecture first.',
+                        onClick: () => handleExportModel(m.id, 'huggingface')
+                      }, 'Export HuggingFace'),
+                      e('button', {
+                        className: 'btn-sec',
+                        style: { flex: '1 1 50%', fontSize: '11.5px', fontWeight: 500, borderColor: 'var(--border-color)', color: 'var(--text-muted)' },
+                        disabled: !isCurrent,
+                        title: isCurrent ? 'Export full vLLM / SGLang serving bundle (weights + vllm_serving.json).' : 'Activate this architecture first.',
+                        onClick: () => handleExportModel(m.id, 'vllm')
+                      }, 'Export vLLM Bundle')
+                    )
                   )
                 );
               })

@@ -186,9 +186,9 @@ extern "C" {
 
 LUCID_MACHINES_API const char* lucid_machines_engine_version(void) {
 #ifdef LUCID_AVX_FMA
-    return "1.1.0-native-avx2-cuda";
+    return "1.1.1-native-avx2-cuda";
 #else
-    return "1.1.0-native-portable";
+    return "1.1.1-native-portable";
 #endif
 }
 

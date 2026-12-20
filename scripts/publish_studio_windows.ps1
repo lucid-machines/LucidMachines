@@ -2,6 +2,7 @@ param(
     [switch]$BuildPythonDist,
     [switch]$SkipZip,
     [switch]$SkipBuild,
+    [switch]$RequireInno,
     [string]$VersionOverride = ''
 )
 
@@ -218,6 +219,8 @@ if (-not $SkipBuild) {
         & $isccCmd.Source "/DMyAppVersion=$version" "/O$publishLocal" "/FPolysomStudioSetup" $issPath
         if ($LASTEXITCODE -ne 0) { throw "iscc failed with exit code $LASTEXITCODE" }
         Copy-Item $standalonePublishSetup $standaloneDistSetup -Force
+    } elseif ($RequireInno) {
+        throw "Inno Setup 6 (iscc.exe) is required when -RequireInno is specified, so PolysomStudioSetup.exe is a full standalone installer instead of the wizard-only fallback."
     } else {
         $tmpSetupDir = Join-Path $env:TEMP ("polysom_setup_single_{0}" -f $PID)
         if (Test-Path $tmpSetupDir) { Remove-Item $tmpSetupDir -Recurse -Force }

@@ -374,6 +374,10 @@ def create_app():
             "Pragma": "no-cache",
             "Expires": "0",
         }
+        static_cache_headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+        }
+        immutable_exts = {".js", ".css", ".svg", ".png", ".ico", ".woff2", ".json", ".map"}
 
         @app.get("/")
         async def serve_root():
@@ -386,7 +390,12 @@ def create_app():
                 candidate = (studio_src / full_path).resolve(strict=True)
                 candidate.relative_to(studio_src.resolve())
                 if candidate.is_file():
-                    return FileResponse(str(candidate), headers=no_cache_headers)
+                    hdrs = (
+                        static_cache_headers
+                        if candidate.suffix.lower() in immutable_exts
+                        else no_cache_headers
+                    )
+                    return FileResponse(str(candidate), headers=hdrs)
             except (OSError, RuntimeError, ValueError):
                 pass
             # Otherwise fall back to index.html

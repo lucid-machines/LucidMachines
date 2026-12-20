@@ -541,6 +541,49 @@ def _read_gguf_tensor(
     )
 
 
+def _read_gguf_tensor_packed_rows(
+    f,
+    data_start: int,
+    info: dict[str, Any],
+    *,
+    mm: mmap.mmap | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Read a 2D GGML tensor's raw packed bytes as ``[out_dim, row_bytes]`` uint8 without dequantizing."""
+    dims = info["dims"]
+    ggml_type = info["ggml_type"]
+    if len(dims) != 2:
+        raise ValueError(f"Packed GGML rows require 2D tensor, got dims={dims}")
+    if ggml_type not in _BLOCK_META:
+        raise NotImplementedError(f"Unsupported GGML tensor type: {ggml_type}")
+    in_dim, out_dim = int(dims[0]), int(dims[1])
+    blk_elems, blk_bytes = _BLOCK_META[ggml_type]
+    if in_dim % blk_elems != 0:
+        raise ValueError(f"GGML in_dim={in_dim} is not divisible by block size {blk_elems}")
+    row_bytes = (in_dim // blk_elems) * blk_bytes
+    n_bytes = out_dim * row_bytes
+    offset = data_start + info["offset"]
+    if mm is not None:
+        mv = memoryview(mm)
+        mv_slice = None
+        try:
+            mv_slice = mv[offset : offset + n_bytes]
+            arr = np.frombuffer(mv_slice, dtype=np.uint8, count=n_bytes)
+            t = torch.from_numpy(np.array(arr, copy=True)).reshape(out_dim, row_bytes)
+        finally:
+            if mv_slice is not None:
+                mv_slice.release()
+            mv.release()
+    else:
+        f.seek(offset)
+        raw = f.read(n_bytes)
+        arr = np.frombuffer(raw, dtype=np.uint8, count=n_bytes)
+        t = torch.from_numpy(np.array(arr, copy=True)).reshape(out_dim, row_bytes)
+    if device is not None:
+        t = t.to(device=device, non_blocking=False)
+    return t.contiguous()
+
+
 def build_hf_tokenizer_from_gguf(meta: dict[str, Any]):
     """Reconstruct a fast Hugging Face PreTrainedTokenizerFast directly from GGUF vocabulary & merges."""
     from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
@@ -1040,19 +1083,260 @@ def load_gguf_hf_model(
         torch.cuda.empty_cache()
         initial_free_vram, _ = torch.cuda.mem_get_info(target_dev)
 
-    use_nvfp4 = bool(quantize and "nvfp4" in str(quantize).lower())
-    if not use_nvfp4 and target_dev.type == "cuda" and est_bf16_bytes > int(initial_free_vram * 0.75):
-        use_nvfp4 = True
+    use_ggml = bool(quantize and "ggml" in str(quantize).lower())
+    use_nvfp4 = bool(quantize and "nvfp4" in str(quantize).lower()) and not use_ggml
+    if not use_nvfp4 and not use_ggml and target_dev.type == "cuda" and est_bf16_bytes > int(initial_free_vram * 0.75):
+        from lucid_machines.kernels.fast_ggml import GGML_TRITON_BLOCK_META, is_ggml_triton_supported
+
+        _supported_hits = 0
+        _all_supported = True
+        for i in range(n_layers):
+            for g_key, (_hf_key, _sub_one, _unperm_h) in _layer_gguf_to_hf_map(
+                i,
+                is_gemma_norm=False,
+                need_llama_unperm=False,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                has_pre_ffn_norm=False,
+            ).items():
+                if not g_key.endswith(".weight") or "norm" in g_key:
+                    continue
+                t_info = tensors_idx.get(g_key)
+                if t_info is None:
+                    continue
+                g_type = int(t_info["ggml_type"])
+                dims = t_info["dims"]
+                if len(dims) == 2 and is_ggml_triton_supported(g_type):
+                    blk_e, _ = GGML_TRITON_BLOCK_META[g_type]
+                    if int(dims[0]) % blk_e == 0:
+                        _supported_hits += 1
+                    else:
+                        _all_supported = False
+                else:
+                    _all_supported = False
+        if _supported_hits > 0 and _all_supported:
+            use_ggml = True
+        else:
+            use_nvfp4 = True
+
+    if target_dev.type == "cuda" and use_ggml:
+        from lucid_machines.kernels.fast_ggml import GGML_TRITON_BLOCK_META, is_ggml_triton_supported
+
+        est_ggml_bytes = est_embed_bytes
+        for i in range(n_layers):
+            for g_key, (hf_key, _sub_one, _unperm_h) in _layer_gguf_to_hf_map(
+                i,
+                is_gemma_norm=False,
+                need_llama_unperm=False,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                has_pre_ffn_norm=False,
+            ).items():
+                t_info = tensors_idx.get(g_key)
+                if t_info is None or hf_key not in meta_param_shapes:
+                    continue
+                g_type = int(t_info["ggml_type"])
+                dims = t_info["dims"]
+                if len(dims) == 2 and not g_key.endswith("norm.weight") and is_ggml_triton_supported(g_type):
+                    blk_e, blk_b = GGML_TRITON_BLOCK_META[g_type]
+                    if int(dims[0]) % blk_e == 0:
+                        est_ggml_bytes += (int(dims[0]) // blk_e) * blk_b * int(dims[1])
+                        continue
+                numel_t = 1
+                for d in dims:
+                    numel_t *= int(d)
+                est_ggml_bytes += numel_t * dtype_bytes
+        if est_ggml_bytes > int(initial_free_vram * 0.92):
+            print(
+                f"[GGUF Loader] Estimated native GGML footprint ({est_ggml_bytes / (1024**3):.2f} GiB) exceeds 92% of "
+                f"free VRAM ({initial_free_vram / (1024**3):.2f} GiB). Falling back to CPU.",
+                flush=True,
+            )
+            target_dev = torch.device("cpu")
+            use_ggml = False
 
     if target_dev.type == "cuda" and use_nvfp4:
         est_nvfp4_bytes = est_embed_bytes + int((est_bf16_bytes - est_embed_bytes) * (0.625 / max(1, dtype_bytes)))
         if est_nvfp4_bytes > int(initial_free_vram * 0.92):
+            print(
+                f"[GGUF Loader] Estimated NVFP4 footprint ({est_nvfp4_bytes / (1024**3):.2f} GiB) exceeds 92% of free "
+                f"VRAM ({initial_free_vram / (1024**3):.2f} GiB). Falling back to CPU; for GPU execution use a "
+                "SafeTensors/HF repo with `--disk-stream` (`DiskNVFP4StreamingEngine`) or `enable_layer_streaming`.",
+                flush=True,
+            )
             target_dev = torch.device("cpu")
 
     is_gemma_norm = arch in ("gemma", "gemma2", "gemma3")
     need_llama_unperm = arch in ("llama", "mistral")
 
-    if target_dev.type == "cuda" and use_nvfp4:
+    if target_dev.type == "cuda" and use_ggml:
+        from lucid_machines.kernels.fast_ggml import (
+            GGML_TRITON_BLOCK_META,
+            GGMLQuantLinear,
+            is_ggml_triton_supported,
+        )
+
+        # Replace eligible layer linears whose GGUF source tensor uses Q4_K / Q8_0 / Q4_0
+        for i in range(n_layers):
+            gguf_to_hf = _layer_gguf_to_hf_map(
+                i,
+                is_gemma_norm=is_gemma_norm,
+                need_llama_unperm=need_llama_unperm,
+                n_heads=n_heads,
+                n_kv_heads=n_kv_heads,
+                has_pre_ffn_norm=(f"model.layers.{i}.pre_feedforward_layernorm.weight" in meta_param_shapes),
+            )
+            for g_key, (hf_key, _sub_one, _unperm_h) in gguf_to_hf.items():
+                if not hf_key.endswith(".weight") or g_key not in tensors_idx or hf_key not in meta_param_shapes:
+                    continue
+                t_info = tensors_idx[g_key]
+                g_type = int(t_info["ggml_type"])
+                dims = t_info["dims"]
+                if len(dims) != 2 or not is_ggml_triton_supported(g_type):
+                    continue
+                blk_e, _ = GGML_TRITON_BLOCK_META[g_type]
+                if int(dims[0]) % blk_e != 0:
+                    continue
+                mod_path = hf_key[: -len(".weight")]
+                resolved_mod = _resolve_parent_leaf(model, mod_path)
+                if resolved_mod is None:
+                    continue
+                parent_of_lin, lin_name = resolved_mod
+                lin_mod = getattr(parent_of_lin, lin_name, None)
+                if isinstance(lin_mod, nn.Linear) and not isinstance(lin_mod, GGMLQuantLinear):
+                    setattr(
+                        parent_of_lin,
+                        lin_name,
+                        GGMLQuantLinear.empty_skeleton(
+                            lin_mod.in_features,
+                            lin_mod.out_features,
+                            g_type,
+                            bias=(lin_mod.bias is not None),
+                            dtype=target_dtype,
+                        ),
+                    )
+
+        def _assign_ggml_param(param_name: str, tensor: torch.Tensor) -> None:
+            expected = meta_param_shapes.get(param_name)
+            if expected is None:
+                return
+            if tuple(tensor.shape) != expected:
+                raise ValueError(
+                    f"Shape mismatch assigning '{param_name}': expected {expected}, got {tuple(tensor.shape)}"
+                )
+            resolved = _resolve_parent_leaf(model, param_name)
+            if resolved is None:
+                return
+            parent_mod, leaf = resolved
+            setattr(
+                parent_mod,
+                leaf,
+                nn.Parameter(tensor.to(device=target_dev, dtype=target_dtype), requires_grad=False),
+            )
+
+        with open(p, "rb") as f:
+            mm: mmap.mmap | None = None
+            try:
+                if st.st_size > 0:
+                    mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            except Exception:
+                mm = None
+            try:
+                if "token_embd.weight" in tensors_idx and "model.embed_tokens.weight" in meta_param_shapes:
+                    emb_t = _read_gguf_tensor(
+                        f,
+                        data_start,
+                        tensors_idx["token_embd.weight"],
+                        target_dtype,
+                        mm=mm,
+                        compute_device=target_dev,
+                        return_on_device=True,
+                    )
+                    _assign_ggml_param("model.embed_tokens.weight", emb_t)
+                    del emb_t
+                if has_output_head and "output.weight" in tensors_idx and "lm_head.weight" in meta_param_shapes:
+                    out_t = _read_gguf_tensor(
+                        f,
+                        data_start,
+                        tensors_idx["output.weight"],
+                        target_dtype,
+                        mm=mm,
+                        compute_device=target_dev,
+                        return_on_device=True,
+                    )
+                    _assign_ggml_param("lm_head.weight", out_t)
+                    del out_t
+                if "output_norm.weight" in tensors_idx and "model.norm.weight" in meta_param_shapes:
+                    norm_t = _read_gguf_tensor(
+                        f, data_start, tensors_idx["output_norm.weight"], torch.float32, mm=mm, compute_device=None
+                    )
+                    _assign_ggml_param("model.norm.weight", (norm_t - 1.0) if is_gemma_norm else norm_t)
+                    del norm_t
+
+                for i in range(n_layers):
+                    gguf_to_hf = _layer_gguf_to_hf_map(
+                        i,
+                        is_gemma_norm=is_gemma_norm,
+                        need_llama_unperm=need_llama_unperm,
+                        n_heads=n_heads,
+                        n_kv_heads=n_kv_heads,
+                        has_pre_ffn_norm=(f"model.layers.{i}.pre_feedforward_layernorm.weight" in meta_param_shapes),
+                    )
+                    for g_key, (hf_key, sub_one, unperm_h) in gguf_to_hf.items():
+                        if g_key not in tensors_idx or hf_key not in meta_param_shapes:
+                            continue
+                        resolved = _resolve_parent_leaf(model, hf_key)
+                        if resolved is None:
+                            continue
+                        parent_mod, leaf = resolved
+                        if isinstance(parent_mod, GGMLQuantLinear) and leaf == "weight":
+                            packed_gpu = _read_gguf_tensor_packed_rows(
+                                f,
+                                data_start,
+                                tensors_idx[g_key],
+                                mm=mm,
+                                device=target_dev,
+                            )
+                            if unperm_h is not None:
+                                packed_gpu = _unpermute_llama_qk(packed_gpu, unperm_h)
+                            parent_mod.packed_weight = packed_gpu
+                        elif isinstance(parent_mod, GGMLQuantLinear) and leaf == "bias":
+                            b_gpu = _read_gguf_tensor(
+                                f,
+                                data_start,
+                                tensors_idx[g_key],
+                                target_dtype,
+                                mm=mm,
+                                compute_device=target_dev,
+                                return_on_device=True,
+                            )
+                            parent_mod.bias = nn.Parameter(b_gpu, requires_grad=False)
+                        else:
+                            t = _read_gguf_tensor(
+                                f,
+                                data_start,
+                                tensors_idx[g_key],
+                                torch.float32 if sub_one else target_dtype,
+                                mm=mm,
+                                compute_device=None if sub_one else target_dev,
+                                return_on_device=not sub_one,
+                            )
+                            if sub_one:
+                                t = t - 1.0
+                            if unperm_h is not None:
+                                t = _unpermute_llama_qk(t, unperm_h)
+                            _assign_ggml_param(hf_key, t)
+                            del t
+            finally:
+                if mm is not None:
+                    mm.close()
+
+        _reinit_hf_nonpersistent_buffers(model, hidden_size, target_dev)
+        _tie_lm_head_if_requested(model, tie=not has_output_head)
+        _finalize_streaming_meta_tensors(model, target_dev, target_dtype, GGMLQuantLinear)
+        _tie_lm_head_if_requested(model, tie=not has_output_head)
+        torch.cuda.empty_cache()
+    elif target_dev.type == "cuda" and use_nvfp4:
         from lucid_machines.kernels.fast_nvfp4 import NVFP4_GROUP_SIZE, NVFP4Linear, fwht_16, nvfp4_quantize
         from lucid_machines.model.fp4 import _SENSITIVE_NVFP4_EXACT_NAMES
 
@@ -1318,6 +1602,7 @@ def load_gguf_hf_model(
         "hidden_size": hidden_size,
         "vocab_size": vocab_size,
         "quantized_nvfp4": use_nvfp4,
+        "quantized_ggml": use_ggml,
         "gguf_loaded_direct": True,
     }
     return model, tok_adapter, metadata, target_dev, pad_id, eos_id

@@ -199,68 +199,124 @@ def build_junkie_v2_from_checkpoint(
     return model
 
 
-def optimize_hf_model_for_inference(model: torch.nn.Module) -> torch.nn.Module:
-    """Patch eager HF RMSNorm layers to fused ``torch.nn.functional.rms_norm`` during inference.
+_SWIGLU_MLP_CLASSES = frozenset({
+    "LlamaMLP",
+    "Qwen2MLP",
+    "Qwen3MLP",
+    "MistralMLP",
+    "GemmaMLP",
+    "Gemma2MLP",
+})
 
-    Preserves exact gradient-enabled training paths when ``torch.is_grad_enabled()``
-    or ``module.training`` is True, and stores any pre-shifted ``(1 + weight)`` Gemma norm
-    scales as non-persistent buffers so ``state_dict()`` remains unmodified.
+
+def patch_hf_model_fast_kernels(
+    model: torch.nn.Module,
+    *,
+    for_training: bool = False,
+) -> torch.nn.Module:
+    """Patch eager HF RMSNorm and SwiGLU MLP layers with fused ``F.rms_norm`` & Triton ``fast_swiglu``.
+
+    - For ``for_training=False`` (inference): preserves gradient-enabled fallback on RMSNorm and caches
+      pre-shifted ``(1 + weight)`` Gemma scales as non-persistent buffers.
+    - For ``for_training=True`` (LoRA/QLoRA fine-tuning): keeps Gemma ``(1 + weight)`` differentiable
+      and patches SiLU-gated MLPs (``gate_proj``, ``up_proj``, ``down_proj``) to ``fast_swiglu``,
+      working seamlessly even after ``LoRALayer`` wraps the projections.
     """
-    if not hasattr(F, "rms_norm"):
-        return model
     if getattr(model, "_streaming_engine", None) is not None or getattr(model, "_layer_streaming_active", False):
         return model
 
+    has_f_rms = hasattr(F, "rms_norm")
+    try:
+        from lucid_machines.kernels.fast_swiglu import fast_swiglu as _fast_swiglu
+    except Exception:
+        _fast_swiglu = None
+
     for mod in model.modules():
-        if getattr(mod, "_lm_rms_fused", False):
-            continue
         cls_name = type(mod).__name__
-        is_gemma = cls_name in _GEMMA_RMS_NORM_CLASSES
-        if not is_gemma and cls_name not in _STD_RMS_NORM_CLASSES:
-            continue
-        weight = getattr(mod, "weight", None)
-        if (
-            not isinstance(weight, torch.Tensor)
-            or weight.ndim != 1
-            or weight.numel() == 0
-            or weight.device.type == "meta"
-        ):
-            continue
 
-        eps = float(getattr(mod, "eps", getattr(mod, "variance_epsilon", 1e-6)))
-        norm_shape = (int(weight.shape[0]),)
-        orig_forward = mod.forward
+        # 1. RMSNorm fusion (std + Gemma 1+weight)
+        if has_f_rms and not getattr(mod, "_lm_rms_fused", False):
+            is_gemma = cls_name in _GEMMA_RMS_NORM_CLASSES
+            if is_gemma or cls_name in _STD_RMS_NORM_CLASSES:
+                weight = getattr(mod, "weight", None)
+                if (
+                    isinstance(weight, torch.Tensor)
+                    and weight.ndim == 1
+                    and weight.numel() > 0
+                    and weight.device.type != "meta"
+                ):
+                    eps = float(getattr(mod, "eps", getattr(mod, "variance_epsilon", 1e-6)))
+                    norm_shape = (int(weight.shape[0]),)
+                    orig_forward = mod.forward
 
-        if is_gemma:
-            w_eff = (1.0 + weight.detach().float()).to(dtype=weight.dtype, device=weight.device)
-            mod.register_buffer("_lm_w_eff", w_eff, persistent=False)
+                    if is_gemma:
+                        if for_training:
+                            def _train_gemma_rms(x: torch.Tensor, _m=mod, _shape=norm_shape, _eps=eps):
+                                w = (1.0 + _m.weight.float()).to(device=x.device, dtype=x.dtype)
+                                out = F.rms_norm(x, _shape, w, _eps)
+                                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
 
-            def _fused_gemma_rms(x: torch.Tensor, _m=mod, _orig=orig_forward, _shape=norm_shape, _eps=eps):
-                if torch.is_grad_enabled() or _m.training:
-                    return _orig(x)
-                w = _m._lm_w_eff
-                if w.device != x.device or w.dtype != x.dtype:
-                    w = (1.0 + _m.weight.detach().float()).to(device=x.device, dtype=x.dtype)
-                out = F.rms_norm(x, _shape, w, _eps)
-                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
+                            mod.forward = _train_gemma_rms
+                        else:
+                            w_eff = (1.0 + weight.detach().float()).to(dtype=weight.dtype, device=weight.device)
+                            mod.register_buffer("_lm_w_eff", w_eff, persistent=False)
 
-            mod.forward = _fused_gemma_rms
-        else:
+                            def _fused_gemma_rms(x: torch.Tensor, _m=mod, _orig=orig_forward, _shape=norm_shape, _eps=eps):
+                                if torch.is_grad_enabled() or _m.training:
+                                    return _orig(x)
+                                w = _m._lm_w_eff
+                                if w.device != x.device or w.dtype != x.dtype:
+                                    w = (1.0 + _m.weight.detach().float()).to(device=x.device, dtype=x.dtype)
+                                out = F.rms_norm(x, _shape, w, _eps)
+                                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
 
-            def _fused_std_rms(x: torch.Tensor, _m=mod, _orig=orig_forward, _shape=norm_shape, _eps=eps):
-                if torch.is_grad_enabled() or _m.training:
-                    return _orig(x)
-                w = _m.weight
-                if w.dtype != x.dtype:
-                    w = w.to(dtype=x.dtype)
-                out = F.rms_norm(x, _shape, w, _eps)
-                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
+                            mod.forward = _fused_gemma_rms
+                    else:
+                        if for_training:
+                            def _train_std_rms(x: torch.Tensor, _m=mod, _shape=norm_shape, _eps=eps):
+                                w = _m.weight
+                                if w.dtype != x.dtype:
+                                    w = w.to(dtype=x.dtype)
+                                out = F.rms_norm(x, _shape, w, _eps)
+                                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
 
-            mod.forward = _fused_std_rms
+                            mod.forward = _train_std_rms
+                        else:
+                            def _fused_std_rms(x: torch.Tensor, _m=mod, _orig=orig_forward, _shape=norm_shape, _eps=eps):
+                                if torch.is_grad_enabled() or _m.training:
+                                    return _orig(x)
+                                w = _m.weight
+                                if w.dtype != x.dtype:
+                                    w = w.to(dtype=x.dtype)
+                                out = F.rms_norm(x, _shape, w, _eps)
+                                return out if out.dtype == x.dtype else out.to(dtype=x.dtype)
 
-        mod._lm_rms_fused = True
+                            mod.forward = _fused_std_rms
+                    mod._lm_rms_fused = True
+
+        # 2. Triton SwiGLU MLP fusion (only when activation is SiLU)
+        if _fast_swiglu is not None and cls_name in _SWIGLU_MLP_CLASSES and not getattr(mod, "_lm_swiglu_fused", False):
+            act_fn = getattr(mod, "act_fn", None)
+            act_name = type(act_fn).__name__.lower() if act_fn is not None else ""
+            is_silu = isinstance(act_fn, torch.nn.SiLU) or act_name == "siluactivation"
+            if (
+                is_silu
+                and hasattr(mod, "gate_proj")
+                and hasattr(mod, "up_proj")
+                and hasattr(mod, "down_proj")
+            ):
+                def _fused_swiglu_mlp(x: torch.Tensor, _m=mod, _sw=_fast_swiglu):
+                    return _m.down_proj(_sw(_m.gate_proj(x), _m.up_proj(x)))
+
+                mod.forward = _fused_swiglu_mlp
+                mod._lm_swiglu_fused = True
 
     return model
+
+
+def optimize_hf_model_for_inference(model: torch.nn.Module) -> torch.nn.Module:
+    """Patch eager HF RMSNorm and SiLU SwiGLU MLP layers for fast inference."""
+    return patch_hf_model_fast_kernels(model, for_training=False)
 
 
 def _get_static_cache_cls():

@@ -542,6 +542,9 @@ def render_sessions(items: list[dict], prog: str) -> None:
 COMMAND_GROUPS = {
     "Chat and inference": {
         "chat": "Start or resume a conversation",
+        "launch": "Load a model and serve OpenAI + Anthropic APIs",
+        "connect": "Print agent setup for Claude Code / OpenCode / Cursor",
+        "pull": "Download a Hugging Face or GGUF model locally",
         "sessions": "Search Polysom chat history",
         "infer": "Generate a single reply",
         "scan": "Find local models and runtimes",
@@ -561,7 +564,8 @@ COMMAND_GROUPS = {
     "Training and evaluation": {
         "train": "Pretrain a model",
         "learn": "Compile documents into a Junkie memory cartridge",
-        "finetune": "Fine-tune with LoRA or QLoRA",
+        "finetune": "Fine-tune with LoRA or NVFP4 QLoRA",
+        "grpo": "Run verifiable GRPO RL post-training",
         "eval": "Evaluate a checkpoint",
         "checkpoint": "Inspect or export saved weights",
         "adapter": "Merge or export adapters",

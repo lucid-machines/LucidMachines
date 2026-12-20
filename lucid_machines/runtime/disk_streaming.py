@@ -382,7 +382,8 @@ class DiskNVFP4StreamingEngine:
         *,
         activation_checkpointing: bool = True,
         async_prefetch: bool = True,
-        pin_memory: bool = False,
+        pin_memory: bool = True,
+        resident_gpu_layers: int = 0,
     ):
         self.model = model
         self.cache_dir = Path(cache_dir)
@@ -396,6 +397,7 @@ class DiskNVFP4StreamingEngine:
         self.layers: list[nn.Module] = list(_get_module_by_path(model, self.layer_prefix))
         self.layer_files: list[Path] = [self.cache_dir / rel for rel in manifest["layer_files"]]
         self.quantized_layer_modules: list[list[str]] = manifest["quantized_layer_modules"]
+        self._resident_layers: set[int] = set(range(min(max(0, int(resident_gpu_layers)), len(self.layers))))
         self._streamed_tensor_targets: list[list[tuple[nn.Module, str, str, bool]]] = []
         self._hooks: list[Any] = []
         self.is_attached = False
@@ -403,6 +405,7 @@ class DiskNVFP4StreamingEngine:
         self.prefetch_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream(device=self.device) if (async_prefetch and self.device.type == "cuda") else None
         )
+        self._h2d_events: dict[int, torch.cuda.Event] = {}
         self._io_pool: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=1) if async_prefetch else None
         self._io_lock = threading.Lock()
         self._prefetched_cpu: dict[int, Future] = {}
@@ -471,29 +474,37 @@ class DiskNVFP4StreamingEngine:
         gpu_dict: dict[str, torch.Tensor] = {}
         bytes_tx = 0
         dev = self.device
-        for mod, attr, tensor_key, is_param in self._streamed_tensor_targets[layer_idx]:
-            src = cpu_dict[tensor_key]
-            non_blk = bool(self.pin_memory and getattr(src, "is_pinned", lambda: False)())
-            t_gpu = src.to(dev, non_blocking=non_blk) if dev.type == "cuda" else src
-            bytes_tx += t_gpu.numel() * t_gpu.element_size()
-            gpu_dict[tensor_key] = t_gpu
-            if is_param:
-                param = mod._parameters[attr]
-                if param is None or param.device != dev or param.shape != t_gpu.shape:
-                    mod._parameters[attr] = nn.Parameter(t_gpu, requires_grad=False)
+        use_pf_stream = bool(self.prefetch_stream is not None and dev.type == "cuda")
+        stream_ctx = torch.cuda.stream(self.prefetch_stream) if use_pf_stream else contextlib.nullcontext()
+        with stream_ctx:
+            for mod, attr, tensor_key, is_param in self._streamed_tensor_targets[layer_idx]:
+                src = cpu_dict[tensor_key]
+                non_blk = bool(self.pin_memory and getattr(src, "is_pinned", lambda: False)())
+                t_gpu = src.to(dev, non_blocking=non_blk) if dev.type == "cuda" else src
+                bytes_tx += t_gpu.numel() * t_gpu.element_size()
+                gpu_dict[tensor_key] = t_gpu
+                if is_param:
+                    param = mod._parameters[attr]
+                    if param is None or param.device != dev or param.shape != t_gpu.shape:
+                        mod._parameters[attr] = nn.Parameter(t_gpu, requires_grad=False)
+                    else:
+                        param.data = t_gpu
                 else:
-                    param.data = t_gpu
-            else:
-                setattr(mod, attr, t_gpu)
+                    setattr(mod, attr, t_gpu)
 
-        if self.pin_memory and dev.type == "cuda":
+        if use_pf_stream:
+            ev = torch.cuda.Event()
+            ev.record(self.prefetch_stream)
+            self._h2d_events[layer_idx] = ev
+            torch.cuda.current_stream(dev).wait_event(ev)
+        elif self.pin_memory and dev.type == "cuda":
             torch.cuda.current_stream(dev).synchronize()
         self.telemetry["h2d_bytes_transferred"] += bytes_tx
         self._staged_gpu[layer_idx] = gpu_dict
         del cpu_dict
 
     def _release_layer(self, layer_idx: int) -> None:
-        if layer_idx not in self._staged_gpu:
+        if layer_idx not in self._staged_gpu or layer_idx in self._resident_layers:
             return
         for mod, attr, _tensor_key, is_param in self._streamed_tensor_targets[layer_idx]:
             if is_param:

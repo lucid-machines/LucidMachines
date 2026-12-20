@@ -291,10 +291,44 @@ class FP8Linear(nn.Module):
             if self.__dict__.get("_eval_fp8_sig") != sig or "_eval_w_fp8" not in self.__dict__:
                 with torch.no_grad():
                     wf, sw = _quantize_to_fp8(weight_master)
-                    self.__dict__["_eval_w_fp8"] = wf
+                    self.__dict__["_eval_w_fp8"] = wf.contiguous()
+                    self.__dict__["_eval_sw_f32"] = sw.to(device=weight_master.device, dtype=torch.float32)
                     self.__dict__["_eval_sw_bf16"] = sw.to(dtype=weight_master.dtype)
                     self.__dict__["_eval_fp8_sig"] = sig
-            w_deq = self.__dict__["_eval_w_fp8"].to(dtype=x.dtype) * self.__dict__["_eval_sw_bf16"].to(dtype=x.dtype)
+            w_fp8_c = self.__dict__["_eval_w_fp8"]
+            sw_f32 = self.__dict__["_eval_sw_f32"]
+            if (
+                x.is_cuda
+                and _HAS_SCALED_MM
+                and (self.in_features % 16 == 0)
+                and (self.out_features % 16 == 0)
+                and PrecisionCapabilities.detect(x.device).native_scaled_mm
+            ):
+                orig_shape = x.shape
+                x_2d = x.reshape(-1, self.in_features)
+                m_rows = int(x_2d.shape[0])
+                if m_rows >= 16:
+                    pad_m = (-m_rows) % 16
+                    x_pad = torch.nn.functional.pad(x_2d, (0, 0, 0, pad_m)) if pad_m > 0 else x_2d
+                    x_fp8, sx = _quantize_to_fp8(x_pad)
+                    try:
+                        res = torch._scaled_mm(
+                            x_fp8,
+                            w_fp8_c.t(),
+                            scale_a=sx,
+                            scale_b=sw_f32.to(device=x.device),
+                            out_dtype=x.dtype,
+                            use_fast_accum=True,
+                        )
+                        out = res[0] if isinstance(res, (tuple, list)) else res
+                        if pad_m > 0:
+                            out = out[:m_rows]
+                        if self.bias is not None:
+                            out = out + self.bias.to(dtype=x.dtype)
+                        return out.reshape(*orig_shape[:-1], self.out_features)
+                    except RuntimeError:
+                        pass
+            w_deq = w_fp8_c.to(dtype=x.dtype) * self.__dict__["_eval_sw_bf16"].to(dtype=x.dtype)
             return torch.nn.functional.linear(x, w_deq, self.bias.to(dtype=x.dtype) if self.bias is not None else None)
 
         return _FP8MatmulFn.apply(x, weight_master, self.bias, weight_fp8, weight_inv_scale)

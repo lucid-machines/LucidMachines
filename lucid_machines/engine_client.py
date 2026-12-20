@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
-def _request(port, method, path, body=None, *, stream=False):
+def _request(port, method, path, body=None, *, stream=False, api_key=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3 if path == "/healthz" else 180)
     try:
         payload = json.dumps(body).encode() if body is not None else None
-        conn.request(method, path, body=payload, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        token = api_key if api_key is not None else (os.environ.get("LUCID_MACHINES_API_TOKEN") or "")
+        if token.strip():
+            headers["Authorization"] = f"Bearer {token.strip()}"
+        conn.request(method, path, body=payload, headers=headers)
         response = conn.getresponse()
         if not 200 <= response.status < 300:
             raise RuntimeError(f"{method} {path.split('?')[0]}: HTTP {response.status} {response.reason}")
@@ -76,28 +81,29 @@ def _body(source):
 class Hub:
     """Control the running Studio engine without duplicating credentials or model state."""
 
-    def __init__(self, port=8000):
+    def __init__(self, port=8000, api_key=None):
         self.port = port
+        self.api_key = api_key
 
     def call(self, action, target="", **options):
         from urllib.parse import urlencode
 
-        if _request(self.port, "GET", "/healthz").get("service") != "polysom-studio":
+        if _request(self.port, "GET", "/healthz", api_key=self.api_key).get("service") != "polysom-studio":
             raise RuntimeError("Expected Polysom Studio.")
         if action == "status":
-            return _request(self.port, "GET", "/v1/datasets/stream/status")
+            return _request(self.port, "GET", "/v1/datasets/stream/status", api_key=self.api_key)
         if not target:
             raise ValueError("Supply a search query, repository ID or local file.")
         if action == "search":
             query = urlencode({"source": "huggingface", "q": target})
-            return _request(self.port, "GET", "/v1/modules/search?" + query)["huggingface"]
+            return _request(self.port, "GET", "/v1/modules/search?" + query, api_key=self.api_key)["huggingface"]
         path, body = {
             "cache": ("datasets/cache", {"dataset_name": target}),
             "activate": ("datasets/select", {"dataset_path": target}),
             "stream": ("datasets/stream/connect", {"dataset_name": target}),
             "disk-stream": ("models/load", {"model": target, "disk_stream": True}),
         }[action]
-        result = _request(self.port, "POST", "/v1/" + path, {**body, **options})
+        result = _request(self.port, "POST", "/v1/" + path, {**body, **options}, api_key=self.api_key)
         if result.get("status") == "error":
             raise RuntimeError(result.get("message", "Hub operation failed"))
         return result
@@ -106,19 +112,20 @@ class Hub:
 def run(args):
     op = args.operation.lower()
     target = args.target or ""
+    api_key = getattr(args, "api_key", None)
     if not 1 <= args.port <= 65535:
         raise ValueError("Invalid port")
     if op not in ("list", "describe", "chat", "get", "post", "put", "patch", "delete"):
         raise ValueError("Run kcx engine --help for supported operations.")
     if op != "list" and not target:
         raise ValueError(f"Provide a prompt or route for {op}.")
-    if _request(args.port, "GET", "/healthz").get("service") != "polysom-studio":
+    if _request(args.port, "GET", "/healthz", api_key=api_key).get("service") != "polysom-studio":
         raise RuntimeError("The selected port does not identify as Polysom Studio.")
     path = "/" + target.lstrip("/")
     if not path.startswith(("/v1/", "/api/")):
         path = "/v1" + path
     if op in ("list", "describe"):
-        schema = _request(args.port, "GET", "/openapi.json")
+        schema = _request(args.port, "GET", "/openapi.json", api_key=api_key)
         paths = schema["paths"]
         if op == "list":
             rows = [f"{verb.upper():6} {route}" for route in sorted(paths)
@@ -150,7 +157,7 @@ def run(args):
             raise ValueError("For a custom chat body use post chat/completions --body @file.json.")
         body = {"messages": [{"role": "user", "content": target}],
                 "stream": not args.json, "max_tokens": args.max_tokens}
-        result = _request(args.port, "POST", "/v1/chat/completions", body, stream=not args.json)
+        result = _request(args.port, "POST", "/v1/chat/completions", body, stream=not args.json, api_key=api_key)
         if not args.json and isinstance(result, dict) and result.get("choices"):
             print(result["choices"][0]["message"]["content"])
             if result.get("telemetry"):
@@ -159,6 +166,6 @@ def run(args):
     else:
         if ".." in urlsplit(path).path.split("/") or "#" in path:
             raise ValueError("Use an absolute Studio API route without fragments or parent segments.")
-        result = _request(args.port, op.upper(), path, _body(args.body))
+        result = _request(args.port, op.upper(), path, _body(args.body), api_key=api_key)
     if result is not None:
         print(result if isinstance(result, str) and not args.json else json.dumps(result, indent=2))

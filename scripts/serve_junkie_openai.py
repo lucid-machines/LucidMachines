@@ -157,7 +157,11 @@ def create_junkie_openai_app(
     """Create a FastAPI app exposing OpenAI-compatible `/v1/models` & `/v1/chat/completions`."""
     dev = torch.device(device)
     calibrated = _apply_calm_calibration(model, calm_calib)
-    eff_key = api_key if api_key is not None else os.environ.get("LUCID_MACHINES_API_KEY")
+    eff_key = (
+        api_key
+        if api_key is not None
+        else (os.environ.get("LUCID_MACHINES_API_TOKEN") or os.environ.get("LUCID_MACHINES_API_KEY"))
+    )
     created_ts = int(time.time())
     infer_lock = asyncio.Lock()
 
@@ -371,7 +375,7 @@ def main() -> None:
     parser.add_argument("--adaptive_calm", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use_tir", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--use_nvme_rag", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args()

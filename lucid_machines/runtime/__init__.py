@@ -1,6 +1,7 @@
 try:
     from .capabilities import PrecisionCapabilities
     from .cuda_graph import CUDAGraphEngine
+    from .expert_pager import TieredMoEExpertPager
     from .memory_planner import MemoryEstimate, MemoryPlanner
     from .memory_planner import MemoryEstimate as MemoryPlan
     from .neuron_scope import NeuronScope
@@ -22,6 +23,7 @@ try:
     from .vram import AutoOffloader, VRAMProfiler
 except ImportError:
     CUDAGraphEngine = None
+    TieredMoEExpertPager = None
     NeuronScope = None
     MemoryEstimate = None
     MemoryPlan = None
@@ -66,6 +68,7 @@ __all__ = [
     "VRAMProfiler",
     "AutoOffloader",
     "CUDAGraphEngine",
+    "TieredMoEExpertPager",
     "NeuronScope",
     "ParallelEngine",
     "GLAPipelineBlock",

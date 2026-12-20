@@ -523,11 +523,19 @@ class TriuneFineTuner:
         seq_len: int,
         *,
         mask_prompt_tokens: bool = True,
+        pack_sequences: bool = True,
     ) -> tuple[List[torch.Tensor], List[torch.Tensor]]:
-        """Tokenize raw text or SFT dialogue records into (input_ids, labels) tensors of length seq_len+1."""
+        """Tokenize raw text or SFT dialogue records into (input_ids, labels) tensors of length seq_len+1.
+
+        When ``pack_sequences=True`` for prompt-masked SFT examples, packs multiple short examples
+        sequentially into dense ``seq_len+1`` buffers (keeping ``-100`` masks on every example's
+        prompt tokens) to eliminate padding waste.
+        """
         inputs_list: List[torch.Tensor] = []
         labels_list: List[torch.Tensor] = []
         raw_stream: List[int] = []
+        packed_inp: List[int] = []
+        packed_lbl: List[int] = []
         eos_id = getattr(tokenizer, "eos_token_id", None)
         if eos_id is None and hasattr(tokenizer, "token_to_id"):
             eos_id = tokenizer.token_to_id("[SEP]") or tokenizer.token_to_id("</s>")
@@ -608,20 +616,54 @@ class TriuneFineTuner:
                     prompt_ids = self._encode_ids(tokenizer, prompt_str)
                     n_mask = min(len(prompt_ids), max(0, len(full_ids) - 1))
                     ex_labels = ([-100] * n_mask) + full_ids[n_mask:]
-                    # Pad/truncate per-example SFT record so assistant masks stay aligned cleanly
                     target_len = seq_len + 1
-                    if len(full_ids) > target_len:
-                        full_ids = full_ids[:target_len]
-                        ex_labels = ex_labels[:target_len]
-                    elif len(full_ids) < target_len:
-                        pad_n = target_len - len(full_ids)
-                        full_ids = full_ids + ([int(pad_id)] * pad_n)
-                        ex_labels = ex_labels + ([-100] * pad_n)
-                    if any(v != -100 for v in ex_labels[1:]):
-                        inputs_list.append(torch.tensor(full_ids, dtype=torch.long))
-                        labels_list.append(torch.tensor(ex_labels, dtype=torch.long))
+                    if pack_sequences:
+                        # Truncate individually oversized records before packing
+                        if len(full_ids) > target_len:
+                            full_ids = full_ids[:target_len]
+                            ex_labels = ex_labels[:target_len]
+                        if packed_inp and len(packed_inp) + len(full_ids) > target_len:
+                            pad_n = target_len - len(packed_inp)
+                            if pad_n > 0:
+                                packed_inp.extend([int(pad_id)] * pad_n)
+                                packed_lbl.extend([-100] * pad_n)
+                            if any(v != -100 for v in packed_lbl[1:]):
+                                inputs_list.append(torch.tensor(packed_inp, dtype=torch.long))
+                                labels_list.append(torch.tensor(packed_lbl, dtype=torch.long))
+                            packed_inp = []
+                            packed_lbl = []
+                        packed_inp.extend(full_ids)
+                        packed_lbl.extend(ex_labels)
+                        if len(packed_inp) == target_len:
+                            if any(v != -100 for v in packed_lbl[1:]):
+                                inputs_list.append(torch.tensor(packed_inp, dtype=torch.long))
+                                labels_list.append(torch.tensor(packed_lbl, dtype=torch.long))
+                            packed_inp = []
+                            packed_lbl = []
+                    else:
+                        # Pad/truncate per-example SFT record so assistant masks stay aligned cleanly
+                        if len(full_ids) > target_len:
+                            full_ids = full_ids[:target_len]
+                            ex_labels = ex_labels[:target_len]
+                        elif len(full_ids) < target_len:
+                            pad_n = target_len - len(full_ids)
+                            full_ids = full_ids + ([int(pad_id)] * pad_n)
+                            ex_labels = ex_labels + ([-100] * pad_n)
+                        if any(v != -100 for v in ex_labels[1:]):
+                            inputs_list.append(torch.tensor(full_ids, dtype=torch.long))
+                            labels_list.append(torch.tensor(ex_labels, dtype=torch.long))
                 else:
                     raw_stream.extend(full_ids)
+
+        if packed_inp:
+            target_len = seq_len + 1
+            pad_n = target_len - len(packed_inp)
+            if pad_n > 0:
+                packed_inp.extend([int(pad_id)] * pad_n)
+                packed_lbl.extend([-100] * pad_n)
+            if any(v != -100 for v in packed_lbl[1:]):
+                inputs_list.append(torch.tensor(packed_inp, dtype=torch.long))
+                labels_list.append(torch.tensor(packed_lbl, dtype=torch.long))
 
         if len(raw_stream) > seq_len + 1:
             n_chunks = len(raw_stream) // (seq_len + 1)
@@ -657,19 +699,28 @@ class TriuneFineTuner:
         use_amp: bool = True,
         mask_prompt_tokens: bool = True,
         use_chunked_ce: bool = True,
+        pack_sequences: bool = True,
     ) -> Dict[str, Any]:
-        """Run LoRA/QLoRA fine-tuning with optional chat prompt masking, chunked CE, and streaming."""
+        """Run LoRA/QLoRA fine-tuning with optional chat prompt masking, packing, fast kernels, chunked CE, and streaming."""
         self.attach_lora()
         trainable_params = self.get_trainable_parameters()
         if not trainable_params:
             raise RuntimeError("No trainable LoRA parameters found on model.")
+
+        # Patch eager HF RMSNorm & SiLU SwiGLU MLP layers with fused F.rms_norm + Triton fast_swiglu
+        try:
+            from lucid_machines.inference import patch_hf_model_fast_kernels
+
+            patch_hf_model_fast_kernels(self.model, for_training=True)
+        except Exception:
+            pass
 
         resolved_tok = self._resolve_tokenizer(tokenizer)
         self.tokenizer = resolved_tok
 
         records = self._parse_dataset_records(dataset_path, dataset_split=dataset_split, max_samples=max_samples)
         input_batches, label_batches = self._build_training_examples(
-            records, resolved_tok, seq_len, mask_prompt_tokens=mask_prompt_tokens
+            records, resolved_tok, seq_len, mask_prompt_tokens=mask_prompt_tokens, pack_sequences=pack_sequences
         )
         if not input_batches:
             raise RuntimeError(
@@ -916,8 +967,14 @@ def list_adapters(scan_dirs: Optional[List[str]] = None) -> List[Dict[str, Any]]
 
 
 def export_adapter(adapter_path: str | Path, output_path: str | Path | None = None, fmt: str = "safetensors") -> Path:
-    """Export an adapter as a standalone SafeTensors package."""
+    """Export an adapter as a standalone SafeTensors, PyTorch (.pt), or PEFT directory package."""
     import shutil
+
+    fmt_clean = str(fmt or "safetensors").strip().lower().lstrip(".")
+    if fmt_clean not in {"safetensors", "pt", "peft"}:
+        raise ValueError(
+            f"Unsupported adapter export format '{fmt}'. Supported formats: safetensors, pt, peft."
+        )
 
     p = Path(adapter_path)
     if not p.exists():
@@ -927,13 +984,47 @@ def export_adapter(adapter_path: str | Path, output_path: str | Path | None = No
         src = p / "adapter_model.pt"
     if not src.exists():
         raise FileNotFoundError(f"No adapter weight file in {adapter_path}")
+
+    if fmt_clean == "peft":
+        name = p.name if p.is_dir() else p.stem
+        out = Path(output_path) if output_path is not None else (Path("exports") / f"{name}_peft")
+        out.mkdir(parents=True, exist_ok=True)
+        src_dir = p if p.is_dir() else p.parent
+        for fname in (
+            "adapter_config.json",
+            "adapter_model.safetensors",
+            "adapter_model.pt",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+        ):
+            cand = src_dir / fname
+            if cand.is_file():
+                shutil.copy2(cand, out / fname)
+        if not (out / src.name).is_file():
+            shutil.copy2(src, out / src.name)
+        return out
+
     if output_path is None:
         name = p.name if p.is_dir() else p.stem
-        out = Path("exports") / f"{name}.{fmt}"
+        out = Path("exports") / f"{name}.{fmt_clean}"
     else:
         out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, out)
+    if fmt_clean == "pt" and src.suffix.lower() == ".safetensors":
+        from safetensors.torch import load_file as _st_load
+
+        torch.save(_st_load(str(src)), str(out))
+    elif fmt_clean == "safetensors" and src.suffix.lower() == ".pt":
+        from safetensors.torch import save_file as _st_save
+
+        sd = torch.load(str(src), map_location="cpu", weights_only=True)
+        if isinstance(sd, dict):
+            _st_save({k: v.contiguous() for k, v in sd.items() if isinstance(v, torch.Tensor)}, str(out))
+        else:
+            raise ValueError(f"Adapter file {src} does not contain a tensor state dict.")
+    else:
+        shutil.copy2(src, out)
     return out
 
 
@@ -943,16 +1034,37 @@ def merge_adapter_checkpoint(
     output_path: str | Path | None = None,
     tokenizer_path: str | Path = "triune_tokenizer.json",
 ) -> Path:
-    """Load base model checkpoint, attach and merge adapter, and save updated checkpoint."""
-    from lucid_machines.inference import load_checkpoint_model
+    """Load a Triune checkpoint or Hugging Face model, attach and merge adapter, and save merged weights."""
+    from lucid_machines.inference import load_checkpoint_model, load_model_for_inference
 
-    model, tokenizer, checkpoint, device, _, _ = load_checkpoint_model(checkpoint_path, tokenizer_path)
-    cfg = LoRAConfig()
-    tuner = TriuneFineTuner(model, cfg)
+    ckpt_p = Path(checkpoint_path)
+    is_pt_ckpt = ckpt_p.is_file() and ckpt_p.suffix.lower() in {".pt", ".pth", ".ckpt"}
+    cfg = LoRAConfig.from_pretrained(adapter_path)
+
+    if is_pt_ckpt:
+        model, tokenizer, checkpoint, device, _, _ = load_checkpoint_model(checkpoint_path, tokenizer_path)
+        tuner = TriuneFineTuner(model, cfg, tokenizer=tokenizer)
+        tuner.load_adapter(adapter_path)
+        tuner.merge_and_unload()
+        out = Path(output_path or f"checkpoints/merged_{ckpt_p.name}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint["model_state"] = model.state_dict()
+        torch.save(checkpoint, str(out))
+        return out
+
+    model, tokenizer, _, device, _, _ = load_model_for_inference(str(checkpoint_path))
+    if hasattr(tokenizer, "hf"):
+        tokenizer = tokenizer.hf
+    tuner = TriuneFineTuner(model, cfg, tokenizer=tokenizer, model_name_or_path=str(checkpoint_path))
     tuner.load_adapter(adapter_path)
     tuner.merge_and_unload()
-    out = Path(output_path or f"checkpoints/merged_{Path(checkpoint_path).name}")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    checkpoint["model_state"] = model.state_dict()
-    torch.save(checkpoint, str(out))
+    safe_name = ckpt_p.name if ckpt_p.exists() else str(checkpoint_path).replace("/", "__")
+    out = Path(output_path or f"exports/merged_{safe_name}")
+    out.mkdir(parents=True, exist_ok=True)
+    if hasattr(model, "save_pretrained"):
+        model.save_pretrained(str(out))
+    else:
+        torch.save({"model_state": model.state_dict()}, str(out / "pytorch_model.bin"))
+    if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+        tokenizer.save_pretrained(str(out))
     return out

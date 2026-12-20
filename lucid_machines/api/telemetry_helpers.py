@@ -153,11 +153,13 @@ def collect_gpu_telemetry(pytorch_state: Any, vram_profiler: Any) -> Dict[str, A
     """Return real live GPU/VRAM and latest inference timing telemetry."""
     has_cuda = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
     vram = vram_profiler.get_vram_stats()
+    alloc_gb = float(vram.get("allocated_gb", 0.0))
+    total_gb = float(vram.get("total_gb", 0.0))
     vram_out = {
-        "allocated_gb": float(vram.get("allocated_gb", 0.0)),
+        "allocated_gb": alloc_gb,
         "reserved_gb": float(vram.get("reserved_gb", 0.0)),
-        "total_gb": float(vram.get("total_gb", 0.0)),
-        "oom_risk": bool(vram_profiler.check_oom_risk(0.90)),
+        "total_gb": total_gb,
+        "oom_risk": bool(total_gb > 0.0 and (alloc_gb / total_gb) >= 0.90),
     }
     last_inf = getattr(pytorch_state, "last_inference_telemetry", None)
     return {

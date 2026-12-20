@@ -689,6 +689,11 @@ body {
   box-shadow: var(--card-shadow);
 }
 
+.chat-bubble {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
 .bubble-header {
   display: flex;
   justify-content: space-between;
@@ -1609,15 +1614,16 @@ body {
   stroke-width: 3.5;
   fill: none;
   stroke-dasharray: 6 4;
-  animation: wireFlow 20s linear infinite;
   pointer-events: stroke;
   cursor: pointer;
   transition: stroke 0.2s, stroke-width 0.2s;
 }
 
+.svg-wire.active,
 .svg-wire:hover {
   stroke: var(--accent-emerald, #10b981);
   stroke-width: 5;
+  animation: wireFlow 12s linear infinite;
 }
 
 @keyframes wireFlow {
@@ -1718,8 +1724,8 @@ body {
 
 
 @keyframes node-pulse {
-  from { box-shadow: 0 0 6px rgba(217, 119, 6, 0.3); }
-  to { box-shadow: 0 0 20px rgba(217, 119, 6, 0.7); }
+  from { opacity: 0.86; transform: scale(1); }
+  to { opacity: 1; transform: scale(1.008); }
 }
 
 .node-status-badge {
@@ -7392,9 +7398,9 @@ body {
 }
 
 @keyframes thought-aura-pulse {
-  0% { box-shadow: 0 0 10px rgba(139, 92, 246, 0.2), inset 0 0 6px rgba(139, 92, 246, 0.1); }
-  50% { box-shadow: 0 0 24px rgba(139, 92, 246, 0.35), inset 0 0 14px rgba(16, 185, 129, 0.18); }
-  100% { box-shadow: 0 0 10px rgba(139, 92, 246, 0.2), inset 0 0 6px rgba(139, 92, 246, 0.1); }
+  0% { opacity: 0.88; }
+  50% { opacity: 1; }
+  100% { opacity: 0.88; }
 }
 
 .reasoning-accordion.completed {
@@ -7578,8 +7584,8 @@ body {
 }
 
 @keyframes cursor-spark-glow {
-  0% { opacity: 0.5; transform: scaleY(0.85); }
-  100% { opacity: 1; transform: scaleY(1.1); box-shadow: 0 0 12px var(--primary), 0 0 20px var(--primary-glow); }
+  0% { opacity: 0.45; transform: scaleY(0.85); }
+  100% { opacity: 1; transform: scaleY(1.1); }
 }
 
 @keyframes particle-burst {

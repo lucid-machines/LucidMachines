@@ -348,6 +348,90 @@ if is_triton_available():
             mask=m_mask[:, None] & n_mask[None, :],
         )
 
+    @triton.jit
+    def _nvfp4_fused_bwd_dx_kernel(
+        DY_ptr,
+        Packed_ptr,
+        Scale_ptr,
+        DX_ptr,
+        M,
+        N,
+        K,
+        stride_dym,
+        stride_dyn,
+        stride_pn,
+        stride_pk,
+        stride_sn,
+        stride_sk,
+        stride_dxm,
+        stride_dxk,
+        IS_FP32: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        HALF_K: tl.constexpr,
+        GROUP_M: tl.constexpr,
+    ):
+        """Fused W4A16 backward dX = dY @ W_deq directly from packed E2M1 bytes without BF16 weight materialization."""
+        pid = tl.program_id(0)
+        half_k_total = K // 2
+        scale_k_total = K // 16
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_k = tl.cdiv(half_k_total, HALF_K)
+        num_pid_in_group = GROUP_M * num_pid_k
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+        pid_k = (pid % num_pid_in_group) // group_size_m
+
+        m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        j_offs = pid_k * HALF_K + tl.arange(0, HALF_K)
+        m_mask = m_offs < M
+        j_mask = j_offs < half_k_total
+        g_offs = j_offs // 8
+        g_mask = g_offs < scale_k_total
+
+        acc_even = tl.zeros((BLOCK_M, HALF_K), dtype=tl.float32)
+        acc_odd = tl.zeros((BLOCK_M, HALF_K), dtype=tl.float32)
+
+        for n_start in range(0, N, BLOCK_N):
+            n_offs = n_start + tl.arange(0, BLOCK_N)
+            n_mask = n_offs < N
+
+            dy = tl.load(
+                DY_ptr + m_offs[:, None] * stride_dym + n_offs[None, :] * stride_dyn,
+                mask=m_mask[:, None] & n_mask[None, :],
+                other=0.0,
+            )
+            p_bytes = tl.load(
+                Packed_ptr + n_offs[:, None] * stride_pn + j_offs[None, :] * stride_pk,
+                mask=n_mask[:, None] & j_mask[None, :],
+                other=0,
+            ).to(tl.int32)
+            scales = tl.load(
+                Scale_ptr + n_offs[:, None] * stride_sn + g_offs[None, :] * stride_sk,
+                mask=n_mask[:, None] & g_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+            w0 = _decode_e2m1(p_bytes & 0x0F) * scales
+            w1 = _decode_e2m1((p_bytes >> 4) & 0x0F) * scales
+
+            if IS_FP32:
+                acc_even = tl.dot(dy.to(tl.float32), w0, acc_even, input_precision="ieee")
+                acc_odd = tl.dot(dy.to(tl.float32), w1, acc_odd, input_precision="ieee")
+            else:
+                acc_even = tl.dot(dy, w0.to(DY_ptr.dtype.element_ty), acc_even)
+                acc_odd = tl.dot(dy, w1.to(DY_ptr.dtype.element_ty), acc_odd)
+
+        dx_inter = tl.reshape(tl.join(acc_even, acc_odd), (BLOCK_M, 2 * HALF_K))
+        k_out = pid_k * (2 * HALF_K) + tl.arange(0, 2 * HALF_K)
+        tl.store(
+            DX_ptr + m_offs[:, None] * stride_dxm + k_out[None, :] * stride_dxk,
+            dx_inter.to(DX_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & (k_out[None, :] < K),
+        )
+
 
 def nvfp4_quantize(tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantizes a 2D tensor [rows, cols] into NVFP4 format with group size 16 block scaling.
@@ -620,6 +704,72 @@ def nvfp4_linear(
     return torch.nn.functional.linear(x_in, w_deq, bias.to(dtype=x.dtype) if bias is not None else None)
 
 
+def nvfp4_backward_dx(
+    grad_output: torch.Tensor,
+    packed_weight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    hadamard: bool = False,
+) -> torch.Tensor:
+    """Compute ``dX = dY @ W_deq`` directly from packed NVFP4 bytes without materializing ``[N, K]`` BF16 weights."""
+    orig_shape = grad_output.shape
+    n = packed_weight.size(0)
+    k = packed_weight.size(1) * 2
+    dy_2d = grad_output.reshape(-1, n)
+    m = dy_2d.size(0)
+    if m == 0:
+        return torch.empty((*orig_shape[:-1], k), device=grad_output.device, dtype=grad_output.dtype)
+
+    if (
+        is_turbo_mode_enabled()
+        and is_triton_available()
+        and dy_2d.is_cuda
+        and packed_weight.is_cuda
+        and dy_2d.dtype in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        dy_c = dy_2d.contiguous()
+        p_c = packed_weight.contiguous()
+        s_c = scale.contiguous()
+        dx_2d = torch.empty((m, k), device=grad_output.device, dtype=grad_output.dtype)
+        block_m = 16 if m <= 32 else 64
+        block_n = 64
+        half_k = 32
+        grid = (triton.cdiv(m, block_m) * triton.cdiv(k // 2, half_k),)
+        _nvfp4_fused_bwd_dx_kernel[grid](
+            dy_c,
+            p_c,
+            s_c,
+            dx_2d,
+            m,
+            n,
+            k,
+            dy_c.stride(0),
+            dy_c.stride(1),
+            p_c.stride(0),
+            p_c.stride(1),
+            s_c.stride(0),
+            s_c.stride(1),
+            dx_2d.stride(0),
+            dx_2d.stride(1),
+            IS_FP32=(grad_output.dtype == torch.float32),
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            HALF_K=half_k,
+            GROUP_M=8,
+            num_warps=4,
+            num_stages=2,
+        )
+        if hadamard:
+            dx_2d = fwht_16(dx_2d)
+        return dx_2d.reshape(*orig_shape[:-1], k)
+
+    w_deq = nvfp4_dequantize(packed_weight, scale, dtype=grad_output.dtype)
+    gx = dy_2d @ w_deq
+    if hadamard:
+        gx = fwht_16(gx)
+    return gx.reshape(*orig_shape[:-1], k)
+
+
 class _NVFP4FrozenBaseFn(torch.autograd.Function):
     """Autograd-compatible forward/backward over frozen 4-bit NVFP4 weights (for QLoRA training)."""
 
@@ -642,11 +792,7 @@ class _NVFP4FrozenBaseFn(torch.autograd.Function):
         grad_x = None
         grad_bias = None
         if ctx.needs_input_grad[0]:
-            w_deq = nvfp4_dequantize(packed_weight, scale, dtype=grad_output.dtype)
-            gx = grad_output.reshape(-1, grad_output.shape[-1]) @ w_deq
-            if ctx.hadamard:
-                gx = fwht_16(gx)
-            grad_x = gx.reshape(*grad_output.shape[:-1], w_deq.size(1))
+            grad_x = nvfp4_backward_dx(grad_output, packed_weight, scale, hadamard=ctx.hadamard)
         if bias is not None and ctx.needs_input_grad[3]:
             grad_bias = grad_output.reshape(-1, grad_output.shape[-1]).sum(dim=0).to(dtype=bias.dtype)
         return grad_x, None, None, grad_bias, None

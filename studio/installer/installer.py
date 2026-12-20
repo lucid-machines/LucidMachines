@@ -314,6 +314,8 @@ def install_dependencies(py_bin: Path) -> None:
         "tokenizers>=0.13.0",
         "datasets>=2.0.0",
         "requests>=2.28.0",
+        "httpx>=0.24.0",
+        "pyyaml>=6.0",
         "psutil>=5.9.0",
         # BYOK Subscriptions exposes W&B verification and Studio training can
         # log metrics, so this must be present in a normal Studio setup rather

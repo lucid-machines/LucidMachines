@@ -71,7 +71,9 @@ jobs:
 
       - name: Build wheel and sdist smoke test
         run: |
+          rm -rf build lucid_machines.egg-info lucid_machines/ops/*.so
           python -m build --sdist --wheel
+          python -c "import glob, zipfile; w = glob.glob('dist/*.whl')[0]; bad = [n for n in zipfile.ZipFile(w).namelist() if n.endswith(('.so','.dll','.dylib','.pyd'))]; assert not bad, f'Native binaries leaked into wheel: {bad}'; print(f'Verified zero native binaries in {w}')"
 
       - name: Install built wheel and verify packaged CLI modules
         run: |

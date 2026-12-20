@@ -182,7 +182,7 @@ jobs:
           TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
           AZURE_TRUSTED_SIGNING_DLIB: ${{ secrets.AZURE_TRUSTED_SIGNING_DLIB }}
         run: |
-          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windows.ps1 -VersionOverride "${{ needs.verify-version.outputs.version }}"
+          pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windows.ps1 -RequireInno -VersionOverride "${{ needs.verify-version.outputs.version }}"
 
       - name: Headless Smoke & Setup Verification
         shell: pwsh

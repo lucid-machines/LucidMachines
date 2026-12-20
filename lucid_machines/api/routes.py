@@ -3458,11 +3458,15 @@ if HAS_FASTAPI:
                         return None
                     return self.step_once()
 
+            last_bcast = 0.0
             while self.is_training and not self.stop_event.is_set() and self.run_id == current_run_id:
                 try:
                     step_data = await asyncio.to_thread(_locked_step)
                     if step_data is not None:
-                        await telemetry_manager.broadcast({"type": "training_step", "data": step_data})
+                        now_mono = time.monotonic()
+                        if last_bcast == 0.0 or (now_mono - last_bcast) >= 0.1:
+                            last_bcast = now_mono
+                            await telemetry_manager.broadcast({"type": "training_step", "data": step_data})
                 except Exception as err:
                     err_msg = f"[Training Error] Step {self.step}: {err}"
                     print(err_msg)
@@ -3793,46 +3797,50 @@ if HAS_FASTAPI:
     @router.get("/v1/system/diagnostics")
     async def get_system_diagnostics() -> Dict[str, Any]:
         """Return system software stack diagnostics, GPU hardware info, and dependency check."""
-        cuda_avail = bool(getattr(pytorch_state, "cuda_available", False))
-        runtime_device = str(getattr(pytorch_state, "device", "cpu"))
-        model = getattr(pytorch_state, "model", None)
-        first_parameter = next(model.parameters(), None) if model is not None else None
-        model_devices = [str(first_parameter.device)] if first_parameter is not None else []
-        model_dtypes = [str(first_parameter.dtype).replace("torch.", "")] if first_parameter is not None else []
-        allocated_gb = reserved_gb = 0.0
-        if HAS_TORCH and cuda_avail:
-            try:
-                allocated_gb = round(torch.cuda.memory_allocated(0) / (1024**3), 3)
-                reserved_gb = round(torch.cuda.memory_reserved(0) / (1024**3), 3)
-            except Exception:
-                pass
-        return {
-            "platform": platform.platform(),
-            "python_version": platform.python_version(),
-            "pytorch_version": torch.__version__ if HAS_TORCH else "not_installed (Host UI Mode)",
-            "cuda_available": cuda_avail,
-            "cuda_initialized": cuda_avail and runtime_device.startswith("cuda"),
-            "cuda_runtime_version": getattr(torch.version, "cuda", None) if HAS_TORCH else None,
-            "cuda_init_error": getattr(pytorch_state, "cuda_init_error", None),
-            "runtime_device": runtime_device,
-            "model_devices": model_devices,
-            "model_dtypes": model_dtypes,
-            "model_weights_loaded": bool(getattr(pytorch_state, "weights_loaded", False)),
-            "active_checkpoint": getattr(pytorch_state, "active_checkpoint", None),
-            "vram_allocated_gb": allocated_gb,
-            "vram_reserved_gb": reserved_gb,
-            "device_name": pytorch_state.device_name,
-            "vram_total_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
-            if (HAS_TORCH and cuda_avail)
-            else 0.0,
-            "software_stack": {
-                "torch": HAS_TORCH,
-                "fastapi": True,
-                "uvicorn": True,
-                "pywebview": True,
-                "triune_framework": True,
-            },
-        }
+
+        def _collect() -> Dict[str, Any]:
+            cuda_avail = bool(getattr(pytorch_state, "cuda_available", False))
+            runtime_device = str(getattr(pytorch_state, "device", "cpu"))
+            model = getattr(pytorch_state, "model", None)
+            first_parameter = next(model.parameters(), None) if model is not None else None
+            model_devices = [str(first_parameter.device)] if first_parameter is not None else []
+            model_dtypes = [str(first_parameter.dtype).replace("torch.", "")] if first_parameter is not None else []
+            allocated_gb = reserved_gb = 0.0
+            if HAS_TORCH and cuda_avail:
+                try:
+                    allocated_gb = round(torch.cuda.memory_allocated(0) / (1024**3), 3)
+                    reserved_gb = round(torch.cuda.memory_reserved(0) / (1024**3), 3)
+                except Exception:
+                    pass
+            return {
+                "platform": platform.platform(),
+                "python_version": platform.python_version(),
+                "pytorch_version": torch.__version__ if HAS_TORCH else "not_installed (Host UI Mode)",
+                "cuda_available": cuda_avail,
+                "cuda_initialized": cuda_avail and runtime_device.startswith("cuda"),
+                "cuda_runtime_version": getattr(torch.version, "cuda", None) if HAS_TORCH else None,
+                "cuda_init_error": getattr(pytorch_state, "cuda_init_error", None),
+                "runtime_device": runtime_device,
+                "model_devices": model_devices,
+                "model_dtypes": model_dtypes,
+                "model_weights_loaded": bool(getattr(pytorch_state, "weights_loaded", False)),
+                "active_checkpoint": getattr(pytorch_state, "active_checkpoint", None),
+                "vram_allocated_gb": allocated_gb,
+                "vram_reserved_gb": reserved_gb,
+                "device_name": pytorch_state.device_name,
+                "vram_total_gb": round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
+                if (HAS_TORCH and cuda_avail)
+                else 0.0,
+                "software_stack": {
+                    "torch": HAS_TORCH,
+                    "fastapi": True,
+                    "uvicorn": True,
+                    "pywebview": True,
+                    "triune_framework": True,
+                },
+            }
+
+        return await asyncio.to_thread(_collect)
 
     def _build_chat_response(
         content: str,
@@ -4635,6 +4643,254 @@ if HAS_FASTAPI:
             },
         }
 
+    class AnthropicMessagesRequest(BaseModel):
+        model: str = "lucid-local"
+        messages: List[Dict[str, Any]]
+        system: Optional[Any] = None
+        max_tokens: int = 256
+        temperature: float = 0.7
+        top_p: float = 0.95
+        top_k: int = 50
+        repetition_penalty: float = 1.15
+        stream: bool = False
+        stop_sequences: Optional[List[str]] = None
+
+    def _extract_anthropic_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts: List[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    parts.append(str(block.get("text") or ""))
+            return "".join(parts)
+        return str(content or "")
+
+    @router.post("/v1/messages")
+    async def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
+        """Anthropic Messages API compatible endpoint (`/v1/messages`) for Claude Code & coding agents."""
+        norm_messages: List[Dict[str, str]] = []
+        if req.system:
+            sys_txt = _extract_anthropic_text(req.system).strip()
+            if sys_txt:
+                norm_messages.append({"role": "system", "content": sys_txt})
+        for m in req.messages:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "user").strip().lower()
+            text = _extract_anthropic_text(m.get("content"))
+            if text:
+                norm_messages.append({"role": role, "content": text})
+
+        user_prompt = next((m["content"] for m in reversed(norm_messages) if m["role"] == "user"), "")
+        if not user_prompt:
+            raise HTTPException(status_code=400, detail="At least one non-empty user message is required.")
+
+        if pytorch_state.is_training:
+            raise HTTPException(
+                status_code=409, detail="Pause training before starting local inference to avoid competing GPU work."
+            )
+
+        is_triune_model = bool(
+            pytorch_state.model is None
+            or hasattr(pytorch_state.model, "init_cache")
+            or getattr(pytorch_state.model, "_is_triune", False)
+        )
+        tok_ref = getattr(pytorch_state, "tokenizer", None)
+        prompt_is_formatted = False
+        if (
+            not is_triune_model
+            and tok_ref is not None
+            and hasattr(tok_ref, "apply_chat_template")
+            and getattr(tok_ref, "chat_template", None)
+        ):
+            try:
+                effective_prompt = tok_ref.apply_chat_template(
+                    norm_messages, tokenize=False, add_generation_prompt=True
+                )
+                prompt_is_formatted = True
+            except Exception:
+                effective_prompt = user_prompt
+        elif len(norm_messages) > 1:
+            turns = [f"{m['role'].capitalize()}: {m['content'].strip()}" for m in norm_messages if m["content"].strip()]
+            turns.append("Assistant:")
+            effective_prompt = "\n".join(turns)
+            prompt_is_formatted = True
+        else:
+            effective_prompt = user_prompt
+
+        request_id = str(uuid.uuid4())
+        msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+        cancel_event = serving_queue.register_request(request_id)
+
+        def _locked_anthropic_gen(on_text=None) -> Dict[str, Any]:
+            raw_lock_timeout = os.environ.get("LUCID_MACHINES_GENERATION_LOCK_TIMEOUT_SECONDS") or os.environ.get(
+                "TRIUNE_GENERATION_LOCK_TIMEOUT_SECONDS", "30"
+            )
+            lock_timeout = max(5.0, float(raw_lock_timeout))
+            if not serving_queue.acquire(timeout=lock_timeout):
+                serving_queue.unregister_request(request_id)
+                raise RuntimeError("The model serving queue is saturated. Please retry shortly.")
+            try:
+                if not pytorch_state.worker_lock.acquire(timeout=lock_timeout):
+                    raise RuntimeError("The model engine is busy. Pause training or wait for the active generation.")
+                try:
+                    if pytorch_state.is_training:
+                        raise RuntimeError("Training started while inference was being prepared; pause it and retry.")
+                    pytorch_state.active_generation_cancel = cancel_event
+                    try:
+                        if getattr(pytorch_state, "active_runtime", "pytorch") == "ollama":
+                            return pytorch_state.generate_ollama_text(
+                                norm_messages,
+                                max_new_tokens=req.max_tokens,
+                                temperature=req.temperature,
+                                cancel_event=cancel_event,
+                                on_text=on_text,
+                            )
+                        return pytorch_state.generate_text(
+                            effective_prompt,
+                            max_new_tokens=req.max_tokens,
+                            temperature=req.temperature,
+                            cancel_event=cancel_event,
+                            prompt_is_formatted=prompt_is_formatted,
+                            on_text=on_text,
+                            top_p=float(req.top_p),
+                            top_k=int(req.top_k),
+                            repetition_penalty=float(req.repetition_penalty),
+                        )
+                    finally:
+                        if getattr(pytorch_state, "active_generation_cancel", None) is cancel_event:
+                            pytorch_state.active_generation_cancel = None
+                finally:
+                    pytorch_state.worker_lock.release()
+            finally:
+                serving_queue.release()
+                serving_queue.unregister_request(request_id)
+
+        def _trim_stops(text: str) -> tuple[str, str]:
+            stop_reason = "end_turn"
+            for seq in req.stop_sequences or []:
+                if seq and seq in text:
+                    text = text.split(seq, 1)[0]
+                    stop_reason = "stop_sequence"
+                    break
+            return text, stop_reason
+
+        in_est = max(1, len(effective_prompt) // 4)
+
+        if req.stream:
+            loop = asyncio.get_running_loop()
+            events: asyncio.Queue = asyncio.Queue(maxsize=32)
+
+            def _pub(ev: Dict[str, Any]) -> None:
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda: events.put_nowait(ev) if not events.full() else None
+                    )
+                except RuntimeError:
+                    pass
+
+            def _worker() -> None:
+                try:
+                    result = _locked_anthropic_gen(lambda text, **kw: _pub({"type": "text", "text": text}))
+                    _pub({"type": "done", "result": result})
+                except Exception as exc:
+                    _pub({"type": "error", "message": str(exc)})
+
+            async def _sse():
+                t = threading.Thread(target=_worker, name="lucid-anthropic-stream", daemon=True)
+                t.start()
+                prev = ""
+                try:
+                    start_ev = {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": req.model,
+                            "content": [],
+                            "stop_reason": None,
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": in_est, "output_tokens": 0},
+                        },
+                    }
+                    yield f"event: message_start\ndata: {json.dumps(start_ev, ensure_ascii=False)}\n\n"
+                    yield (
+                        "event: content_block_start\n"
+                        f"data: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n"
+                    )
+                    while True:
+                        try:
+                            ev = await asyncio.wait_for(events.get(), timeout=15.0)
+                        except asyncio.TimeoutError:
+                            yield ": keep-alive\n\n"
+                            continue
+                        if ev["type"] == "text":
+                            snap = str(ev["text"])
+                            if snap.startswith(prev) and len(snap) > len(prev):
+                                delta = snap[len(prev) :]
+                                prev = snap
+                                payload = {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": delta},
+                                }
+                                yield f"event: content_block_delta\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                        elif ev["type"] == "error":
+                            yield f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': ev['message']}})}\n\n"
+                            break
+                        else:
+                            result = ev["result"]
+                            final_text, stop_reason = _trim_stops(str(result.get("text", "")))
+                            if final_text.startswith(prev) and len(final_text) > len(prev):
+                                delta = final_text[len(prev) :]
+                                payload = {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": delta},
+                                }
+                                yield f"event: content_block_delta\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                            out_toks = int(result.get("tokens_count") or max(1, len(final_text) // 4))
+                            yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
+                            yield (
+                                "event: message_delta\n"
+                                f"data: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': {'output_tokens': out_toks}})}\n\n"
+                            )
+                            yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
+                            break
+                finally:
+                    if t.is_alive():
+                        cancel_event.set()
+
+            return StreamingResponse(
+                _sse(),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        try:
+            res = await asyncio.to_thread(_locked_anthropic_gen)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Inference error: {exc}") from exc
+
+        final_text, stop_reason = _trim_stops(str(res.get("text", "")))
+        out_toks = int(res.get("tokens_count") or max(1, len(final_text) // 4))
+        return {
+            "id": msg_id,
+            "type": "message",
+            "role": "assistant",
+            "model": req.model,
+            "content": [{"type": "text", "text": final_text}],
+            "stop_reason": "max_tokens" if out_toks >= req.max_tokens and stop_reason == "end_turn" else stop_reason,
+            "stop_sequence": None,
+            "usage": {"input_tokens": in_est, "output_tokens": out_toks},
+        }
+
     @router.post("/v1/chat/cancel")
     async def cancel_local_generation() -> Dict[str, Any]:
         """Request cooperative cancellation of the active local token-generation loop."""
@@ -4883,7 +5139,8 @@ if HAS_FASTAPI:
             pytorch_state.active_finetuner = None
 
         pytorch_state.lazy_init_model()
-        adapter_path = req.path or "checkpoints/lora_adapter"
+        explicit_path = req.path
+        adapter_path = explicit_path or "checkpoints/lora_adapter"
         if _has_traversal_syntax(adapter_path) or not _is_path_confined(
             Path(adapter_path),
             _get_allowed_roots(
@@ -4899,28 +5156,52 @@ if HAS_FASTAPI:
                 },
             )
         p_cfg = Path(adapter_path)
-        rank_val = req.rank
-        alpha_val = req.alpha
-        if p_cfg.is_dir() and (p_cfg / "adapter_config.json").is_file():
-            try:
-                with open(p_cfg / "adapter_config.json", "r", encoding="utf-8") as f:
-                    cdata = json.load(f)
-                    rank_val = cdata.get("rank", rank_val)
-                    alpha_val = cdata.get("alpha", alpha_val)
-            except Exception:
-                pass
-
         LoRAConfig, TriuneFineTuner = _load_lora_classes()
-        cfg = LoRAConfig(rank=rank_val, alpha=alpha_val, quantization=req.quantization)
-        finetuner = TriuneFineTuner(pytorch_state.model, cfg)
+        if explicit_path and not p_cfg.exists():
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "status": "error",
+                    "detail": f"Adapter path does not exist: {explicit_path}",
+                    "message": f"Adapter path does not exist: {explicit_path}",
+                },
+            )
+        if p_cfg.exists() and (
+            (p_cfg.is_dir() and (p_cfg / "adapter_config.json").is_file())
+            or (p_cfg.is_file() and (p_cfg.parent / "adapter_config.json").is_file())
+        ):
+            cfg = LoRAConfig.from_pretrained(adapter_path)
+            rank_val = cfg.rank
+            alpha_val = cfg.alpha
+            quant_val = cfg.quantization
+        else:
+            rank_val = req.rank
+            alpha_val = req.alpha
+            quant_val = req.quantization
+            cfg = LoRAConfig(rank=rank_val, alpha=alpha_val, quantization=quant_val)
 
+        finetuner = TriuneFineTuner(pytorch_state.model, cfg)
         loaded = False
-        if Path(adapter_path).exists():
+        if p_cfg.exists():
             try:
                 finetuner.load_adapter(adapter_path)
                 loaded = True
             except Exception as e:
-                print(f"[LORA] Fresh adapter attached (weights not loaded: {e})")
+                try:
+                    finetuner.detach_lora()
+                except Exception:
+                    pass
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "detail": f"Failed to load adapter weights from {adapter_path}: {e}",
+                        "message": f"Failed to load adapter weights from {adapter_path}: {e}",
+                    },
+                )
+        else:
+            # Explicit fresh in-memory LoRA attachment when no adapter path is supplied
+            finetuner.attach_lora()
 
         pytorch_state.active_finetuner = finetuner
         adapter_info = {
@@ -4929,7 +5210,7 @@ if HAS_FASTAPI:
             "path": str(adapter_path).replace("\\", "/"),
             "rank": rank_val,
             "alpha": alpha_val,
-            "quantization": req.quantization,
+            "quantization": quant_val,
             "loaded_from_disk": loaded,
         }
         pytorch_state.active_adapter = adapter_info
@@ -4976,7 +5257,7 @@ if HAS_FASTAPI:
 
     @router.post("/v1/finetune/export")
     async def export_adapter(req: AdapterExportRequest) -> Any:
-        """Export an adapter as a standalone SafeTensors or GGUF package."""
+        """Export an adapter as a standalone SafeTensors, PyTorch (.pt), or PEFT directory package."""
         from lucid_machines.trainer.finetune import export_adapter as do_export_adapter
 
         for candidate_name in (req.adapter_name, req.export_name):
@@ -5032,7 +5313,22 @@ if HAS_FASTAPI:
         try:
             out_name = (req.export_name or req.adapter_name or "lora_adapter").strip()
             fmt_clean = re.sub(r"[^a-zA-Z0-9]", "", str(req.format or "safetensors").lower()) or "safetensors"
-            dest = Path("exports") / f"{out_name}.{fmt_clean}"
+            if fmt_clean not in {"safetensors", "pt", "peft"}:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "detail": (
+                            f"Unsupported adapter export format '{req.format}'. "
+                            "Supported formats: safetensors, pt, peft. (GGUF adapter export is not yet supported.)"
+                        ),
+                        "message": (
+                            f"Unsupported adapter export format '{req.format}'. "
+                            "Supported formats: safetensors, pt, peft. (GGUF adapter export is not yet supported.)"
+                        ),
+                    },
+                )
+            dest = Path("exports") / (f"{out_name}_peft" if fmt_clean == "peft" else f"{out_name}.{fmt_clean}")
             if not _is_path_confined(dest, _get_allowed_roots(("exports", "outputs"), "ALLOWED_EXPORT_ROOTS")):
                 return JSONResponse(
                     status_code=403,
@@ -5043,12 +5339,20 @@ if HAS_FASTAPI:
                     },
                 )
             exported = do_export_adapter(target_path, dest, fmt=fmt_clean)
+            sz_bytes = (
+                sum(f.stat().st_size for f in exported.rglob("*") if f.is_file())
+                if exported.is_dir()
+                else exported.stat().st_size
+            )
             return {
                 "status": "success",
+                "format": fmt_clean,
                 "export_path": str(exported).replace("\\", "/"),
-                "size_mb": round(exported.stat().st_size / (1024 * 1024), 2),
+                "size_mb": round(sz_bytes / (1024 * 1024), 2),
                 "message": f"Adapter exported successfully to {exported}.",
             }
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content={"status": "error", "detail": str(exc), "message": str(exc)})
         except Exception as exc:
             return {"status": "error", "message": str(exc)}
 
@@ -5622,29 +5926,39 @@ if HAS_FASTAPI:
     @router.get("/v1/vram/stats")
     async def get_vram_stats() -> Dict[str, Any]:
         """Return live VRAM profiling stats and OOM warning status."""
-        stats = VRAMProfiler.get_vram_stats()
-        stats["allocated"] = stats["allocated_gb"]
-        stats["reserved"] = stats["reserved_gb"]
-        stats["total"] = stats["total_gb"]
-        stats["oom_risk"] = VRAMProfiler.check_oom_risk(0.90)
-        return stats
+
+        def _collect() -> Dict[str, Any]:
+            stats = VRAMProfiler.get_vram_stats()
+            alloc_gb = float(stats.get("allocated_gb", 0.0))
+            total_gb = float(stats.get("total_gb", 0.0))
+            stats["allocated"] = alloc_gb
+            stats["reserved"] = stats["reserved_gb"]
+            stats["total"] = total_gb
+            stats["oom_risk"] = bool(total_gb > 0.0 and (alloc_gb / total_gb) >= 0.90)
+            return stats
+
+        return await asyncio.to_thread(_collect)
 
     @router.post("/v1/vram/offload")
     @router.post("/v1/vram/purge")
     async def purge_vram() -> Dict[str, Any]:
         """Purge GPU VRAM cache, collect garbage, and reset memory stats."""
-        import gc
 
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-            torch.cuda.ipc_collect()
-            torch.cuda.reset_peak_memory_stats()
-        stats = VRAMProfiler.get_vram_stats()
-        stats["allocated"] = stats["allocated_gb"]
-        stats["reserved"] = stats["reserved_gb"]
-        stats["total"] = stats["total_gb"]
-        return {"status": "purged", "stats": stats}
+        def _purge() -> Dict[str, Any]:
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+                torch.cuda.ipc_collect()
+                torch.cuda.reset_peak_memory_stats()
+            stats = VRAMProfiler.get_vram_stats()
+            stats["allocated"] = stats["allocated_gb"]
+            stats["reserved"] = stats["reserved_gb"]
+            stats["total"] = stats["total_gb"]
+            return {"status": "purged", "stats": stats}
+
+        return await asyncio.to_thread(_purge)
 
     @router.post("/v1/resource/plan")
     async def plan_resource_budget(config: Dict[str, Any] = None) -> Dict[str, Any]:
@@ -6220,7 +6534,7 @@ if HAS_FASTAPI:
     @router.get("/v1/hardware/profile")
     async def get_hardware_profile() -> Dict[str, Any]:
         """Return comprehensive hardware profile, GPU offload metrics, memory breakdown, and auto-tuning presets."""
-        return _compute_hardware_profile()
+        return await asyncio.to_thread(_compute_hardware_profile)
 
     @router.post("/v1/hardware/tune")
     async def tune_hardware(req: HardwareTuneRequest) -> Dict[str, Any]:
@@ -7165,12 +7479,10 @@ if HAS_FASTAPI:
                         "message": "Security restriction: disk_cache_dir is outside allowed workspace directories.",
                     },
                 )
-        if raw_source.lower().startswith("ollama:") or Path(raw_source).suffix.lower() == ".gguf":
+        if raw_source.lower().startswith("ollama:"):
             from lucid_machines.runtime.model_scanner import _is_tag_live_in_ollama, query_ollama_running_tags
 
-            if raw_source.lower().startswith("ollama:") and _is_tag_live_in_ollama(
-                raw_source, query_ollama_running_tags()
-            ):
+            if _is_tag_live_in_ollama(raw_source, query_ollama_running_tags()):
                 try:
                     state_info = await asyncio.to_thread(pytorch_state.load_ollama_model, raw_source)
                     return {
@@ -7183,10 +7495,49 @@ if HAS_FASTAPI:
             return {
                 "status": "error",
                 "message": (
-                    f"{raw_source} is an Ollama / GGUF binary. Start local Ollama or use 'Transmute' to inspect and upgrade its architecture "
-                    "to Triune, or load a Hugging Face / SafeTensors / NVFP4 directory for direct PyTorch inference."
+                    f"{raw_source} is not running in local Ollama. Start Ollama (`ollama serve`) and pull/run the tag, "
+                    "or load a local .gguf / Hugging Face / SafeTensors / NVFP4 path directly."
                 ),
             }
+        if Path(raw_source).suffix.lower() == ".gguf":
+            gguf_p = Path(raw_source).resolve(strict=False)
+            allowed_gguf_roots = _get_allowed_roots(
+                ("checkpoints", "checkpoints_full", "models", "exports", "outputs"), "ALLOWED_MODEL_ROOTS"
+            )
+            if not _is_path_confined(gguf_p, allowed_gguf_roots):
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "status": "error",
+                        "detail": "Security restriction: GGUF path is outside allowed model directories.",
+                        "message": "Security restriction: GGUF path is outside allowed model directories.",
+                    },
+                )
+            if not gguf_p.is_file():
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "status": "error",
+                        "detail": f"GGUF file not found: {raw_source}",
+                        "message": f"GGUF file not found: {raw_source}",
+                    },
+                )
+            try:
+                state_info = await asyncio.to_thread(
+                    pytorch_state.load_hf_model,
+                    str(gguf_p),
+                    nvfp4=bool(req.nvfp4),
+                    disk_stream=bool(req.disk_stream),
+                    quantize_lm_head=bool(req.quantize_lm_head),
+                    disk_cache_dir=req.disk_cache_dir,
+                )
+                return {
+                    "status": "success",
+                    "message": f"Loaded GGUF model {gguf_p.name} via native GGUF dequantizer.",
+                    **state_info,
+                }
+            except Exception as exc:
+                return {"status": "error", "message": f"Failed to load GGUF '{gguf_p.name}': {exc}"}
         p = Path(raw_source).resolve(strict=False)
         allowed_exts = {".pt", ".bin", ".safetensors", ".ckpt"}
         is_hf_dir = p.is_dir() and ((p / "config.json").is_file() or (p / "manifest.json").is_file())
@@ -8725,7 +9076,6 @@ if HAS_FASTAPI:
     async def export_model_endpoint(req: ModelExportRequest) -> Any:
         """Export active model weights to SafeTensors, ONNX, Ollama, or vLLM config."""
         from lucid_machines.export.exporter import export_model
-        from lucid_machines.export.vllm_bridge import build_vllm_serving_config
 
         export_format = req.format.strip().lower()
         raw_model_id = str(req.model_id or "").strip()
@@ -8753,16 +9103,33 @@ if HAS_FASTAPI:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         if export_format == "ollama":
-            # 1. Export or ensure safetensors exists
-            st_path = out_dir / f"{raw_model_id}.safetensors"
             pytorch_state.lazy_init_model()
+            model_cls_name = type(pytorch_state.model).__name__
+            is_custom_arch = bool(
+                hasattr(pytorch_state.model, "init_cache")
+                or getattr(pytorch_state.model, "_is_triune", False)
+                or model_cls_name in {"TriuneTransformer", "JunkieV2Transformer"}
+            )
+            if is_custom_arch:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "detail": (
+                            f"Ollama does not natively load custom {model_cls_name} SafeTensors weights. "
+                            "Use 'kcx launch' (OpenAI + Anthropic local server), 'Export vLLM', or 'Export Hugging Face' instead."
+                        ),
+                        "message": (
+                            f"Ollama does not natively load custom {model_cls_name} SafeTensors weights. "
+                            "Use 'kcx launch' (OpenAI + Anthropic local server), 'Export vLLM', or 'Export Hugging Face' instead."
+                        ),
+                    },
+                )
+            st_path = out_dir / f"{raw_model_id}.safetensors"
             if not st_path.is_file():
                 await asyncio.to_thread(export_model, pytorch_state.model, st_path, "safetensors")
-
-            # 2. Generate Ollama Modelfile
             modelfile_path = out_dir / f"Modelfile.{raw_model_id}"
-            modelfile_content = f"""# Lucid Machines Triune Ollama Modelfile
-# High-Efficiency Multi-Exit MoE Architecture with Gated Linear Attention
+            modelfile_content = f"""# Lucid Machines Ollama Modelfile
 FROM ./{raw_model_id}.safetensors
 
 TEMPLATE \"\"\"{{{{ if .System }}}}<|system|>
@@ -8777,8 +9144,6 @@ PARAMETER stop "<|eos|>"
 PARAMETER temperature 0.7
 PARAMETER top_p 0.90
 PARAMETER num_ctx 4096
-
-SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained with Gated Linear Attention and hierarchical cognitive strata.\"\"\"
 """
             modelfile_path.write_text(modelfile_content, encoding="utf-8")
             cmd = f"ollama create {raw_model_id} -f {modelfile_path.as_posix()}"
@@ -8793,32 +9158,66 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
             }
 
         if export_format == "vllm":
-            # Export vLLM high-throughput engine configuration
-            vllm_cfg_path = out_dir / f"{raw_model_id}_vllm.json"
-            vllm_cfg = build_vllm_serving_config(raw_model_id, out_dir, trust_remote_code=False)
-            vllm_cfg_path.write_text(json.dumps(vllm_cfg, indent=2), encoding="utf-8")
-            msg = f"Generated vLLM serving configuration at {vllm_cfg_path}."
-            pytorch_state.logs.insert(0, f"[EXPORT] {msg}")
-            return {
-                "status": "success",
-                "format": "vllm",
-                "path": str(vllm_cfg_path),
-                "config": vllm_cfg,
-                "message": msg,
-            }
+            from lucid_machines.export.vllm_bridge import export_vllm_bundle
+
+            pytorch_state.lazy_init_model()
+            vllm_dir = out_dir / f"{raw_model_id}_vllm"
+            try:
+                bundle_dir = await asyncio.to_thread(
+                    export_vllm_bundle,
+                    pytorch_state.model,
+                    vllm_dir,
+                    model_id=raw_model_id,
+                    tokenizer=getattr(pytorch_state, "tokenizer", None),
+                )
+                vllm_cfg_path = Path(bundle_dir) / "vllm_serving.json"
+                vllm_cfg = json.loads(vllm_cfg_path.read_text(encoding="utf-8")) if vllm_cfg_path.is_file() else {}
+                _invalidate_model_scan_cache()
+                msg = f"Exported vLLM serving bundle (weights + config) to {bundle_dir}."
+                pytorch_state.logs.insert(0, f"[EXPORT] {msg}")
+                return {
+                    "status": "success",
+                    "format": "vllm",
+                    "path": str(bundle_dir),
+                    "config_path": str(vllm_cfg_path),
+                    "config": vllm_cfg,
+                    "message": msg,
+                }
+            except Exception as e:
+                return {"status": "error", "message": str(e)}
 
         if export_format == "gguf":
             return {
                 "status": "error",
-                "message": "GGUF export is not implemented for Triune's architecture; use Ollama or SafeTensors format.",
+                "message": (
+                    "GGUF export is not yet supported for custom Triune/Junkie architectures; "
+                    "use Hugging Face, vLLM, or SafeTensors format, or run existing GGUFs directly via /v1/models/load or kcx launch."
+                ),
             }
         if export_format in {"hf", "huggingface"}:
             pytorch_state.lazy_init_model()
             hf_dir = out_dir / raw_model_id
             try:
-                from lucid_machines.export.hf_compat import export_to_huggingface
+                if type(pytorch_state.model).__name__ == "JunkieV2Transformer":
+                    from lucid_machines.export.junkie_hf_export import export_junkie_v2_to_huggingface
 
-                res_path = await asyncio.to_thread(export_to_huggingface, pytorch_state.model, hf_dir)
+                    tok_path = Path("triune_tokenizer.json")
+                    await asyncio.to_thread(
+                        export_junkie_v2_to_huggingface,
+                        pytorch_state.model,
+                        hf_dir,
+                        tokenizer_path=tok_path if tok_path.is_file() else None,
+                    )
+                    res_path = hf_dir
+                else:
+                    from lucid_machines.export.hf_compat import export_to_huggingface
+
+                    res_path = await asyncio.to_thread(
+                        export_to_huggingface,
+                        pytorch_state.model,
+                        hf_dir,
+                        tokenizer=getattr(pytorch_state, "tokenizer", None),
+                    )
                 total_bytes = sum(f.stat().st_size for f in res_path.glob("**/*") if f.is_file())
                 _invalidate_model_scan_cache()
                 return {
@@ -10580,14 +10979,14 @@ SYSTEM \"\"\"You are a Triune neural language model by Lucid Machines, trained w
         """Return real live GPU/VRAM and latest inference timing telemetry."""
         from lucid_machines.api.telemetry_helpers import collect_gpu_telemetry
 
-        return collect_gpu_telemetry(pytorch_state, VRAMProfiler)
+        return await asyncio.to_thread(collect_gpu_telemetry, pytorch_state, VRAMProfiler)
 
     @router.get("/v1/telemetry/mind")
     async def get_mind_telemetry() -> Dict[str, Any]:
         """Return Polysom 'Look Into The Mind' telemetry: 3-tier routing, CentroidSteer energy/drift, and MoE experts."""
         from lucid_machines.api.telemetry_helpers import collect_mind_telemetry
 
-        return collect_mind_telemetry(pytorch_state)
+        return await asyncio.to_thread(collect_mind_telemetry, pytorch_state)
 
     @router.post("/v1/infer")
     async def infer_endpoint(req: ChatCompletionRequest) -> Any:
