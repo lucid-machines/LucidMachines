@@ -1,54 +1,54 @@
 {
   "repository": "lucid-machines/LucidMachines",
-  "tag": "v1.1.0",
+  "tag": "v1.1.1",
   "checksumFilename": "SHA256SUMS.txt",
-  "checksumSha256": "ac79d69f447cdb1e5ca6b486538d58d77f5f1bba7512a1e1a7ecc9695afa9094",
+  "checksumSha256": "45d151f9e83d749496079a29028a3d162412b528a2e58e4924989be4ae2ff5bb",
   "assets": [
     {
       "filename": "PolysomStudioSetup.exe",
-      "sha256": "179567bf85d8a2cbad618f56b34d94e405a98310aaa0e904cc0c361d8c680986",
+      "sha256": "3b7744a121173f740820c4faf9b62ebe05897a20c956df370b17b7d896d19ec0",
       "label": "Windows installer (.exe, unsigned)",
       "os": "windows"
     },
     {
-      "filename": "PolysomStudio-1.1.0-win-x64.zip",
-      "sha256": "afbd20c0bfc0d79ca5925b113f787c8f0c62307cfb577df40a6e2a0beeb3281a",
+      "filename": "PolysomStudio-1.1.1-win-x64.zip",
+      "sha256": "2b4fda304cc86fe1e2e16d6c0d3da6a4fa3407d26ab2773a72d212be0cca42af",
       "label": "Windows portable application (.zip)",
       "os": "windows"
     },
     {
-      "filename": "PolysomStudio-1.1.0-linux-x86_64.tar.gz",
-      "sha256": "a5a8722e20d0d6ba12ea7be7519caf5858695794147691e3c7464067fb00ead2",
+      "filename": "PolysomStudio-1.1.1-linux-x86_64.tar.gz",
+      "sha256": "f38b83a483bfb4cec2b8648181bd24751f19d51bf8256b2d4ec6c18530cc5e10",
       "label": "Linux x86-64 AppDir bundle (.tar.gz)",
       "os": "linux"
     },
     {
-      "filename": "PolysomStudio-1.1.0-macos-arm64.tar.gz",
-      "sha256": "827f2aad8f26b31190a13b67c2facf2fd61227c5d6f4543bf488517e74328481",
+      "filename": "PolysomStudio-1.1.1-macos-arm64.tar.gz",
+      "sha256": "c0cd826f3393d1650a054d21767c6ecf3bd8875efbe060df7dba8af215605e72",
       "label": "macOS Apple Silicon bundle (.tar.gz)",
       "os": "macos"
     },
     {
-      "filename": "lucid_machines-1.1.0-py3-none-any.whl",
-      "sha256": "5741341a09daa4a8d160fb53c910a737c5b9dac13b5c1bdaa902d47fd3da81c8",
+      "filename": "lucid_machines-1.1.1-py3-none-any.whl",
+      "sha256": "80b27c2cd4468a6e527cdc752c2e8e199de68b0560288ee7a65a2742a92ba02d",
       "label": "Python wheel (.whl)",
       "os": "all"
     },
     {
-      "filename": "lucid_machines-1.1.0.tar.gz",
-      "sha256": "c2bd1e1301470d4c9f5c51285670483c77c4389c68d8a93fd0ec5799e4fa75ac",
+      "filename": "lucid_machines-1.1.1.tar.gz",
+      "sha256": "0346bf571a75cb83111d20518c0dd18baf9043a43cbe9a7523c5d28d497a761d",
       "label": "Source distribution (.tar.gz)",
       "os": "all"
     },
     {
       "filename": "centroidsteer.pdf",
-      "sha256": "6e41d104fdc8aaf4eafc963b41aeb88fdd4e341c4ccb8789f7b8adbcf6f55238",
+      "sha256": "7042b92876527dcf0e634871531ddf7cbcda408c2eb4e27831948c64795d3559",
       "label": "Paper 1: CentroidSteer (PDF)",
       "os": "all"
     },
     {
       "filename": "triune_architecture.pdf",
-      "sha256": "dbaf39bf633b287bdffeb27176f4c48041d520bfcff2306000c4f20dfda5b922",
+      "sha256": "227bcd13508a7f204df6649fbbf0150af2bcd9a3b0d97bb51bd795ea93529b24",
       "label": "Paper 2: Triune Architecture (PDF)",
       "os": "all"
     }
