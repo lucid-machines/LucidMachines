@@ -1,6 +1,6 @@
-﻿# Lucid Machines v1.1.0 — System Architecture Guide
+﻿# Lucid Machines v1.1.1 — System Architecture Guide
 
-**Lucid Machines** (`lucid_machines`) is organized into six modular layers spanning native C/AVX2/CUDA kernels, **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture — substrate for our inaugural flagship model to train **Junkie**), Riemannian Stiefel optimizers, depth-invariant layer streaming, a 40-node visual DAG execution engine, and the **Polysom Studio v1.1.0** native desktop workbench with **Polysom Hub** dataset search, cache, and activation.
+**Lucid Machines** (`lucid_machines`) is organized into six modular layers spanning native C/AVX2/CUDA kernels, **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture — substrate for our inaugural flagship model to train **Junkie**), Riemannian Stiefel optimizers, depth-invariant layer streaming, a 40-node visual DAG execution engine, and the **Polysom Studio v1.1.1** native desktop workbench with **Polysom Hub** dataset search, cache, and activation.
 
 ---
 

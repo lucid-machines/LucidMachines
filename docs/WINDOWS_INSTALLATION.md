@@ -1,8 +1,8 @@
-﻿# Polysom Studio (Lucid Machines) — Windows Setup & Portable Packaging (`v1.1.0`)
+﻿# Polysom Studio (Lucid Machines) — Windows Setup & Portable Packaging (`v1.1.1`)
 
 **Polysom Studio** (by **Lucid Machines**) runs its Python backend and native C/AVX2 engine (`lucid_machines_core.dll`) natively on Windows; WSL is not required.
 
-> **v1.1.0 signing status:** Windows artifacts are not code-signed yet. SmartScreen may warn and the installer may show an unknown publisher; verify the SHA-256 against [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.0/SHA256SUMS.txt) before running setup. Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0.
+> **v1.1.1 signing status:** Windows artifacts are not code-signed yet. SmartScreen may warn and the installer may show an unknown publisher; verify the SHA-256 against [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.1/SHA256SUMS.txt) before running setup. Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0.
 
 The Windows desktop shell (`PolysomStudio.exe`) is published as a self-contained single-file executable bundling `.NET 10`, `WebView2`, all 6 Polysom Studio themes (`Hypnagogic`, `Phosphene`, `Pareidolia`, `Afterimage`, `Mirage`, `Euphoria`), and the native C/AVX2 shared library. Its first-launch **Install / repair Studio environment** action (or the standalone `PolysomStudioSetup.exe` installer) provisions the managed Python environment (`studio/studio_env`), PyTorch, CUDA-compatible dependencies, W&B, and Studio packages. If Python is missing, the setup launcher can bootstrap Python 3.12 via Windows Package Manager (`winget`) for the current user.
 
@@ -16,7 +16,7 @@ From a developer checkout with the `.NET 10 SDK` and Windows WebView2 Runtime:
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windows.ps1
 ```
 
-This publishes the self-contained executables to `studio/publish/` and creates the versioned portable ZIP archive (`dist/PolysomStudio-1.1.0-win-x64.zip`) plus a `.sha256` checksum file under `dist/`. Extract the ZIP and launch `PolysomStudio.exe` or run `PolysomStudioSetup.exe` to register Desktop/Start Menu shortcuts and the Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` entry.
+This publishes the self-contained executables to `studio/publish/` and creates the versioned portable ZIP archive (`dist/PolysomStudio-1.1.1-win-x64.zip`) plus a `.sha256` checksum file under `dist/`. Extract the ZIP and launch `PolysomStudio.exe` or run `PolysomStudioSetup.exe` to register Desktop/Start Menu shortcuts and the Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall` entry.
 
 ---
 

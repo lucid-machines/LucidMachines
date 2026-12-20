@@ -2,7 +2,7 @@
 ; Compiled by scripts/publish_studio_windows.ps1 when iscc.exe is available.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.0"
+  #define MyAppVersion "1.1.1"
 #endif
 
 [Setup]

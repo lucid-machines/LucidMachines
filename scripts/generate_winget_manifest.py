@@ -101,7 +101,7 @@ def render_manifests(version: str, installer_url: str, installer_sha256: str) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Package version, e.g. 1.1.0")
+    parser.add_argument("--version", required=True, help="Package version, e.g. 1.1.1")
     parser.add_argument("--installer", required=True, type=Path, help="Path to PolysomStudioSetup.exe")
     parser.add_argument("--installer-url", default="", help="Override the release download URL")
     parser.add_argument("--sha256", default="", help="Override the installer SHA-256 (uppercase hex)")

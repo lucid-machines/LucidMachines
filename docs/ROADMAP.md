@@ -1,6 +1,6 @@
 ﻿# Lucid Machines - Roadmap
 
-_Last updated: 2026-12-18 (current release `v1.1.0`, next release `v1.2.0`)_
+_Last updated: 2026-12-20 (current release `v1.1.1`, next release `v1.2.0`)_
 
 This file is the live status board: what is shipping, what is running right now, what research is being prepared for publication, and the concrete goals for the next release. For the long-horizon architecture ideas (MLA, radix prompt cache, loss-free routing, etc.) see [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md). For manuscript status see [papers/README.md](../papers/README.md) and [papers/PUBLICATION_CHECKLIST.md](../papers/PUBLICATION_CHECKLIST.md).
 
@@ -34,18 +34,19 @@ Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run
 
 ---
 
-## 2. Shipped: v1.1.0 and earlier
+## 2. Shipped: v1.1.1, v1.1.0 and earlier
 
 - **Core architecture and kernels (`v1.0.0`, Nov 2026):** Triune 3-tier architecture (`TriuneTransformer`, `VectorisedGLA`, `MoE_FFN`, 3-exit CALM), native C/AVX2/CUDA/Triton operator engine, `LayerStreamingEngine`, 3-tier `CentroidSteerOptimizer` (Muon + CentroidSteer + AdamW), NVFP4/FP8 quantization, self-speculative decoding, `compress_mode`, Polysom Studio desktop app + WPF/Inno installer, KCX CLI.
 - **Junkie scale-up so far:** `494.08M` looped MoE pretrain (10,000 steps) upcycled to `2.35B` (`293.5M` dense core + `2,015.2M` across 640 NVFP4 experts) resident in ~6.9 GB.
 - **v1.1.0 (Dec 2026):** Hub search/cache/activate across Polysom Studio, KCX, and Python (`engine_client.Hub`, `/v1/datasets/*`), shared Hub cache + selection, Studio conversation search and command palette, agent approval checkpoints, pointer-copy supervision preservation and best-checkpoint healing, resumable optimizer sweeps, offline eval isolation, native-engine ARM guard (`engine.cpp`), CI green on Python 3.10-3.13 + Windows packaging + website + papers.
-- **Release engineering:** release workflow builds Python wheel/sdist, Windows installer/ZIP, Linux AppDir, macOS app bundle, papers PDFs, and `SHA256SUMS.txt`, then stages a draft GitHub release. `v1.1.0` was published on 2026-12-17 with 8 assets + `SHA256SUMS.txt` (Windows unsigned; no trained Junkie weights); PyPI publishing (OIDC Trusted Publishing), winget manifest generation/submission, and the website manifest are wired and gated where noted.
+- **v1.1.1 (Dec 2026):** Hotfix release adding the Anthropic Messages API (`POST /v1/messages`), one-command `kcx launch`/`connect`/`pull`, direct GGUF loading, strict adapter export/merge validation, native Triton GGML Q4_K/Q8_0/Q4_0 GEMV and NVFP4 backward kernels, three-tier MoE expert pager, HF fast-kernel patching, packed SFT, Studio neutral defaults with opt-in workspace/tools/skills, measured agent telemetry, `enable_thinking` forwarding, and HF prefill `logits_to_keep`; completed kernel/paging wiring and KCX disk-preload parity. Windows unsigned; no trained Junkie weights.
+- **Release engineering:** release workflow builds Python wheel/sdist, Windows installer/ZIP, Linux AppDir, macOS app bundle, papers PDFs, per-file `.sha256` sidecars, and `SHA256SUMS.txt`, then stages a draft GitHub release. `v1.1.0` was published on 2026-12-17 and `v1.1.1` on 2026-12-20, each with 17 assets (8 artifacts, 8 `.sha256` sidecars, and `SHA256SUMS.txt`; Windows unsigned; no trained Junkie weights). PyPI publishing (OIDC Trusted Publishing), winget manifest generation/submission, and the website manifest are wired and gated where noted.
 
 ---
 
 ## 3. Distribution & release trust (`v1.2.0`)
 
-**Policy for v1.1.0:** ship unsigned. Release notes must state that the Windows installer is unsigned until v1.2.0 and show how to verify `SHA256SUMS.txt`.
+**Policy for v1.1.1:** ship unsigned. Release notes must state that the Windows installer is unsigned until v1.2.0 and show how to verify `SHA256SUMS.txt`.
 
 **v1.2.0 goals - remove SmartScreen / "Unknown publisher" friction without paying:**
 
@@ -84,6 +85,8 @@ Preprints live in `papers/` (CC BY 4.0), software in the repo (Apache-2.0). Plan
 ### Now (v1.1.x)
 - [x] CI green on Python 3.10-3.13, Windows packaging, website, papers for `v1.1.0`.
 - [x] Publish `v1.1.0` [GitHub release](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.0) with checksums; update website release manifest.
+- [x] CI green on Python 3.10-3.13, Windows packaging, website, papers for `v1.1.1`.
+- [x] Publish `v1.1.1` [GitHub release](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1) with checksums; update website release manifest.
 - [x] Add per-task checkpointing/resume to `scripts/eval_downstream.py`.
 - [ ] Relaunch 18d under a supervisor.
 - [ ] Complete 18d: track 1 + track 2 MC evals, GSM8K TIR, `release/hf_junkie_v5_usable`, leaderboard kit, and per-task deltas (`adaptive_calm` vs `loops_2`).

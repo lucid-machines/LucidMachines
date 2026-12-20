@@ -1,10 +1,10 @@
-# Lucid Machines (v1.1.0)
+# Lucid Machines (v1.1.1)
 
-> Modular, hardware-aware deep learning ecosystem built around the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie research model family, kcx CLI, and Polysom Studio 1.1.0 desktop workbench.
+> Modular, hardware-aware deep learning ecosystem built around the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie research model family, kcx CLI, and Polysom Studio 1.1.1 desktop workbench.
 
 - Website: https://lucidmachines.co/
 - Repository: https://github.com/lucid-machines/LucidMachines
-- Release: https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.0
+- Release: https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1
 - Contact: contact@lucidmachines.co · founder@lucidmachines.co
 - License: Apache-2.0 (code) · CC BY 4.0 (research papers & figures)
 
@@ -14,7 +14,8 @@
 - **Hierarchical Dynamic Exits & CALM Speculative Decoding**: Reflex, Limbic, and Cortex exits with conformal CALM gating and Leviathan rejection sampling (4.31x Reflex vs. Cortex prefill speedup on the 90.79M rescued checkpoint).
 - **CentroidSteer 3-Tier Optimizer**: Tier 1 Muon (5th-order Newton-Schulz), Tier 2 CentroidSteer activation-subspace steering on compact Stiefel manifolds with `sCholQR2` and Grassmann parallel transport (`0.1118 B/p`, 98.4% reduction vs. FP32 AdamW, 5-seed statistically validated on FineWeb-Edu), Tier 3 AdamW / 8-bit AdamW.
 - **LayerStreamingEngine & Custom Kernels**: Streams transformer blocks between host RAM and consumer GPUs (fits 1.52B + CentroidSteer inside 8 GB VRAM; 1.97x faster than Windows WDDM spill), paired with chunked vocabulary cross-entropy (98.5% transient VRAM reduction vs. PyTorch) and native C/AVX2/CUDA/Triton kernels.
-- **Polysom Studio 1.1.0**: Native `.NET 10` + `WebView2` desktop workbench with 6 perceptual themes, 40-node typed DAG IDE, 3D brain topology inspector, Polysom Hub dataset search/cache/activate, conversation search, and OpenAI-compatible inference/training backend.
+- **Polysom Studio 1.1.1**: Native `.NET 10` + `WebView2` desktop workbench with 6 perceptual themes, 40-node typed DAG IDE, 3D brain topology inspector, Polysom Hub dataset search/cache/activate, conversation search, opt-in workspace/tools/skills context, and OpenAI-compatible inference/training backend.
+- **v1.1.1 local serving & kernels**: Anthropic Messages API (`/v1/messages`, streaming and non-streaming), `kcx launch`/`connect`/`pull`, direct GGUF loading in Studio, explicit `enable_thinking` control, native Triton GGML Q4_K/Q8_0/Q4_0 GEMV and NVFP4 backward kernels, three-tier MoE expert pager, and measured agent telemetry.
 
 ## Junkie Model Family
 
@@ -24,13 +25,13 @@
 - `junkie-7b-dus`: ~7.02B depth-upscaled 36-layer Triune model (best-layer looped from trained `junkie-3b` via `scripts/expand_depth.py` on `main`)
 - `junkie-7b`: 7.40B total / 1.95B expected active (32L / 2048D / 8E+1S flagship)
 
-Current research (Junkie v5 usable campaign, single RTX 5070 Laptop 8 GB): a 2.35B NVFP4 MoE (293.5M dense core + 2,015.2M routed experts across 640 experts, resident in ~6.9 GB) completed dense CPT (val 3.7463 -> 3.4140), NVFP4 MoE co-adaptation (val 3.4289), and chat SFT (chat_val 2.9135 -> 1.7526). RLVR self-play reached step 75/100 (partial); 18d two-track MC/GSM8K TIR evaluation is incomplete and currently not running. v1.1.0 does not include trained Junkie weights.
+Current research (Junkie v5 usable campaign, single RTX 5070 Laptop 8 GB): a 2.35B NVFP4 MoE (293.5M dense core + 2,015.2M routed experts across 640 experts, resident in ~6.9 GB) completed dense CPT (val 3.7463 -> 3.4140), NVFP4 MoE co-adaptation (val 3.4289), and chat SFT (chat_val 2.9135 -> 1.7526). RLVR self-play reached step 75/100 (partial); 18d two-track MC/GSM8K TIR evaluation is incomplete and currently not running. v1.1.1 does not include trained Junkie weights.
 
 ## Quickstart
 
 ```bash
-# Install the v1.1.0 release wheel
-python3 -m pip install ./lucid_machines-1.1.0-py3-none-any.whl
+# Install the v1.1.1 release wheel
+python3 -m pip install ./lucid_machines-1.1.1-py3-none-any.whl
 kcx doctor
 kcx plan-memory --vram-gb 8.0
 kcx studio --port 8000
@@ -39,8 +40,8 @@ kcx serve --port 8000
 
 ### Release & verification
 
-- v1.1.0 ships Windows installer/portable ZIP (unsigned; no code signing yet), Linux x86-64 AppDir bundle, macOS Apple Silicon bundle (not notarized), Python wheel/sdist, and papers PDFs.
-- Verify downloads against [SHA256SUMS.txt](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.0/SHA256SUMS.txt) or the [website release manifest](https://github.com/lucid-machines/LucidMachines/blob/main/website/release-manifest.json).
+- v1.1.1 ships Windows installer/portable ZIP (unsigned; no code signing yet), Linux x86-64 AppDir bundle, macOS Apple Silicon bundle (not notarized), Python wheel/sdist, and papers PDFs.
+- Verify downloads against [SHA256SUMS.txt](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.1/SHA256SUMS.txt) or the [website release manifest](https://github.com/lucid-machines/LucidMachines/blob/main/website/release-manifest.json).
 - PyPI Trusted Publishing and winget manifest submission are wired in CI but pending external account/secret setup. v1.2.0 plans free SignPath Foundation Windows signing and a Microsoft Store MSIX package.
 
 ## Research & Artifacts

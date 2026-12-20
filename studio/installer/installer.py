@@ -47,7 +47,7 @@ RESET = "\033[0m" if USE_COLOR else ""
 def print_banner() -> None:
     banner = rf"""{CYAN}{BOLD}
 ================================================================================
-              LUCID_MACHINES AI ENGINE & STUDIO RESEARCH IDE (v1.1.0)
+              LUCID_MACHINES AI ENGINE & STUDIO RESEARCH IDE (v1.1.1)
 ================================================================================{RESET}"""
     try:
         print(banner)

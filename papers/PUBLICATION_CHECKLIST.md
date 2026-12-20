@@ -1,4 +1,4 @@
-# Lucid Machines (`v1.1.0`) — Publication Readiness Checklist
+# Lucid Machines (`v1.1.1`) — Publication Readiness Checklist
 
 > **SAFETY BANNER — NO UNAUTHORIZED EXTERNAL SUBMISSION**
 > Do **NOT** submit manuscripts to arXiv, OpenReview, conferences, workshops, Zenodo, or email, and do **NOT** execute `git push` or modify live release/website deployments without explicit user confirmation. All build, verification, and tarball staging workflows in `papers/` are strictly local until authorized.
@@ -24,7 +24,7 @@ Verify every gate criterion passes:
   - Verify split licensing notice is intact: **CC BY 4.0** (manuscripts & figures) and **Apache 2.0** (code & benchmark drivers in `lucid_machines/`, matching root `LICENSE`).
   - Verify `Ethics, Broader Impact, & Compute Disclosure` section is intact (`NVIDIA GeForce RTX 5070 Laptop GPU, 7.93 GiB VRAM`, `<2` GPU-hours / sub-hour microbenchmarks + `61.04 s` KL rescue, public `HuggingFaceFW/fineweb-edu` `sample-10BT` provenance, zero PII/human-subjects collection).
 - [ ] **Staged arXiv tarballs**: `papers/dist/arxiv/paper1_centroidsteer-arxiv.tar.gz` and `papers/dist/arxiv/paper2_triune_systems-arxiv.tar.gz` (gitignored via `.gitignore:20:dist/`) contain ONLY `main.tex` (with generated `.bbl` bibliography inlined for `pdflatex` + Tectonic compatibility) and referenced `figures/*.pdf`, with self-compile verification passing at exit `0`.
-- [ ] **Website artifact sync**: `website/papers/{centroidsteer.pdf, triune_architecture.pdf, paper1_centroidsteer.tex, paper2_triune_systems.tex}` and `website/public/papers/{centroidsteer.pdf, triune_architecture.pdf}` match the published `papers/` sources (or the `v1.1.0` release PDFs) by SHA-256.
+- [ ] **Website artifact sync**: `website/papers/{centroidsteer.pdf, triune_architecture.pdf, paper1_centroidsteer.tex, paper2_triune_systems.tex}` and `website/public/papers/{centroidsteer.pdf, triune_architecture.pdf}` match the published `papers/` sources (or the `v1.1.1` release PDFs) by SHA-256.
 
 ---
 
@@ -75,7 +75,7 @@ Submit **Paper 1 before Paper 2** so Paper 2 can cite Paper 1's real arXiv ident
 
 ## Gate 4 — Reproducibility & Artifact Release Alignment
 
-Ensure the `v1.1.0` release tag (`pyproject.toml`, published `SHA256SUMS.txt`) aligns with all cited experimental artifacts. The `v1.1.0` release contains no trained Junkie weights; Junkie claims must cite the separate research artifacts/checkpoints once released:
+Ensure the `v1.1.1` release tag (`pyproject.toml`, published `SHA256SUMS.txt`) aligns with all cited experimental artifacts. The `v1.1.1` release contains no trained Junkie weights; Junkie claims must cite the separate research artifacts/checkpoints once released:
 - **Core Benchmark JSONs (`benchmarks/`)**:
   - Paper 1: `centroidsteer_upgrade_results.json`, `CENTROIDSTEER_UPGRADE_VALIDATION_REPORT.md`, `optimizer_benchmark_results.json`, `convergence_100_steps_results.json`, `moe_convergence_100_steps_results.json`, `triangular_qr_residual_results.json`
   - Paper 2: `checkpoint_rescue_results.json`, `calm_calibration.json`, `full_model_e2e.json`, `layer_streaming_results.json`, `genuine_unsloth_vs_triune_results.json`, `benchmark_results.json`, `long_context_results.json`, `parallelism_benchmark_results.json`, `moe_ffn_sparse_vs_dense.json`, `mqar_associative_recall_results.json`
@@ -84,7 +84,7 @@ Ensure the `v1.1.0` release tag (`pyproject.toml`, published `SHA256SUMS.txt`) a
   - Preserved checkpoints: `checkpoints/triune_studio_step_36500_rescued.pt` (`step_40555`), `checkpoints/session_state.json`.
 - **Verified Software & Hardware Environment**:
   - `NVIDIA GeForce RTX 5070 Laptop GPU` (`7.93 GiB` VRAM, CC `12.0`), `Python 3.14.7`, `PyTorch 2.14.1+cu132`, `CUDA 13.2`.
-- **Archival DOI (Optional)**: Mint a Zenodo archival DOI tied to the tagged GitHub Release `v1.1.0` after external authorization.
+- **Archival DOI (Optional)**: Mint a Zenodo archival DOI tied to the tagged GitHub Release `v1.1.1` after external authorization.
 
 ---
 

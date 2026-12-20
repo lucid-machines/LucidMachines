@@ -776,7 +776,7 @@ export default function App() {
 
           <a className="announcement page-gutter" href="#junkie">
             <span className="announcement-label">
-              <span className="status-dot" /> v1.1.0 released
+              <span className="status-dot" /> v1.1.1 released
             </span>
             <span>
               Junkie v5: 2.35B NVFP4 MoE resident on one 8 GB RTX 5070 — evaluation in progress.
@@ -813,7 +813,7 @@ export default function App() {
                   active v5 usable campaign runs a full 2.35B NVFP4 Mixture-of-Experts with 640
                   experts resident in ~6.9 GB: dense-core CPT reached 3.4140 validation loss,
                   NVFP4 MoE co-adaptation 3.4289, and chat SFT 1.7526. Downstream evaluation is
-                  still in progress; v1.1.0 does not include trained Junkie weights.
+                  still in progress; v1.1.1 does not include trained Junkie weights.
                 </p>
                 <button
                   ref={modalTrigger}
@@ -1032,7 +1032,7 @@ export default function App() {
                   </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  v1.1.0 Windows builds are not code-signed yet; free SignPath Foundation
+                  v1.1.1 Windows builds are not code-signed yet; free SignPath Foundation
                   signing and a Microsoft Store MSIX package are planned for v1.2.0. Until then
                   SmartScreen may warn. Extract the portable ZIP to a user-writable folder, use
                   the included launcher, and verify the SHA-256 digest against{" "}
@@ -1637,7 +1637,7 @@ export default function App() {
             <div>
               <dt>Release information</dt>
               <dd>
-                v1.1.0 (Dec 2026) is open source and unsigned; no trained weights included.
+                v1.1.1 (Dec 2026) is open source and unsigned; no trained weights included.
                 v1.2.0 plans SignPath signing, Store MSIX, PyPI and winget.
               </dd>
             </div>
