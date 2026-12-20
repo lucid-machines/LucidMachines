@@ -7,7 +7,7 @@ Produces vector PDF and high-DPI PNG plots for:
 3. Measured optimizer state memory footprint across tiers (N=8 90.8M MoE + single-matrix).
 4. MoE centroid steering ablation & ANOVA dispersion decomposition (N=8).
 5. GLA constant-memory decoding & full-model 16k prefill scaling.
-6. Chunked Vocabulary-Projection Cross-Entropy memory scaling vs PyTorch & External Baseline.
+6. Chunked Vocabulary-Projection Cross-Entropy memory scaling vs PyTorch & Unsloth.
 7. Multi-level Parallelism speedups (Async DMA prefetching & Fused QKVG).
 8. Activation-checkpointed LayerStreamingEngine VRAM scaling (102M to 1.5B on 7.93 GiB GPU).
 9. Held-out conformal CALM Pareto frontier (N=85,503) & 4-tier Hadamard NVFP4 quantization.
@@ -371,7 +371,7 @@ def generate_kernel_memory_figure():
         raise ValueError(f"Cross-entropy results missing or empty in {bench_file}")
     tokens = [f"N = {r['tokens']:,}" for r in records]
     pytorch_vram = [r["standard_vram_mb"] for r in records]
-    external_vram = [r["external_vram_mb"] for r in records]
+    unsloth_vram = [r["unsloth_vram_mb"] for r in records]
     triune_vram = [r["triune_vram_mb"] for r in records]
 
     fig, ax = plt.subplots(figsize=(4.6, 2.8), constrained_layout=True)
@@ -389,9 +389,9 @@ def generate_kernel_memory_figure():
     )
     ax.bar(
         x,
-        external_vram,
+        unsloth_vram,
         width,
-        label="External Baseline (2026.10.10)",
+        label="Unsloth (2026.10.10)",
         color="#ff7f0e",
         edgecolor="black",
         linewidth=0.6,

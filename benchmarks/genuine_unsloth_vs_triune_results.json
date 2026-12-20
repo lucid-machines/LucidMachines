@@ -1,6 +1,6 @@
 {
   "schema_version": "2.2.0",
-  "benchmark_type": "external_baseline_vs_triune_head_to_head",
+  "benchmark_type": "genuine_unsloth_vs_triune_head_to_head",
   "timestamp_utc": "2026-11-04 01:27:54 UTC",
   "provenance": {
     "git_commit": "7dcb746801c6ef6b4412eb80a74e8eecf487811e",
@@ -51,7 +51,7 @@
       "train_loss_reduction": 3.875
     },
     {
-      "framework": "external_baseline",
+      "framework": "unsloth",
       "task": "pretrain",
       "model_type": "dense",
       "optimizer": "AdamW8bit",
@@ -183,7 +183,7 @@
       "train_loss_reduction": 0.5
     },
     {
-      "framework": "external_baseline",
+      "framework": "unsloth",
       "task": "finetune",
       "model_type": "dense",
       "optimizer": "AdamW8bit",
