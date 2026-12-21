@@ -4,7 +4,7 @@
 
 **Website:** [https://lucidmachines.co](https://lucidmachines.co) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
 
-**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.1** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural flagship model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
+**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.1** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural research model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
 
 ---
 
@@ -63,7 +63,7 @@ LucidMachines/
 │   └── cli.py                  # Unified CLI (`kcx` primary; `polysom` / `lucid-machines` compat aliases)
 ├── csrc/                       # Native C/AVX2/OpenMP & CUDA Engine (lucid_machines_core.dll / liblucid_machines_core.so)
 ├── studio/                     # Polysom Studio Frontend (studio/src/), .NET 10 WPF Host (studio/windows/) & Installers
-├── models/                     # Triune architecture size templates (`models/configs/triune-*.json`) & `junkie.json` flagship model target
+├── models/                     # Triune architecture size templates (`models/configs/triune-*.json`) & `junkie.json` research model target
 ├── website/                    # React/Vite Project Website (index.html, src/, public/, SVG assets)
 ├── benchmarks/                 # Hardware-verified empirical benchmark reports + M1 CentroidSteer validation report
 ├── papers/                     # Companion LaTeX manuscripts & compiled PDFs (Paper 1: CentroidSteer, Paper 2: Systems)
@@ -173,7 +173,7 @@ kcx plan-memory --vram-gb 8.0
 
 ## Triune Architecture Templates & Inaugural `Junkie` Configurations (`models/configs/`)
 
-**Junkie** is Lucid Machines' inaugural flagship model series built on the **Triune** / **Junkie v2** looped Split-Plasticity MoE architecture, spanning from edge 8 GB Blackwell development configs (`500M -> 1.57B`) to multi-billion scale presets. The current research campaign (Junkie v5 usable) trains a 2.35B NVFP4 MoE on the same 8 GB target; its checkpoints and evaluation artifacts are not yet part of the shipped `v1.1.1` release:
+**Junkie** is Lucid Machines' inaugural research model series built on the **Triune** / **Junkie v2** looped Split-Plasticity MoE architecture, spanning from edge 8 GB Blackwell development configs (`500M -> 1.57B`) to multi-billion scale presets. The current research campaign (Junkie v5 usable) trains a 2.35B NVFP4 MoE on the same 8 GB target; its checkpoints and evaluation artifacts are not yet part of the shipped `v1.1.1` release:
 - **`junkie-v2-500m`** (`494.08M` total / `242.27M` active): Looped Split-Plasticity MoE (`T=2..4`), Conformal CALM+JEV halting, Sleep Consolidation, and `DynamicTokenizer` Hash-Engram + DeltaNet cartridge memory — trained 10k steps to `28.23` PPL on a single 8 GB RTX 5070.
 - **`junkie-v2-1.5b`** (`1.57B` total / `397.28M` active, `34,035` frozen `uint16` dynamic vocab): Depth- and expert-upcycled from `junkie-v2-500m` via `LayerStreamingEngine` + `FP8`/BF16 CPU-GPU streaming for 8 GB VRAM continuous training.
 

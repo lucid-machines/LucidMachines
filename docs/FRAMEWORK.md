@@ -1,6 +1,6 @@
 ﻿# Lucid Machines — Framework Guide
 
-**Lucid Machines** (`lucid_machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem combining a native C/AVX2/CUDA/Triton operator engine (`lucid_machines_core`), **the Triune architecture by Lucid Machines** (**`TriuneTransformer` / `TriuneModel` / `TriuneConfig`**, plus `UniversalTransformer`) prepared to train our first flagship model **Junkie**, and the **Polysom Studio** desktop workstation.
+**Lucid Machines** (`lucid_machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem combining a native C/AVX2/CUDA/Triton operator engine (`lucid_machines_core`), **the Triune architecture by Lucid Machines** (**`TriuneTransformer` / `TriuneModel` / `TriuneConfig`**, plus `UniversalTransformer`) prepared to train our first research model **Junkie**, and the **Polysom Studio** desktop workstation.
 
 ## 3-Tier Refactored Architecture & Repository Layout
 
@@ -39,7 +39,7 @@ Lucid Machines/
 │   ├── src/                    # Web frontend assets (DAG editor, 3D Neuron Scope)
 │   ├── windows/                # Visual Studio WPF + WebView2 native host & C# P/Invoke bridge
 │   └── installer/              # Automated hardware-aware installers
-├── models/                     # Triune architecture templates (`triune-*.json`) & `junkie.json` flagship model target
+├── models/                     # Triune architecture templates (`triune-*.json`) & `junkie.json` research model target
 ├── benchmarks/                 # Hardware-verified empirical benchmark reports
 └── tests/                      # Mathematical invariant, parity, C-ABI, and integration test suites
 ```
@@ -50,7 +50,7 @@ Lucid Machines/
 
 ### 1. Model Architecture (`lucid_machines.model`)
 
-- **`TriuneTransformer` / `TriuneModel` / `TriuneConfig`**: Core 3-tier **Triune** neural architecture by Lucid Machines combining Gated Linear Attention (GLA), Mixture-of-Experts (MoE) with a shared expert, and three variance-matched exit heads (`Reflex`, `Limbic`, `Cortex`), serving as the substrate for **Junkie** (our first flagship model to be trained).
+- **`TriuneTransformer` / `TriuneModel` / `TriuneConfig`**: Core 3-tier **Triune** neural architecture by Lucid Machines combining Gated Linear Attention (GLA), Mixture-of-Experts (MoE) with a shared expert, and three variance-matched exit heads (`Reflex`, `Limbic`, `Cortex`), serving as the substrate for **Junkie** (our first research model to be trained).
 - **`distill_exit_heads(...)` & `exit_distill_coef`**: Cortex-preserving KL self-distillation aligns intermediate `Reflex` and `Limbic` exit heads toward frozen `Cortex` distributions (`torch.equal` Cortex output invariance), integrated both as an inference calibration pass and in `TrainingEngine` `depth_mode="joint"`.
 - **`convert_to_fp8(...)`, `convert_to_nvfp4(...)`, & Hadamard W4A16**: Drop-in post-training weight compression supporting E4M3 `FP8Linear` (`2.0x` compression, `%16`-aligned `torch._scaled_mm`), packed 4-bit E2M1 + 16-element E4M3 block-scaled `NVFP4Linear` (`5.0 b/w = 3.20x` compression; `46.65 MB` across `96` quantized blocks / `78.26M` params on the `90.79M` checkpoint), and Hadamard-rotated W4A16 + protected blocks (`78.88 MB`, `119.106` vs. `126.887` unrotated PPL).
 - **`load_model(name_or_path, **kwargs)` & HuggingFace Bridge (`lucid_machines.export.hf_compat`, `lucid_machines.model.adapters`)**: Instantiates Triune architecture templates (`triune-tiny`, `triune-edge`, `triune-nano`, `triune-base`, `triune-small`, `triune-pro`, `triune-1b`, `triune-2.5b`, `triune-large`, `triune-moe`, `triune-7b`, `triune-frontier`, first flagship target `junkie`, plus legacy shorthand aliases), falls back transparently to `transformers.AutoModelForCausalLM.from_pretrained`, exports standard `TriuneForCausalLM` bundles (`export_to_huggingface`), and attaches `WeightTiedExitProjection` / `EarlyExitManager` early exits to pretrained models.

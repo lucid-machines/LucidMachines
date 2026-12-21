@@ -1,6 +1,6 @@
 # Contributing & Empirical Verification Policy
 
-Thank you for contributing to **Lucid Machines** (`lucid-machines` / the **Triune** architecture `TriuneTransformer` / **Polysom Studio**, building toward our first flagship model **Junkie**). To maintain scientific rigor across model code, custom kernels, benchmarks, papers, and CI, every change must satisfy the engineering, taxonomy, and verification standards below.
+Thank you for contributing to **Lucid Machines** (`lucid-machines` / the **Triune** architecture `TriuneTransformer` / **Polysom Studio**, building toward our first research model **Junkie**). To maintain scientific rigor across model code, custom kernels, benchmarks, papers, and CI, every change must satisfy the engineering, taxonomy, and verification standards below.
 
 ---
 

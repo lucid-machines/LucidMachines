@@ -1,6 +1,6 @@
 ﻿# Lucid Machines — Triune Architecture Configuration Guide
 
-**Triune** models by **Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig`, plus `UniversalTransformer`) are configured via parameter dictionaries, `TriuneConfig` / `UniversalConfig`, or JSON files in `models/configs/triune-*.json` (plus `models/configs/junkie.json` for our first flagship model to be trained **Junkie**). This guide details architectural parameters, structural invariants, and hardware sizing.
+**Triune** models by **Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig`, plus `UniversalTransformer`) are configured via parameter dictionaries, `TriuneConfig` / `UniversalConfig`, or JSON files in `models/configs/triune-*.json` (plus `models/configs/junkie.json` for our first research model to be trained **Junkie**). This guide details architectural parameters, structural invariants, and hardware sizing.
 
 ---
 

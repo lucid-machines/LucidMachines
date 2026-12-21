@@ -1,6 +1,6 @@
 ﻿# Lucid Machines — Mathematical Foundations
 
-This document details the mathematical formulations, invariants, and derivations for **Lucid Machines** (`lucid_machines`) optimization algorithms (`CentroidSteer` Universal Triangular Core and `Muon`), Gated Linear Attention (GLA), differentiable depth routing, and runtime memory bounds for **Triune** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig`) architectures (including our first flagship model to train **Junkie**).
+This document details the mathematical formulations, invariants, and derivations for **Lucid Machines** (`lucid_machines`) optimization algorithms (`CentroidSteer` Universal Triangular Core and `Muon`), Gated Linear Attention (GLA), differentiable depth routing, and runtime memory bounds for **Triune** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig`) architectures (including our first research model to train **Junkie**).
 
 ---
 
