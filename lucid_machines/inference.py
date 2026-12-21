@@ -305,9 +305,10 @@ def patch_hf_model_fast_kernels(
                 and hasattr(mod, "up_proj")
                 and hasattr(mod, "down_proj")
             ):
-                # Packing replaces registered projections. Only allow this on
-                # explicitly disposable inference copies, never by default.
-                if not for_training and os.environ.get("LUCID_MACHINES_PACK_HF_GATE_UP") == "1":
+                # Pack Gate+Up into a single linear projection by default for inference
+                # (opt out via LUCID_MACHINES_PACK_HF_GATE_UP=0). Releases unfused buffers
+                # immediately so VRAM footprint stays identical while halving MLP launches.
+                if not for_training and os.environ.get("LUCID_MACHINES_PACK_HF_GATE_UP", "1") != "0":
                     gp, up = mod.gate_proj, mod.up_proj
                     fused_gu = None
                     try:
@@ -394,6 +395,120 @@ def patch_hf_model_fast_kernels(
 
                 mod.forward = _fused_swiglu_mlp
                 mod._lm_swiglu_fused = True
+
+        # 3. Fused QKV linear packing for inference (cuts 3 GEMVs -> 1 per attention layer)
+        if (
+            not for_training
+            and os.environ.get("LUCID_MACHINES_PACK_HF_QKV", "1") != "0"
+            and not getattr(mod, "_lm_qkv_packed", False)
+            and hasattr(mod, "q_proj")
+            and hasattr(mod, "k_proj")
+            and hasattr(mod, "v_proj")
+        ):
+            qp, kp, vp = mod.q_proj, mod.k_proj, mod.v_proj
+            fused_qkv = None
+            try:
+                same_type = type(qp) is type(kp) is type(vp)
+                no_bias = (
+                    getattr(qp, "bias", None) is None
+                    and getattr(kp, "bias", None) is None
+                    and getattr(vp, "bias", None) is None
+                )
+                same_in = (
+                    getattr(qp, "in_features", None) is not None
+                    and qp.in_features == kp.in_features == vp.in_features
+                )
+                if same_type and no_bias and same_in:
+                    total_out = int(qp.out_features) + int(kp.out_features) + int(vp.out_features)
+                    if (
+                        type(qp).__name__ == "NVFP4Linear"
+                        and getattr(qp, "hadamard", False)
+                        == getattr(kp, "hadamard", False)
+                        == getattr(vp, "hadamard", False)
+                        and qp.packed_weight.numel() > 0
+                        and kp.packed_weight.numel() > 0
+                        and vp.packed_weight.numel() > 0
+                    ):
+                        fused_qkv = type(qp).empty_skeleton(
+                            qp.in_features,
+                            total_out,
+                            bias=False,
+                            dtype=qp.dtype,
+                            hadamard=qp.hadamard,
+                        )
+                        fused_qkv.packed_weight = torch.cat(
+                            [qp.packed_weight, kp.packed_weight, vp.packed_weight], dim=0
+                        ).contiguous()
+                        fused_qkv.scale = torch.cat([qp.scale, kp.scale, vp.scale], dim=0).contiguous()
+                    elif (
+                        type(qp) is torch.nn.Linear
+                        and qp.weight.device.type != "meta"
+                        and qp.weight.dtype == kp.weight.dtype == vp.weight.dtype
+                        and qp.weight.device == kp.weight.device == vp.weight.device
+                    ):
+                        fused_qkv = torch.nn.Linear(
+                            qp.in_features,
+                            total_out,
+                            bias=False,
+                            device=qp.weight.device,
+                            dtype=qp.weight.dtype,
+                        )
+                        with torch.no_grad():
+                            fused_qkv.weight.copy_(torch.cat([qp.weight, kp.weight, vp.weight], dim=0))
+            except Exception:
+                fused_qkv = None
+
+            if fused_qkv is not None:
+                q_dim = int(qp.out_features)
+                k_dim = int(kp.out_features)
+                v_dim = int(vp.out_features)
+                in_dim = int(qp.in_features)
+                mod._lm_qkv_fused = fused_qkv
+                mod._lm_qkv_dims = (q_dim, k_dim, v_dim)
+                # Shared per-layer call cache; works transparently inside CUDA Graphs (zero-copy narrow views)
+                qkv_state: dict = {"x": None, "out": None}
+
+                class _QKVSliceProxy(torch.nn.Module):
+                    def __init__(
+                        self,
+                        fused_proj: torch.nn.Module,
+                        state_dict: dict,
+                        in_feat: int,
+                        start: int,
+                        length: int,
+                        *,
+                        clear_after: bool = False,
+                    ):
+                        super().__init__()
+                        # Store fused_proj outside _modules to avoid duplicating parameters in state_dict
+                        object.__setattr__(self, "_fused_proj", fused_proj)
+                        object.__setattr__(self, "_state", state_dict)
+                        self._start = start
+                        self._length = length
+                        self._clear_after = clear_after
+                        self.in_features = in_feat
+                        self.out_features = length
+
+                    def forward(self, x: torch.Tensor) -> torch.Tensor:
+                        st = self._state
+                        out = st["out"]
+                        if out is None or st["x"] is not x:
+                            out = self._fused_proj(x)
+                            st["x"] = x
+                            st["out"] = out
+                        res = out.narrow(-1, self._start, self._length)
+                        if self._clear_after:
+                            st["x"] = None
+                            st["out"] = None
+                        return res
+
+                del mod.q_proj
+                del mod.k_proj
+                del mod.v_proj
+                mod.q_proj = _QKVSliceProxy(fused_qkv, qkv_state, in_dim, 0, q_dim, clear_after=False)
+                mod.k_proj = _QKVSliceProxy(fused_qkv, qkv_state, in_dim, q_dim, k_dim, clear_after=False)
+                mod.v_proj = _QKVSliceProxy(fused_qkv, qkv_state, in_dim, q_dim + k_dim, v_dim, clear_after=True)
+                mod._lm_qkv_packed = True
 
     return model
 

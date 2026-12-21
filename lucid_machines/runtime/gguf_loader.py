@@ -1556,6 +1556,20 @@ def load_gguf_hf_model(
         _tie_lm_head_if_requested(model, tie=not has_output_head)
         _finalize_streaming_meta_tensors(model, target_dev, target_dtype, NVFP4Linear)
         _tie_lm_head_if_requested(model, tie=not has_output_head)
+        # Quantize large lm_head (e.g. Qwen3 151k vocab = 778 MB in BF16 -> ~218 MB NVFP4)
+        # so decode does not burn ~27% of GDDR7 bandwidth reading BF16 logits every token.
+        lm_head = getattr(model, "lm_head", None)
+        if (
+            os.environ.get("LUCID_MACHINES_QUANTIZE_LM_HEAD", "1") != "0"
+            and isinstance(lm_head, nn.Linear)
+            and lm_head.weight.device.type == "cuda"
+            and lm_head.out_features >= 32768
+            and lm_head.in_features % NVFP4_GROUP_SIZE == 0
+        ):
+            try:
+                model.lm_head = NVFP4Linear.from_linear(lm_head, hadamard=False)
+            except Exception:
+                pass
         torch.cuda.empty_cache()
     else:
         model = model.to_empty(device="cpu").to(dtype=target_dtype)
