@@ -9119,25 +9119,32 @@
       showToast('Renamed conversation');
     };
 
-    const handleDeleteSession = async (sessionId) => {
+    const handleDeleteSession = (sessionId) => {
       if (isGenerating) return showToast('Stop generation before deleting a chat.');
-      if (!confirm('Are you sure you want to delete this conversation?')) return;
-      try {
-        await persistConversation({ id: sessionId }, true);
-      } catch (err) { return showToast(`Delete failed: ${err.message}`); }
-      const remaining = chatSessions.filter(s => s.id !== sessionId);
-      chatDrafts.current.delete(sessionId);
-      setChatSessions(remaining);
+      openConfirmDialog(
+        'Delete Conversation',
+        'Are you sure you want to delete this conversation? This cannot be undone.',
+        async () => {
+          try {
+            await persistConversation({ id: sessionId }, true);
+          } catch (err) { return showToast(`Delete failed: ${err.message}`); }
+          const remaining = chatSessions.filter(s => s.id !== sessionId);
+          chatDrafts.current.delete(sessionId);
+          setChatSessions(remaining);
 
-      if (sessionId === activeSessionId) {
-        if (remaining.length > 0) {
-          setActiveSessionId(remaining[0].id);
-          setMessages(remaining[0].messages || []);
-        } else {
-          handleNewChat();
-        }
-      }
-      showToast('Conversation deleted');
+          if (sessionId === activeSessionId) {
+            if (remaining.length > 0) {
+              setActiveSessionId(remaining[0].id);
+              setMessages(remaining[0].messages || []);
+            } else {
+              handleNewChat();
+            }
+          }
+          showToast('Conversation deleted');
+        },
+        'Delete',
+        true
+      );
     };
 
     // Module Marketplace & System Scan Handlers
@@ -9531,25 +9538,32 @@
       }
     };
 
-    const uninstallModule = async (modId) => {
-      if (!confirm(`Are you sure you want to uninstall module "${modId}"? This will remove all associated files.`)) return;
-      try {
-        const res = await apiFetch('/v1/modules/uninstall', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: modId })
-        });
-        const data = await res.json();
-        if (!res.ok || data.success !== true) {
-          throw new Error(data.message || `Uninstall failed (${res.status})`);
-        }
-        showToast(data.message || 'Module uninstalled');
-        await fetchInstalledModules();
-        await refreshNodeCatalog();
-        await searchMarketplace(moduleSearchQuery, moduleFilter, 'all');
-      } catch (err) {
-        showToast(`Uninstall failed: ${err.message}`);
-      }
+    const uninstallModule = (modId) => {
+      openConfirmDialog(
+        'Uninstall Module',
+        `Are you sure you want to uninstall "${modId}"? This will remove all associated files.`,
+        async () => {
+          try {
+            const res = await apiFetch('/v1/modules/uninstall', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: modId })
+            });
+            const data = await res.json();
+            if (!res.ok || data.success !== true) {
+              throw new Error(data.message || `Uninstall failed (${res.status})`);
+            }
+            showToast(data.message || 'Module uninstalled');
+            await fetchInstalledModules();
+            await refreshNodeCatalog();
+            await searchMarketplace(moduleSearchQuery, moduleFilter, 'all');
+          } catch (err) {
+            showToast(`Uninstall failed: ${err.message}`);
+          }
+        },
+        'Uninstall',
+        true
+      );
     };
 
     const handleScanWorkspacePlugins = async () => {
@@ -9874,26 +9888,31 @@
       }
     };
 
-    const handlePruneProject = async (projectName, keepLatest = 3) => {
-      if (!confirm(`Prune older checkpoints in project "${projectName}"? This will keep the latest ${keepLatest} checkpoints and delete older .pt files to free disk space.`)) {
-        return;
-      }
-      try {
-        const res = await apiFetch('/v1/checkpoints/prune_project', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ project_name: projectName, keep_latest: keepLatest })
-        });
-        const data = await res.json();
-        if (data.status === 'success') {
-          showToast(data.message || `Pruned ${data.deleted} checkpoints, freed ${data.freed_formatted}`);
-          fetchCheckpoints();
-        } else {
-          showToast(data.message || 'Prune failed');
-        }
-      } catch (err) {
-        showToast(`Prune error: ${err.message}`);
-      }
+    const handlePruneProject = (projectName, keepLatest = 3) => {
+      openConfirmDialog(
+        'Prune Older Checkpoints',
+        `Prune older checkpoints in project "${projectName}"? This keeps the latest ${keepLatest} checkpoints and deletes older .pt files to free disk space.`,
+        async () => {
+          try {
+            const res = await apiFetch('/v1/checkpoints/prune_project', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ project_name: projectName, keep_latest: keepLatest })
+            });
+            const data = await res.json();
+            if (data.status === 'success') {
+              showToast(data.message || `Pruned ${data.deleted} checkpoints, freed ${data.freed_formatted}`);
+              fetchCheckpoints();
+            } else {
+              showToast(data.message || 'Prune failed');
+            }
+          } catch (err) {
+            showToast(`Prune error: ${err.message}`);
+          }
+        },
+        'Prune',
+        true
+      );
     };
 
     const handleAssignCheckpointProject = async (ckptPath, targetProject) => {
@@ -9969,24 +9988,31 @@
       }
     };
 
-    const handleDeleteCheckpoint = async (ckptPath) => {
-      if (!confirm(`Are you sure you want to delete checkpoint: ${ckptPath}?`)) return;
-      try {
-        const res = await apiFetch('/v1/checkpoints/delete', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ checkpoint_path: ckptPath })
-        });
-        const data = await res.json();
-        if (data.status === 'success') {
-          showToast(data.message);
-          fetchCheckpoints();
-        } else {
-          showToast(`Delete failed: ${data.message}`);
-        }
-      } catch (err) {
-        showToast(`Delete error: ${err.message}`);
-      }
+    const handleDeleteCheckpoint = (ckptPath) => {
+      openConfirmDialog(
+        'Delete Checkpoint',
+        `Are you sure you want to delete checkpoint "${ckptPath}"? This cannot be undone.`,
+        async () => {
+          try {
+            const res = await apiFetch('/v1/checkpoints/delete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ checkpoint_path: ckptPath })
+            });
+            const data = await res.json();
+            if (data.status === 'success') {
+              showToast(data.message);
+              fetchCheckpoints();
+            } else {
+              showToast(`Delete failed: ${data.message}`);
+            }
+          } catch (err) {
+            showToast(`Delete error: ${err.message}`);
+          }
+        },
+        'Delete',
+        true
+      );
     };
 
     const fetchSavedModels = async () => {
