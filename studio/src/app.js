@@ -1650,7 +1650,7 @@
     );
     const probeHealthz = async (base) => {
       const controller = new AbortController();
-      const tid = setTimeout(() => controller.abort(), 700);
+      const tid = setTimeout(() => controller.abort(), 2500);
       try {
         const res = await fetch(base + '/healthz', { signal: controller.signal });
         if (!res.ok) return null;
@@ -1694,31 +1694,55 @@
     const isRemoteOrigin = (window.location.protocol === 'http:' || window.location.protocol === 'https:') && !isLocalStudioHost(window.location.hostname);
     const apiBase = isRemoteOrigin ? '' : await discoverApiBase();
     if (!isRemoteOrigin && !apiBase) {
-      throw new Error('Polysom Studio backend was not found on localhost ports 8000–8020. Check Studio startup and open the startup log.');
+      throw new Error('Polysom Engine is starting up or not responding. Wait a moment or restart Polysom Studio.');
     }
     const url = apiBase ? (apiBase + path) : path;
+    const method = String(options.method || 'GET').toUpperCase();
+    const isIdempotent = method === 'GET' || method === 'HEAD';
     const send = (token) => {
       const headers = new Headers(options.headers || {});
       if (token) headers.set('Authorization', `Bearer ${token}`);
       return fetch(url, { ...options, headers });
     };
+    const sendWithRetry = async (token) => {
+      const backoffs = isIdempotent ? [0, 350, 900] : [0];
+      let lastErr = null;
+      for (let attempt = 0; attempt < backoffs.length; attempt += 1) {
+        if (backoffs[attempt] > 0) {
+          await new Promise(r => setTimeout(r, backoffs[attempt]));
+        }
+        if (options.signal && options.signal.aborted) {
+          throw new DOMException('Request aborted', 'AbortError');
+        }
+        try {
+          const resp = await send(token);
+          if (isIdempotent && (resp.status === 502 || resp.status === 503 || resp.status === 504) && attempt + 1 < backoffs.length) {
+            continue;
+          }
+          return resp;
+        } catch (err) {
+          lastErr = err;
+          if (err && err.name === 'AbortError') throw err;
+        }
+      }
+      throw lastErr || new Error('connection failed');
+    };
     let response;
     try {
-      response = await send(apiAuthToken);
+      response = await sendWithRetry(apiAuthToken);
     } catch (err) {
-      // The process may have restarted on another Studio-owned port.  Clear
-      // only after a real request failure; normal model work must not cause a
-      // rediscovery sweep.
+      if (err && err.name === 'AbortError') throw err;
       if (!isRemoteOrigin) activeApiBase = '';
-      throw new Error(`Could not reach ${url}: ${err.message || 'connection failed'}. Check that the Studio backend is still running.`);
+      throw new Error(`Polysom Engine is temporarily unreachable (${err.message || 'busy or restarting'}). Retrying on next action.`);
     }
     if (response.status !== 401) return response;
     const token = await requestApiAuthToken();
     if (!token) return response;
     try {
-      response = await send(token);
+      response = await sendWithRetry(token);
     } catch (err) {
-      throw new Error(`Could not reach ${url} after local API authentication: ${err.message || 'connection failed'}. Check the Studio startup log.`);
+      if (err && err.name === 'AbortError') throw err;
+      throw new Error(`Polysom Engine did not respond after authentication (${err.message || 'connection failed'}).`);
     }
     if (response.status === 401) apiAuthToken = '';
     return response;
@@ -14937,8 +14961,10 @@
                               ev.stopPropagation();
                               try {
                                 await navigator.clipboard.writeText(session.id);
-                                showToast('Session ID copied. Use kcx chat --resume <ID> in this workspace.');
-                              } catch (_) { window.prompt('KCX session ID', session.id); }
+                                showToast(`Session ID copied: ${session.id}`);
+                              } catch (_) {
+                                showToast(`Session ID: ${session.id} (use with kcx chat --resume)`);
+                              }
                             }
                           }, renderIcon('copy', 12)),
                           e('button', {

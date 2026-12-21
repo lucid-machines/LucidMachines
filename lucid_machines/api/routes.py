@@ -4486,7 +4486,7 @@ if HAS_FASTAPI:
 
         def _locked_generate(on_text=None) -> Dict[str, Any]:
             raw_lock_timeout = os.environ.get("LUCID_MACHINES_GENERATION_LOCK_TIMEOUT_SECONDS") or os.environ.get(
-                "TRIUNE_GENERATION_LOCK_TIMEOUT_SECONDS", "30"
+                "TRIUNE_GENERATION_LOCK_TIMEOUT_SECONDS", "120"
             )
             lock_timeout = max(5.0, float(raw_lock_timeout))
             if not serving_queue.acquire(timeout=lock_timeout):
@@ -4820,7 +4820,7 @@ if HAS_FASTAPI:
 
         def _locked_anthropic_gen(on_text=None) -> Dict[str, Any]:
             raw_lock_timeout = os.environ.get("LUCID_MACHINES_GENERATION_LOCK_TIMEOUT_SECONDS") or os.environ.get(
-                "TRIUNE_GENERATION_LOCK_TIMEOUT_SECONDS", "30"
+                "TRIUNE_GENERATION_LOCK_TIMEOUT_SECONDS", "120"
             )
             lock_timeout = max(5.0, float(raw_lock_timeout))
             if not serving_queue.acquire(timeout=lock_timeout):
