@@ -900,8 +900,9 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     install_parser.add_argument("-y", "--yes", action="store_true", help="Run unattended without GUI prompt")
 
     # 16. Doctor / Info command
-    update_parser = subparsers.add_parser("update", help="Check for a stable release or upgrade KCX")
-    update_parser.add_argument("--apply", action="store_true", help="Install the verified wheel in this Python environment")
+    update_parser = subparsers.add_parser("update", help="Check for a stable release or upgrade KCX + Polysom Studio")
+    update_parser.add_argument("--apply", action="store_true", help="Install the verified wheel or fast-forward a clean Git checkout")
+    update_parser.add_argument("--force", action="store_true", help="Force re-apply even when already on the latest tag (e.g. hotfix refresh)")
     update_parser.add_argument("--json", action="store_true", help="Print release metadata")
 
     doctor_parser = subparsers.add_parser(
@@ -1460,14 +1461,16 @@ def main() -> None:
             if args.json:
                 import json as update_json
                 print(update_json.dumps(info))
+            elif args.apply and (info["available"] or getattr(args, "force", False)):
+                outcome = install_update(info, force=bool(getattr(args, "force", False)))
+                method = outcome.get("method", "wheel")
+                extra = " (native kernels rebuilt)" if outcome.get("native_rebuilt") else ""
+                print(f"Updated to {info['latest']} via {method}{extra}. Restart KCX / Polysom Studio to use it.")
             elif not info["available"]:
-                print(f"KCX {info['current']} · No newer stable release.")
-            elif args.apply:
-                install_update(info)
-                print(f"Installed {info['latest']}. Restart KCX to use it.")
+                print(f"KCX {info['current']} · No newer stable release (use --apply --force to refresh).")
             else:
                 print(f"KCX {info['current']} -> {info['latest']}  {info['release']}")
-                print("Run kcx update --apply to upgrade a wheel installation.")
+                print("Run kcx update --apply to upgrade KCX and Polysom Studio.")
         except (OSError, ValueError, RuntimeError, KeyError, update_process.CalledProcessError) as exc:
             _cli_fail(str(exc), code=1, use_json=args.json, command="update")
         return

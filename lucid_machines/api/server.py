@@ -361,14 +361,6 @@ def create_app():
 
     if studio_src and studio_src.is_dir():
         print(f"[Studio UI] Mounting static assets from: {studio_src}")
-        # Mount under /static so JS/CSS/images are accessible without
-        # colliding with /v1 or /api paths.
-        app.mount("/static", StaticFiles(directory=str(studio_src)), name="studio_static")
-
-        # Catch-all: serve index.html for the root and any unmatched
-        # path (SPA fallback).  Because this is registered AFTER the
-        # router, API routes always win.
-        index_path = studio_src / "index.html"
         no_cache_headers = {
             "Cache-Control": "no-cache, no-store, must-revalidate",
             "Pragma": "no-cache",
@@ -377,7 +369,27 @@ def create_app():
         static_cache_headers = {
             "Cache-Control": "public, max-age=31536000, immutable",
         }
-        immutable_exts = {".js", ".css", ".svg", ".png", ".ico", ".woff2", ".json", ".map"}
+        # Only cache binary media/fonts immutably; JS/CSS/HTML must always revalidate
+        # so Polysom Studio stays immediately in sync after KCX/framework updates or Ctrl+R.
+        immutable_exts = {".svg", ".png", ".ico", ".woff2"}
+
+        class _SyncedStaticFiles(StaticFiles):
+            async def get_response(self, path: str, scope: Any) -> Any:
+                resp = await super().get_response(path, scope)
+                ext = Path(path).suffix.lower()
+                hdrs = static_cache_headers if ext in immutable_exts else no_cache_headers
+                for k, v in hdrs.items():
+                    resp.headers[k] = v
+                return resp
+
+        # Mount under /static so JS/CSS/images are accessible without
+        # colliding with /v1 or /api paths.
+        app.mount("/static", _SyncedStaticFiles(directory=str(studio_src)), name="studio_static")
+
+        # Catch-all: serve index.html for the root and any unmatched
+        # path (SPA fallback).  Because this is registered AFTER the
+        # router, API routes always win.
+        index_path = studio_src / "index.html"
 
         @app.get("/")
         async def serve_root():

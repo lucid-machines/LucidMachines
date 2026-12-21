@@ -6901,13 +6901,20 @@
       refreshWorkspaceState(true);
     }, []);
 
-    const beginWorkspaceSwitch = () => {
+    const beginWorkspaceSwitch = async () => {
       if (wsSwitching) return false;
       if (wsIsSaving || wsLoopRunning || wsTerminalRunning || wsIsSearching || isGenerating) {
         showToast('Finish the current operation before switching folders.');
         return false;
       }
-      if (hasDirtyFiles && !window.confirm('Switching folders will discard unsaved edits. Continue?')) return false;
+      if (hasDirtyFiles) {
+        const ok = await requestConfirm('Switching folders will discard unsaved edits. Continue?', {
+          title: 'Discard Unsaved Edits?',
+          confirmLabel: 'Switch Folder',
+          danger: true
+        });
+        if (!ok) return false;
+      }
       setWsSwitching(true);
       return true;
     };
@@ -6948,7 +6955,7 @@
         showToast('Enter a workspace folder path to open.');
         return;
       }
-      if (!beginWorkspaceSwitch()) return;
+      if (!(await beginWorkspaceSwitch())) return;
       try {
         const res = await apiFetch('/v1/workspace/open', {
           method: 'POST',
@@ -6966,7 +6973,7 @@
     };
 
     const handleWorkspacePickFolder = async () => {
-      if (!beginWorkspaceSwitch()) return;
+      if (!(await beginWorkspaceSwitch())) return;
       try {
         const res = await apiFetch('/v1/workspace/pick', { method: 'POST' });
         const data = await res.json();

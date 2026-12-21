@@ -11567,8 +11567,8 @@ PARAMETER num_ctx 4096
             return {"status": "error", "available": False, "message": str(exc)}
 
     @router.post("/v1/system/update/apply")
-    async def apply_system_update() -> Dict[str, Any]:
-        """Download, SHA-256 verify, and install the latest stable release wheel in-place."""
+    async def apply_system_update(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Download, SHA-256 verify, and install the latest stable release (wheel or clean git checkout)."""
         from lucid_machines.updates import check_update, install_update
 
         if pytorch_state.is_training or pytorch_state.active_generation_cancel is not None:
@@ -11576,23 +11576,30 @@ PARAMETER num_ctx 4096
                 status_code=409, detail="Pause training or stop active generation before installing updates."
             )
 
+        force_refresh = bool((payload or {}).get("force", False))
+
         def _do_update() -> Dict[str, Any]:
             info = check_update()
-            if not info.get("available"):
+            if not info.get("available") and not force_refresh:
                 return {
                     "status": "up_to_date",
                     "current": info.get("current"),
                     "latest": info.get("latest"),
+                    "install_mode": info.get("install_mode"),
                     "restart_required": False,
                     "message": f"Already running latest stable version ({info.get('current')}).",
                 }
-            install_update(info)
+            outcome = install_update(info, force=force_refresh)
+            method = outcome.get("method", info.get("install_mode", "wheel"))
+            native_note = " + native kernels rebuilt" if outcome.get("native_rebuilt") else ""
             return {
                 "status": "updated",
                 "current": info.get("current"),
                 "latest": info.get("latest"),
+                "install_mode": method,
+                "native_rebuilt": bool(outcome.get("native_rebuilt", False)),
                 "restart_required": True,
-                "message": f"Installed {info.get('latest')} (SHA-256 verified). Restart Polysom Studio to apply.",
+                "message": f"Updated to {info.get('latest')} via {method}{native_note}. Restart Polysom Studio to apply.",
             }
 
         try:

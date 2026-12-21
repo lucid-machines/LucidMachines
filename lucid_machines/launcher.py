@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
+from pathlib import Path
 
 from lucid_machines.cli_ui import COMMAND_GROUPS, _color, render_help_overview
 
@@ -67,6 +67,7 @@ def command_reader(commands, fallback="kcx > ", placeholder="Message KCX", conte
         }),
     )
     from threading import Thread
+
     from lucid_machines.updates import notify
 
     notice = []
@@ -105,6 +106,60 @@ def launch() -> None:
         os.chdir(original)
 
 
+def _probe_studio_engine() -> dict | None:
+    """Fast non-blocking probe for a live Polysom Studio / KCX server on the default connection."""
+    import http.client
+    import json
+    from urllib.parse import urlsplit
+
+    url = "http://127.0.0.1:8000"
+    api_key = os.environ.get("LUCID_MACHINES_API_TOKEN") or ""
+    try:
+        from lucid_machines.connections import resolve_connection
+
+        conn_info = resolve_connection(None)
+        if conn_info and conn_info.get("url"):
+            url = str(conn_info["url"])
+        if conn_info and conn_info.get("api_key"):
+            api_key = str(conn_info["api_key"])
+    except Exception:
+        pass
+
+    parsed = urlsplit(url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 8000)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return None
+    conn = http.client.HTTPConnection(host, port, timeout=0.35)
+    try:
+        headers = {"Authorization": f"Bearer {api_key.strip()}"} if api_key.strip() else {}
+        conn.request("GET", "/healthz", headers=headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return None
+        health = json.loads(resp.read() or b"{}")
+        if health.get("service") != "polysom-studio":
+            return None
+        conn.request("GET", "/v1/status", headers=headers)
+        st_resp = conn.getresponse()
+        status_data = json.loads(st_resp.read() or b"{}") if st_resp.status == 200 else {}
+        active_model = status_data.get("active_model") or status_data.get("model") or None
+        ejected = bool(status_data.get("model_ejected", False))
+        return {
+            "port": port,
+            "api_key": api_key.strip() or None,
+            "active_model": None if ejected else active_model,
+            "weights_loaded": bool(status_data.get("weights_loaded", False)) and not ejected,
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _run_launcher() -> None:
     from lucid_machines.cli import resolve_default_checkpoint
 
@@ -117,6 +172,9 @@ def _run_launcher() -> None:
         except FileNotFoundError:
             return None
 
+    def live_studio():
+        return _probe_studio_engine()
+
     default = project()
     # Windows Terminal normally starts in HOME. Only consider KCX's own
     # source checkout there, never override a deliberately chosen project.
@@ -127,7 +185,20 @@ def _run_launcher() -> None:
             default = project()
             if not default:
                 os.chdir(Path.home())
-    read = command_reader(_COMMANDS, context=lambda: (str(Path.cwd()), model or default))
+
+    def cover_target():
+        if model:
+            return model
+        st = live_studio()
+        if st and st.get("active_model") and st.get("weights_loaded"):
+            return f"Studio :{st['port']} · {st['active_model']}"
+        if default:
+            return default
+        if st:
+            return f"Studio :{st['port']} (no model loaded)"
+        return None
+
+    read = command_reader(_COMMANDS, context=lambda: (str(Path.cwd()), cover_target()))
     while True:
         try:
             line = read().strip()
@@ -155,25 +226,42 @@ def _run_launcher() -> None:
                 default = project()
                 model = None
                 print("Workspace:", Path.cwd())
-                print("Model:", default or "No checkpoint. Use /scan or /model <name>.")
+                print("Model:", cover_target() or "No checkpoint or live Studio model. Use /scan or /model <name>.")
             elif name == "model":
                 if args:
-                    model = None if args == "local" else args
+                    model = None if args in ("local", "studio") else args
                     if not model:
                         default = project()
-                print("Model:", model or default or "No checkpoint. Use /scan or /open.")
+                print("Model:", cover_target() or "No checkpoint or live Studio model. Use /scan or /open.")
                 if not args:
-                    print("Use /model ollama:tag, /model org/repo or /model local. Find models with /scan.")
+                    print("Use /model ollama:tag, /model org/repo, /model studio, or /model local. Find models with /scan.")
             elif name == "resume" and not args:
                 print("Choose an ID below, then type /resume ID.")
                 subprocess.run([sys.executable, "-m", "lucid_machines", "sessions", "--limit", "5"])
             elif not line.startswith("/") or name in ("resume", "send") or (name == "chat" and not args):
                 if not name:
                     draft = line
+                sending = not name or name == "send"
+                # Sync with running Polysom Studio engine when user hasn't forced a separate local model
+                st = live_studio() if (sending and not model and name != "resume") else None
+                if st and st.get("active_model") and st.get("weights_loaded") and draft:
+                    from lucid_machines.engine_client import _request
+
+                    print(f"[Synced with Polysom Studio :{st['port']} · {st['active_model']}]")
+                    _request(
+                        st["port"],
+                        "POST",
+                        "/v1/chat/completions",
+                        {"messages": [{"role": "user", "content": draft}], "stream": True, "max_tokens": 512},
+                        stream=True,
+                        api_key=st.get("api_key"),
+                    )
+                    draft = None
+                    continue
                 if not model and not default:
                     default = project()
                     if not default:
-                        print("No checkpoint in this folder. Use /open <folder> or /scan then /model <name>.")
+                        print("No checkpoint in this folder and no active Polysom Studio model. Use /open <folder>, /launch <model>, or /scan then /model <name>.")
                         if draft:
                             print("Message held locally. Use /send after choosing a model, or /discard.")
                         continue
@@ -182,7 +270,6 @@ def _run_launcher() -> None:
                 options = ["--model", model] if model else []
                 if name == "resume":
                     options += ["--resume", args]
-                sending = not name or name == "send"
                 chat(options, initial_prompt=draft if sending else None)
                 if sending:
                     draft = None
