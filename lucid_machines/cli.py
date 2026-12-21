@@ -461,6 +461,11 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     launch_parser.add_argument("--max-ram-experts", type=int, default=64, help="Warm pinned RAM expert slots (default: 64)")
     launch_parser.add_argument("--cartridge", default=None, help="Seed served Junkie model with a memory cartridge")
     launch_parser.add_argument("--dynamic-tokenizer", default=None, help="Optional DynamicTokenizer rules JSON path")
+    launch_parser.add_argument(
+        "--auto-tier",
+        action="store_true",
+        help="Automatically pick resident GGML/NVFP4 vs NVMe disk-streaming based on model size and GPU VRAM",
+    )
 
     # 2c. Connect command (wire coding agents like Claude Code, OpenCode, Cursor to local server)
     connect_parser = subparsers.add_parser(
@@ -1215,6 +1220,61 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     learn_parser.add_argument("--device", default="auto", help="Execution device (auto, cuda, cpu)")
     learn_parser.add_argument("--json", action="store_true", help="Emit JSON compilation telemetry")
 
+    # 27. Operator Connection / Status / Monitor / Logs commands (PolyStrata / Strata workflow parity)
+    conn_parser = subparsers.add_parser(
+        "connection",
+        help="Manage named local or remote Polysom/KCX server connection profiles",
+    )
+    conn_sub = conn_parser.add_subparsers(dest="conn_action", metavar="ACTION")
+    conn_create = conn_sub.add_parser("create", help="Create or update a named server connection")
+    conn_create.add_argument("name", help="Profile name (e.g. local, work, workstation)")
+    conn_create.add_argument("--url", required=True, help="Base URL (e.g. http://127.0.0.1:8000)")
+    conn_create.add_argument("--api-key", default=None, help="Optional Bearer API key (stored locally, masked in output)")
+    conn_create.add_argument("--default", action="store_true", help="Set as the default connection profile")
+    conn_create.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    conn_list = conn_sub.add_parser("list", help="List saved server connection profiles (secrets masked)")
+    conn_list.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    conn_show = conn_sub.add_parser("show", help="Show a saved connection profile")
+    conn_show.add_argument("name", help="Connection profile name")
+    conn_show.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    conn_rm = conn_sub.add_parser("remove", help="Remove a saved connection profile")
+    conn_rm.add_argument("name", help="Connection profile name")
+    conn_rm.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Inspect live health, active model, VRAM/RAM, prefix KV cache, and expert pager stats",
+    )
+    status_parser.add_argument("--connection", default=None, help="Named connection profile from `kcx connection`")
+    status_parser.add_argument("--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)")
+    status_parser.add_argument("--port", type=int, default=8000, help="Server port (default: 8000)")
+    status_parser.add_argument("--api-key", default=None, help="Optional Bearer token")
+    status_parser.add_argument("--json", action="store_true", help="Emit JSON telemetry")
+
+    monitor_parser = subparsers.add_parser(
+        "monitor",
+        help="Live terminal telemetry monitor for GPU VRAM, Host RAM, prefix cache, and tok/s",
+    )
+    monitor_parser.add_argument("--connection", default=None, help="Named connection profile")
+    monitor_parser.add_argument("--host", default="127.0.0.1", help="Server host (default: 127.0.0.1)")
+    monitor_parser.add_argument("--port", type=int, default=8000, help="Server port (default: 8000)")
+    monitor_parser.add_argument("--api-key", default=None, help="Optional Bearer token")
+    monitor_parser.add_argument("--interval", type=float, default=1.5, help="Refresh interval in seconds (default: 1.5)")
+    monitor_parser.add_argument("--once", action="store_true", help="Capture a single telemetry snapshot and exit")
+    monitor_parser.add_argument("--json", action="store_true", help="Emit newline-delimited JSON snapshots")
+
+    logs_parser = subparsers.add_parser(
+        "logs",
+        help="View or follow local Polysom/KCX runtime logs",
+    )
+    logs_parser.add_argument("--lines", type=int, default=50, help="Number of trailing log lines (default: 50)")
+    logs_parser.add_argument("--follow", action="store_true", help="Stream newly appended log lines")
+    logs_parser.add_argument("--file", default=None, help="Custom log file path (default: ~/.lucid_machines/runtime.log)")
+    logs_parser.add_argument("--json", action="store_true", help="Emit JSONL output")
+
     return parser
 
 
@@ -1518,8 +1578,19 @@ def main() -> None:
 
             try:
                 with status_spinner(f"Preloading model '{raw_m}'..."):
-                    if m_low.startswith("ollama:"):
-                        pytorch_state.load_ollama_model(raw_m)
+                    _wants_polysom_native = bool(
+                        getattr(args, "ggml", False)
+                        or getattr(args, "nvfp4", False)
+                        or getattr(args, "quantize", None)
+                        or getattr(args, "transmute", False)
+                        or getattr(args, "disk_stream", False)
+                        or getattr(args, "auto_tier", False)
+                    )
+                    if m_low.startswith("ollama:") and not _wants_polysom_native:
+                        try:
+                            pytorch_state.load_ollama_model(raw_m)
+                        except Exception:
+                            pytorch_state.load_hf_model(raw_m, quantize="ggml")
                     elif m_path.is_file() and (
                         m_path.suffix.lower() in {".pt", ".pth", ".ckpt"}
                         or (
@@ -1551,10 +1622,27 @@ def main() -> None:
                                 calibrate=bool(getattr(args, "calibrate", False)),
                             )
                         else:
+                            eff_nvfp4 = bool(args.nvfp4)
+                            eff_disk_stream = bool(args.disk_stream)
+                            eff_quant_opt = getattr(args, "quantize", None) or ("ggml" if args.ggml else None)
+                            if getattr(args, "auto_tier", False) and not eff_nvfp4 and not eff_disk_stream and not eff_quant_opt:
+                                try:
+                                    from lucid_machines.runtime import MemoryPlanner
+
+                                    if MemoryPlanner is not None:
+                                        est = MemoryPlanner.estimate_hf_model(target_src)
+                                        rec = str(est.get("recommended_mode", "")).lower()
+                                        if "disk" in rec or "stream" in rec:
+                                            eff_nvfp4 = True
+                                            eff_disk_stream = True
+                                        elif "nvfp4" in rec or "quant" in rec:
+                                            eff_nvfp4 = True
+                                except Exception:
+                                    pass
                             # Preserve the legacy nvfp4/disk_stream contract. In
                             # particular, disk caches must not be quantized twice.
                             options = {
-                                "quantize": getattr(args, "quantize", None) or ("ggml" if args.ggml else None),
+                                "quantize": eff_quant_opt,
                                 "disk_cache_dir": getattr(args, "disk_cache", None),
                                 "quantize_lm_head": getattr(args, "quantize_lm_head", False),
                                 "cartridge_path": getattr(args, "cartridge", None),
@@ -1567,7 +1655,7 @@ def main() -> None:
                                     max_gpu_experts=args.max_gpu_experts, max_ram_experts=args.max_ram_experts,
                                 )
                             pytorch_state.load_hf_model(
-                                target_src, nvfp4=args.nvfp4, disk_stream=args.disk_stream, **options
+                                target_src, nvfp4=eff_nvfp4, disk_stream=eff_disk_stream, **options
                             )
             except Exception as exc:
                 _cli_fail(f"Failed to preload model '{preload_model}': {exc}", code=1)
@@ -1602,6 +1690,168 @@ def main() -> None:
                 border_style="green",
             )
         run_server(host=args.host, port=args.port, concurrency=args.concurrency)
+
+    elif args.command == "connection":
+        from lucid_machines.connections import (
+            create_connection,
+            list_connections,
+            load_connections,
+            remove_connection,
+            sanitize_connection,
+        )
+
+        action = getattr(args, "conn_action", None) or "list"
+        use_json = bool(getattr(args, "json", False))
+        try:
+            if action == "create":
+                entry = create_connection(
+                    args.name,
+                    args.url,
+                    api_key=getattr(args, "api_key", None),
+                    set_default=bool(getattr(args, "default", False)),
+                )
+                if use_json:
+                    _emit_json({"status": "saved", "connection": entry})
+                else:
+                    render_notice(f"Saved connection '{entry['name']}' -> {entry['url']}", level="success")
+            elif action == "remove":
+                removed = remove_connection(args.name)
+                if not removed:
+                    _cli_fail(f"Connection '{args.name}' not found.", code=1, use_json=use_json, command="connection")
+                if use_json:
+                    _emit_json({"status": "removed", "name": args.name})
+                else:
+                    render_notice(f"Removed connection '{args.name}'.", level="success")
+            elif action == "show":
+                store = load_connections()
+                raw = (store.get("connections") or {}).get(args.name)
+                if raw is None:
+                    _cli_fail(f"Connection '{args.name}' not found.", code=1, use_json=use_json, command="connection")
+                sanitized = sanitize_connection(raw, is_default=(store.get("default") == args.name))
+                if use_json:
+                    _emit_json(sanitized)
+                else:
+                    render_kv_panel(f"Connection · {sanitized['name']}", list(sanitized.items()), border_style="cyan")
+            else:
+                items = list_connections()
+                if use_json:
+                    _emit_json({"connections": items})
+                elif not items:
+                    render_notice(
+                        f"No saved connections. Create one with `{prog} connection create local --url http://127.0.0.1:8000`.",
+                        level="info",
+                    )
+                else:
+                    rows = [
+                        (
+                            f"{c['name']}{' *' if c['default'] else ''}",
+                            f"{c['url']}  (key: {c['api_key_masked'] or 'none'})",
+                        )
+                        for c in items
+                    ]
+                    render_kv_panel("Saved Connections", rows, border_style="cyan")
+        except (OSError, ValueError, KeyError) as exc:
+            _cli_fail(str(exc), code=1, use_json=use_json, command="connection")
+
+    elif args.command in ("status", "monitor"):
+        import time as _time
+
+        from lucid_machines.connections import fetch_server_status, resolve_endpoint
+
+        use_json = bool(getattr(args, "json", False))
+        try:
+            base_url, tok, label = resolve_endpoint(
+                connection=getattr(args, "connection", None),
+                host=args.host,
+                port=args.port,
+                api_key=getattr(args, "api_key", None),
+            )
+        except KeyError as exc:
+            _cli_fail(str(exc), code=1, use_json=use_json, command=args.command)
+
+        def _render_snap(snap: dict[str, Any]) -> None:
+            if use_json:
+                _emit_json(snap)
+                return
+            if not snap.get("reachable"):
+                render_notice(
+                    f"Server unreachable at {base_url} ({snap.get('error') or 'no response'}). Start with `{prog} launch <model>`.",
+                    level="warning",
+                )
+                return
+            tel = snap.get("telemetry") or {}
+            vram = tel.get("vram") or {}
+            ram = tel.get("ram") or {}
+            pc = tel.get("prefix_cache") or {}
+            ep = tel.get("expert_pager") or {}
+            last_inf = tel.get("last_inference") or {}
+            rows: list[tuple[str, Any]] = [
+                ("Endpoint", base_url),
+                ("Active Model", tel.get("active_model") or "none"),
+                ("Runtime", tel.get("runtime") or "pytorch"),
+                ("GPU", f"{tel.get('device_name', 'CPU')} · {vram.get('allocated_gb', 0.0):.2f} / {vram.get('total_gb', 0.0):.2f} GiB VRAM"),
+            ]
+            if ram.get("total_gb"):
+                rows.append(("Host RAM", f"{ram.get('used_gb', 0.0):.2f} / {ram.get('total_gb', 0.0):.2f} GiB ({ram.get('percent', 0.0):.1f}%)"))
+            if pc:
+                rows.append(("Prefix KV Cache", f"hits={pc.get('hits', 0)} · reused={pc.get('tokens_reused', 0)} tok"))
+            if ep:
+                rows.append(("Expert Pager", f"gpu_hits={ep.get('gpu_hits', 0)} · ram_hits={ep.get('ram_hits', 0)} · misses={ep.get('misses', 0)}"))
+            if last_inf:
+                rows.append(("Last Inference", f"{last_inf.get('tokens_per_second', 0):.1f} tok/s · TTFT {last_inf.get('ttft_ms', 0):.1f} ms"))
+            render_kv_panel(f"Polysom Server Status · {label}", rows, border_style="green")
+
+        if args.command == "status" or getattr(args, "once", False):
+            snap = fetch_server_status(base_url, api_key=tok)
+            _render_snap(snap)
+            if not snap.get("reachable"):
+                sys.exit(1)
+        else:
+            interval = max(0.25, float(getattr(args, "interval", 1.5)))
+            try:
+                while True:
+                    snap = fetch_server_status(base_url, api_key=tok)
+                    _render_snap(snap)
+                    _time.sleep(interval)
+            except KeyboardInterrupt:
+                return
+
+    elif args.command == "logs":
+        import time as _time
+
+        from lucid_machines.connections import _DEFAULT_LOG_FILE, tail_log_lines
+
+        log_path = Path(args.file).expanduser() if getattr(args, "file", None) else _DEFAULT_LOG_FILE
+        use_json = bool(getattr(args, "json", False))
+        lines = tail_log_lines(log_path, lines=int(getattr(args, "lines", 50)))
+        if not lines and not getattr(args, "follow", False):
+            if use_json:
+                _emit_json({"file": str(log_path), "lines": []})
+            else:
+                render_notice(f"No runtime logs found at {log_path}.", level="info")
+        else:
+            for ln in lines:
+                if use_json:
+                    _emit_json({"line": ln})
+                else:
+                    print(ln)
+            if getattr(args, "follow", False):
+                pos = log_path.stat().st_size if log_path.is_file() else 0
+                try:
+                    while True:
+                        if log_path.is_file() and log_path.stat().st_size > pos:
+                            with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                                fh.seek(pos)
+                                chunk = fh.read()
+                                pos = fh.tell()
+                            for ln in chunk.splitlines():
+                                if use_json:
+                                    _emit_json({"line": ln})
+                                else:
+                                    print(ln, flush=True)
+                        _time.sleep(0.5)
+                except KeyboardInterrupt:
+                    return
 
     elif args.command == "connect":
         import urllib.request as _urlreq

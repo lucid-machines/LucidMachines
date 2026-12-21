@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 
 const manifestUrl = new URL("../release-manifest.json", import.meta.url);
@@ -59,4 +60,18 @@ for (const expected of expectedAssets) {
   }
 }
 
-console.log(`Verified ${expectedAssets.length} published release artifacts for ${manifest.repository}@${manifest.tag}.`);
+for (const asset of manifest.assets) {
+  if (!asset.filename.endsWith(".pdf")) continue;
+  for (const relDir of ["../public/papers/", "../papers/"]) {
+    const localUrl = new URL(`${relDir}${asset.filename}`, import.meta.url);
+    const localBytes = await readFile(localUrl);
+    const localDigest = createHash("sha256").update(localBytes).digest("hex").toLowerCase();
+    if (localDigest !== asset.sha256.toLowerCase()) {
+      throw new Error(
+        `Local ${relDir}${asset.filename} digest (${localDigest}) does not match release-manifest.json (${asset.sha256}).`,
+      );
+    }
+  }
+}
+
+console.log(`Verified ${expectedAssets.length} published release artifacts and local paper PDFs for ${manifest.repository}@${manifest.tag}.`);

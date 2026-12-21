@@ -691,6 +691,25 @@ def main() -> None:
     log_step(4, TOTAL_STEPS, "Installing Studio IDE & Framework Dependencies")
     install_dependencies(py_bin)
 
+    # Step 4b: Automatically compile native C++/AVX2/CUDA ABI library when a local compiler is available
+    build_native_script = WORKSPACE_ROOT / "csrc" / "build_native.py"
+    if build_native_script.is_file():
+        log_info("Attempting automatic native C++/SIMD core build (csrc/build_native.py)...")
+        try:
+            res_nat = subprocess.run(
+                [str(py_bin), str(build_native_script)],
+                cwd=str(WORKSPACE_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res_nat.returncode == 0:
+                log_info("Built native C++/SIMD core library automatically.")
+            else:
+                log_info("Native C++ compiler not detected or skipped — Triton/PyTorch fallback active.")
+        except Exception:
+            log_info("Skipped optional native C++ core build — Triton/PyTorch fallback active.")
+
     # Step 5: Desktop Shortcuts & Launchers
     log_step(5, TOTAL_STEPS, "Configuring Launchers, Shortcuts & Global CLI PATH")
     create_desktop_shortcut(hw, create_shortcuts=not args.no_shortcuts)

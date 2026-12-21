@@ -5884,7 +5884,7 @@
       ? `in ${scannerSummary.scan_ms}ms`
       : 'cached';
 
-    return e('div', {
+    const modalEl = e('div', {
       role: 'dialog',
       'aria-modal': 'true',
       'aria-label': 'PC Model Scanner',
@@ -5892,7 +5892,7 @@
       style: {
         position: 'fixed',
         inset: 0,
-        zIndex: 9999,
+        zIndex: 99999,
         background: 'rgba(10, 12, 16, 0.72)',
         backdropFilter: 'blur(6px)',
         display: 'flex',
@@ -6011,7 +6011,9 @@
                 : 'No matching models found. Try clearing the search filter or adding a custom folder path above.'
             ) :
             filtered.map((m, idx) => {
-              const canLoad = m.can_load_direct !== false && m.has_weights !== false && !['ollama', 'gguf'].includes(m.kind) && !['ollama', 'gguf'].includes(m.source);
+              const isGgufOrOllama = ['ollama', 'gguf'].includes(m.kind) || ['ollama', 'gguf'].includes(m.source);
+              const isEncoderOnly = /\b(bert|roberta|deberta|electra|bge-|e5-|mpnet|minilm)\b/i.test(String(m.name || m.id || ''));
+              const canLoad = m.can_load_direct !== false && m.has_weights !== false && !isGgufOrOllama && !isEncoderOnly;
               const specChips = [
                 m.num_layers ? `${m.num_layers}L` : null,
                 m.hidden_dim ? `${m.hidden_dim}D` : null,
@@ -6040,6 +6042,7 @@
                       className: 'badge-folder',
                       style: { textTransform: 'uppercase', fontSize: '10px', fontWeight: 700 }
                     }, m.source || m.kind || 'local'),
+                    isEncoderOnly && e('span', { className: 'model-spec-chip', style: { fontSize: '10px', padding: '1px 6px', color: 'var(--text-muted)' } }, 'Encoder-only'),
                     specChips.map((chip, cIdx) =>
                       e('span', { key: cIdx, className: 'model-spec-chip', style: { fontSize: '10.5px', padding: '1px 6px' } }, chip)
                     )
@@ -6047,6 +6050,28 @@
                   e('div', { style: { fontSize: '11px', color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', marginTop: '3px', wordBreak: 'break-all' } }, m.path || m.id)
                 ),
                 e('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' } },
+                  isGgufOrOllama && !isEncoderOnly && e('button', {
+                    type: 'button',
+                    className: 'btn-transmute-action',
+                    disabled: isLoadingSavedModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--primary)', color: 'var(--primary-contrast, #ffffff)', fontWeight: 700 },
+                    title: 'Load GGUF directly into Polysom Triton-GGML engine on GPU (fast, zero Ollama dependency)',
+                    onClick: () => {
+                      onClose();
+                      onLoadSavedModel(m.id, { quantize: 'ggml' });
+                    }
+                  }, 'Load GGML'),
+                  isGgufOrOllama && !isEncoderOnly && e('button', {
+                    type: 'button',
+                    className: 'btn-sec',
+                    disabled: isLoadingSavedModel,
+                    style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-violet, #a78bfa)', fontWeight: 600 },
+                    title: 'Quantize & load GGUF directly into Polysom 4-bit NVFP4 kernels',
+                    onClick: () => {
+                      onClose();
+                      onLoadSavedModel(m.id, { nvfp4: true, quantize: 'nvfp4' });
+                    }
+                  }, 'Load NVFP4'),
                   m.ollama_running && e('button', {
                     type: 'button',
                     className: 'btn-sec',
@@ -6081,41 +6106,26 @@
                       onLoadSavedModel(m.id, { nvfp4: true, diskStream: true });
                     }
                   }, 'Stream NVFP4'),
-                  m.has_weights !== false && ['ollama', 'gguf', 'hf_local', 'hf_cache', 'huggingface', 'vllm', 'hermes'].includes(m.kind) && e('button', {
+                  !isEncoderOnly && m.has_weights !== false && ['ollama', 'gguf', 'hf_local', 'hf_cache', 'huggingface', 'vllm', 'hermes'].includes(m.kind) && e('button', {
                     type: 'button',
-                    className: 'btn-transmute-action',
+                    className: 'btn-sec',
                     disabled: isUpgradingModel,
-                    style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--primary)', color: 'var(--primary-contrast, #ffffff)' },
+                    style: { padding: '4px 10px', fontSize: '11.5px', color: 'var(--accent-amber, #f59e0b)', fontWeight: 600 },
                     title: 'Load real weights with Triune 3-tier Reflex/Limbic/Cortex early-exit heads and open Chat',
                     onClick: () => {
                       onClose();
-                      onUpgradeModel(m.id, true, { transferWeights: true, transferMode: upgradeTransferMode });
+                      onUpgradeModel(m.id, true, { transferWeights: true, transferMode: 'early_exit', quantize: isGgufOrOllama ? 'nvfp4' : undefined });
                     }
-                  }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transfer Weights & Run']),
-                  e('button', {
-                    type: 'button',
-                    className: 'btn-transmute-action',
-                    style: { padding: '4px 10px', fontSize: '11.5px' },
-                    onClick: () => {
-                      onClose();
-                      onUpgradeModel(m.id, false, null, true);
-                    }
-                  }, [renderIcon('branch', 11, { marginRight: '4px' }), 'Transmute']),
-                  e('button', {
-                    type: 'button',
-                    className: 'btn-transmute-action',
-                    style: { padding: '4px 10px', fontSize: '11.5px', background: 'var(--accent-olive)', color: '#fff' },
-                    onClick: () => {
-                      onClose();
-                      onUpgradeModel(m.id, true, null, true);
-                    }
-                  }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transmute & Run'])
+                  }, [renderIcon('bolt', 11, { marginRight: '4px' }), 'Transmute (3-Tier)'])
                 )
               );
             })
         )
       )
     );
+    return (typeof ReactDOM !== 'undefined' && ReactDOM.createPortal && typeof document !== 'undefined' && document.body)
+      ? ReactDOM.createPortal(modalEl, document.body)
+      : modalEl;
   });
 
   function PolysomStudio() {
@@ -7715,6 +7725,9 @@
     const [marketplaceError, setMarketplaceError] = useState('');
     const [installedModules, setInstalledModules] = useState([]);
     const [availableUpdates, setAvailableUpdates] = useState([]);
+    const [studioUpdateInfo, setStudioUpdateInfo] = useState(null);
+    const [isCheckingStudioUpdate, setIsCheckingStudioUpdate] = useState(false);
+    const [isInstallingStudioUpdate, setIsInstallingStudioUpdate] = useState(false);
     const [isSearchingModules, setIsSearchingModules] = useState(false);
     const [marketplaceSubTab, setMarketplaceSubTab] = useState('installed');
     const [repoCloneUrl, setRepoCloneUrl] = useState('');
@@ -7982,9 +7995,13 @@
               setWeightsLoaded(true);
               setActiveCheckpointName(data.checkpoint || targetModel);
               setInspectorTargetModel('active');
-              showToast(data.message || `Transferred real weights from ${targetModel} into ${nextActiveId} (${data.activation_kind || '3-tier'}).`);
-              setActiveTab('chat');
-              setPlaygroundMode('chat');
+              if (data.needs_distillation || transferMode === 'native_distill') {
+                showToast('Native surgical skeleton loaded — click "Distill Active" to align GLA/MoE layers before chatting.');
+              } else {
+                showToast(data.message || `Transferred real weights from ${targetModel} into ${nextActiveId} (${data.activation_kind || '3-tier'}).`);
+                setActiveTab('chat');
+                setPlaygroundMode('chat');
+              }
             } else {
               setWeightsLoaded(false);
               setActiveCheckpointName(null);
@@ -13678,7 +13695,6 @@
 
     const handleEjectModel = async () => {
       if (isEjectingModel || isTraining || isGenerating || isLoadingSavedModel) return;
-      if (!window.confirm('Eject the active local model? Save any training progress you want to keep first. Checkpoint files will not be deleted.')) return;
       setIsEjectingModel(true);
       try {
         const res = await apiFetch('/v1/models/unload', { method: 'POST' });
@@ -13690,11 +13706,52 @@
         setActiveCheckpointName(null);
         setActiveAdapter(null);
         setModelEjected(true);
-        showToast('Local model ejected. Select a model to use local inference again.');
+        if (data.vram) {
+          setGpuTelemetry(prev => prev ? { ...prev, vram: data.vram, weights_loaded: false } : prev);
+        }
+        showToast('Model ejected & VRAM freed (checkpoint files untouched).');
       } catch (err) {
         showToast(`Could not eject model: ${err.message || 'backend request failed'}`);
       } finally {
         setIsEjectingModel(false);
+      }
+    };
+
+    const handleCheckStudioUpdate = async () => {
+      setIsCheckingStudioUpdate(true);
+      try {
+        const res = await apiFetch('/v1/system/update/check');
+        const data = await res.json().catch(() => ({}));
+        setStudioUpdateInfo(data);
+        if (data.status === 'error') {
+          showToast(`Update check failed: ${data.message || 'unreachable'}`);
+        } else if (data.available) {
+          showToast(`Update available: ${data.current} -> ${data.latest}`);
+        } else {
+          showToast(`Polysom Studio & KCX ${data.current || ''} is up to date.`);
+        }
+      } catch (err) {
+        showToast(`Update check error: ${err.message}`);
+      } finally {
+        setIsCheckingStudioUpdate(false);
+      }
+    };
+
+    const handleInstallStudioUpdate = async () => {
+      setIsInstallingStudioUpdate(true);
+      showToast('Downloading, verifying SHA-256, and installing latest release…');
+      try {
+        const res = await apiFetch('/v1/system/update/apply', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || data.message || `Update failed (${res.status})`);
+        }
+        setStudioUpdateInfo(prev => ({ ...(prev || {}), ...data, available: false }));
+        showToast(data.message || 'Update installed! Restart Polysom Studio to apply.');
+      } catch (err) {
+        showToast(`In-app update failed: ${err.message}`);
+      } finally {
+        setIsInstallingStudioUpdate(false);
       }
     };
 
@@ -19192,10 +19249,10 @@
                         style: { background: 'var(--accent-olive)', color: '#fff' },
                         onClick: () => handleUpgradeModel(effectiveTarget, true),
                         disabled: isUpgradingModel || !effectiveTarget,
-                        title: 'Transmute layers and activate fresh Triune skeleton in engine'
+                        title: 'Create a fresh UNTRAINED Triune architecture skeleton (random weights — for training from scratch, not chatting)'
                       }, [
                         renderIcon('bolt', 13, { marginRight: '4px' }),
-                        isUpgradingModel ? 'Transmuting & Activating…' : 'Transmute & Run'
+                        isUpgradingModel ? 'Building Skeleton…' : 'Create Untrained Skeleton'
                       ]),
                       e('button', {
                         className: 'btn-transmute-action',
@@ -20672,6 +20729,39 @@
                     onChange: ev => setSystemConfig({ ...systemConfig, auto_check_updates: ev.target.checked })
                   }),
                   e('label', { htmlFor: 'chk_updates', style: { cursor: 'pointer', fontSize: '13px' } }, 'Automatically check for module & stack updates on startup')
+                ),
+                e('div', {
+                  className: 'field-group',
+                  style: { gridColumn: '1 / -1', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', padding: '12px 14px', background: 'var(--bg-surface)', border: '1px solid var(--border-color)', borderRadius: '8px', marginTop: '8px' }
+                },
+                  e('div', { style: { fontSize: '12.5px', color: 'var(--text-main)' } },
+                    e('strong', null, 'In-App Software Updates: '),
+                    studioUpdateInfo
+                      ? (studioUpdateInfo.restart_required
+                          ? `Installed ${studioUpdateInfo.latest} (SHA-256 verified) — restart Polysom Studio to apply.`
+                          : (studioUpdateInfo.available
+                              ? `New version available: ${studioUpdateInfo.current} → ${studioUpdateInfo.latest}`
+                              : (studioUpdateInfo.status === 'error'
+                                  ? `Check failed: ${studioUpdateInfo.message || 'offline'}`
+                                  : `Up to date (${studioUpdateInfo.current || 'v1.1.1'}).`)))
+                      : 'Check GitHub Releases & install SHA-256 verified updates directly inside Studio.'
+                  ),
+                  e('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } },
+                    e('button', {
+                      type: 'button',
+                      className: 'btn-sec',
+                      style: { padding: '6px 12px', fontSize: '12px', fontWeight: 600 },
+                      disabled: isCheckingStudioUpdate || isInstallingStudioUpdate,
+                      onClick: handleCheckStudioUpdate
+                    }, isCheckingStudioUpdate ? 'Checking…' : 'Check for Updates'),
+                    studioUpdateInfo && studioUpdateInfo.available && e('button', {
+                      type: 'button',
+                      className: 'btn-transmute-action',
+                      style: { padding: '6px 12px', fontSize: '12px', background: 'var(--primary)', color: '#fff', fontWeight: 700 },
+                      disabled: isInstallingStudioUpdate,
+                      onClick: handleInstallStudioUpdate
+                    }, isInstallingStudioUpdate ? 'Installing…' : `Install ${studioUpdateInfo.latest}`)
+                  )
                 )
               ),
               e('button', {

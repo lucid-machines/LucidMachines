@@ -1030,9 +1030,17 @@ export default function App() {
                   >
                     Download Windows portable bundle <Arrow />
                   </a>
+                  <a
+                    className="release-cta-link secondary"
+                    href={`${releaseDownloadBase}/${pythonWheel.filename}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {pythonWheel.filename} <Arrow />
+                  </a>
                 </div>
                 <p className="release-smartscreen-note">
-                  v1.1.1 Windows builds are not code-signed yet; free SignPath Foundation
+                  {releaseManifest.tag} Windows builds are not code-signed yet; free SignPath Foundation
                   signing and a Microsoft Store MSIX package are planned for v1.2.0. Until then
                   SmartScreen may warn. Extract the portable ZIP to a user-writable folder, use
                   the included launcher, and verify the SHA-256 digest against{" "}
@@ -1047,7 +1055,11 @@ export default function App() {
                 </p>
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
-                    <code>{`Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}</code>
+                    <code>
+                      {windowsInstaller
+                        ? `Get-FileHash .\\${windowsInstaller.filename} -Algorithm SHA256\nGet-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`
+                        : `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}
+                    </code>
                   </pre>
                   <button
                     type="button"
@@ -1055,7 +1067,9 @@ export default function App() {
                     onClick={() =>
                       handleCopyText(
                         "cmd-windows",
-                        `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`,
+                        windowsInstaller
+                          ? `Get-FileHash .\\${windowsInstaller.filename} -Algorithm SHA256\nGet-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`
+                          : `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`,
                       )
                     }
                   >
@@ -1159,6 +1173,14 @@ export default function App() {
                 <p className="release-smartscreen-note">
                   Extract the portable Linux AppDir bundle, run the installer script, or install
                   the Python wheel directly. Linux builds are also unsigned; verify integrity
+                  against{" "}
+                  <a
+                    href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {releaseManifest.checksumFilename}
+                  </a>{" "}
                   with <code>sha256sum -c {releaseManifest.checksumFilename}</code> before
                   launching.
                 </p>

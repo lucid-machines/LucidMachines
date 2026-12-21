@@ -1226,6 +1226,18 @@ if HAS_FASTAPI:
                     release_cuda_graph_runner(self.model)
                 except Exception:
                     pass
+                exit_mgr = getattr(self.model, "_exit_manager", None) or getattr(self.model, "_early_exit_manager", None)
+                if exit_mgr is not None:
+                    try:
+                        if hasattr(exit_mgr, "remove_hooks"):
+                            exit_mgr.remove_hooks()
+                        exit_mgr.model = None
+                    except Exception:
+                        pass
+                try:
+                    self.model.to("cpu")
+                except Exception:
+                    pass
             if getattr(self, "neuron_scope", None) is not None:
                 try:
                     self.neuron_scope.detach()
@@ -1819,18 +1831,8 @@ if HAS_FASTAPI:
             """Load a Hugging Face repo, local CausalLM directory, or NVFP4 disk cache."""
             from lucid_machines.inference import load_model_for_inference
 
-            for eng_attr in ("_streaming_engine", "_disk_streaming_engine"):
-                prev_eng = getattr(getattr(self, "model", None), eng_attr, None)
-                if prev_eng is not None and hasattr(prev_eng, "detach"):
-                    try:
-                        prev_eng.detach()
-                    except Exception:
-                        pass
-            if getattr(self, "neuron_scope", None) is not None:
-                try:
-                    self.neuron_scope.detach()
-                except Exception:
-                    pass
+            with self.worker_lock:
+                self._release_active_model_vram()
 
             self.optimizer = None
             self.active_adapter = None
@@ -1877,7 +1879,12 @@ if HAS_FASTAPI:
             self.weights_loaded = True
             self.model_ejected = False
             self.explicit_architecture_active = False
-            self.active_runtime = "pytorch"
+            runtime_label = (
+                "ggml"
+                if (metadata or {}).get("quantized_ggml")
+                else ("nvfp4" if ((metadata or {}).get("quantized_nvfp4") or nvfp4 or disk_stream) else "pytorch")
+            )
+            self.active_runtime = runtime_label
             self.ollama_model_tag = None
             self.step = 0
             self.total_tokens_trained = 0
@@ -1912,11 +1919,6 @@ if HAS_FASTAPI:
                 "metadata": {k: str(v) for k, v in (metadata or {}).items() if k != "streaming_engine"},
             }
             self._save_persisted_session_state()
-            runtime_label = (
-                "ggml"
-                if (metadata or {}).get("quantized_ggml")
-                else ("nvfp4" if ((metadata or {}).get("quantized_nvfp4") or nvfp4 or disk_stream) else "pytorch")
-            )
             return {
                 "checkpoint": self.active_checkpoint,
                 "step": 0,
@@ -2137,7 +2139,11 @@ if HAS_FASTAPI:
                 self._pad_id = pad_id
                 self._eos_id = eos_id
                 self.optimizer = None
-                self.active_runtime = "pytorch"
+                self.active_runtime = (
+                    "ggml"
+                    if (metadata or {}).get("quantized_ggml")
+                    else ("nvfp4" if ((metadata or {}).get("quantized_nvfp4") or quantize == "nvfp4" or disk_stream) else "pytorch")
+                )
                 self.ollama_model_tag = None
                 self.active_checkpoint = ckpt_label
                 self.active_model_id = active_model_id or f"triune-{slug_base or 'transmuted'}"
@@ -4947,10 +4953,14 @@ if HAS_FASTAPI:
                                 }
                                 yield f"event: content_block_delta\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                             out_toks = int(result.get("tokens_count") or max(1, len(final_text) // 4))
+                            cache_read = int(result.get("prefix_cached_tokens") or 0)
+                            delta_usage: Dict[str, int] = {"output_tokens": out_toks}
+                            if cache_read > 0:
+                                delta_usage["cache_read_input_tokens"] = cache_read
                             yield f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n"
                             yield (
                                 "event: message_delta\n"
-                                f"data: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': {'output_tokens': out_toks}})}\n\n"
+                                f"data: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': stop_reason, 'stop_sequence': None}, 'usage': delta_usage})}\n\n"
                             )
                             yield f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n"
                             break
@@ -4973,6 +4983,10 @@ if HAS_FASTAPI:
 
         final_text, stop_reason = _trim_stops(str(res.get("text", "")))
         out_toks = int(res.get("tokens_count") or max(1, len(final_text) // 4))
+        cache_read = int(res.get("prefix_cached_tokens") or 0)
+        usage_out: Dict[str, int] = {"input_tokens": in_est, "output_tokens": out_toks}
+        if cache_read > 0:
+            usage_out["cache_read_input_tokens"] = cache_read
         return {
             "id": msg_id,
             "type": "message",
@@ -4981,7 +4995,7 @@ if HAS_FASTAPI:
             "content": [{"type": "text", "text": final_text}],
             "stop_reason": "max_tokens" if out_toks >= req.max_tokens and stop_reason == "end_turn" else stop_reason,
             "stop_sequence": None,
-            "usage": {"input_tokens": in_est, "output_tokens": out_toks},
+            "usage": usage_out,
         }
 
     @router.post("/v1/chat/cancel")
@@ -6010,7 +6024,16 @@ if HAS_FASTAPI:
                     pytorch_state._save_persisted_session_state()
                 except Exception:
                     pass
-                return {"status": "unloaded", "weights_loaded": False}
+                vram_after = VRAMProfiler.get_vram_stats()
+                return {
+                    "status": "unloaded",
+                    "weights_loaded": False,
+                    "vram": {
+                        "allocated_gb": float(vram_after.get("allocated_gb", 0.0)),
+                        "reserved_gb": float(vram_after.get("reserved_gb", 0.0)),
+                        "total_gb": float(vram_after.get("total_gb", 0.0)),
+                    },
+                }
             finally:
                 pytorch_state.worker_lock.release()
 
@@ -11506,5 +11529,50 @@ PARAMETER num_ctx 4096
             pass
         finally:
             telemetry_manager.disconnect(websocket)
+
+    @router.get("/v1/system/update/check")
+    async def check_system_update() -> Dict[str, Any]:
+        """Check GitHub Releases for a newer stable Polysom Studio / KCX release."""
+        from lucid_machines.updates import check_update
+
+        try:
+            info = await asyncio.to_thread(check_update)
+            return {"status": "ok", **info}
+        except Exception as exc:
+            return {"status": "error", "available": False, "message": str(exc)}
+
+    @router.post("/v1/system/update/apply")
+    async def apply_system_update() -> Dict[str, Any]:
+        """Download, SHA-256 verify, and install the latest stable release wheel in-place."""
+        from lucid_machines.updates import check_update, install_update
+
+        if pytorch_state.is_training or pytorch_state.active_generation_cancel is not None:
+            raise HTTPException(
+                status_code=409, detail="Pause training or stop active generation before installing updates."
+            )
+
+        def _do_update() -> Dict[str, Any]:
+            info = check_update()
+            if not info.get("available"):
+                return {
+                    "status": "up_to_date",
+                    "current": info.get("current"),
+                    "latest": info.get("latest"),
+                    "restart_required": False,
+                    "message": f"Already running latest stable version ({info.get('current')}).",
+                }
+            install_update(info)
+            return {
+                "status": "updated",
+                "current": info.get("current"),
+                "latest": info.get("latest"),
+                "restart_required": True,
+                "message": f"Installed {info.get('latest')} (SHA-256 verified). Restart Polysom Studio to apply.",
+            }
+
+        try:
+            return await asyncio.to_thread(_do_update)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Update failed: {exc}") from exc
 else:
     router = None

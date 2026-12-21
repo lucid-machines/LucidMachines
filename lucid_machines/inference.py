@@ -1237,14 +1237,15 @@ def _forward_generation_step(model, ids_step: torch.Tensor, cache, force_depth: 
 
             selected_logits = cortex_logits
             chosen_depth = 2
+            exits_calibrated = bool(getattr(model, "_exits_calibrated", False))
 
-            if force_depth == 0 and h_reflex is not None and reflex_head is not None:
+            if exits_calibrated and force_depth == 0 and h_reflex is not None and reflex_head is not None:
                 selected_logits = _compute_tier_logits(reflex_head, h_reflex)
                 chosen_depth = 0
-            elif force_depth == 1 and h_limbic is not None and limbic_head is not None:
+            elif exits_calibrated and force_depth == 1 and h_limbic is not None and limbic_head is not None:
                 selected_logits = _compute_tier_logits(limbic_head, h_limbic)
                 chosen_depth = 1
-            elif force_depth is None and getattr(model, "_exits_calibrated", False):
+            elif force_depth is None and exits_calibrated:
                 settled = False
                 r_thresh = float(getattr(model, "_reflex_exit_threshold", 0.85))
                 l_thresh = float(getattr(model, "_limbic_exit_threshold", 0.78))

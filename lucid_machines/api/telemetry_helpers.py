@@ -149,8 +149,24 @@ def compute_token_logprobs_and_entropy(
                 pass
 
 
+def _collect_host_ram_stats() -> Dict[str, float]:
+    """Return host RAM usage in GiB via psutil when available, else stdlib fallback."""
+    try:
+        import psutil
+
+        vm = psutil.virtual_memory()
+        return {
+            "used_gb": round(float(vm.used) / (1024.0**3), 2),
+            "available_gb": round(float(vm.available) / (1024.0**3), 2),
+            "total_gb": round(float(vm.total) / (1024.0**3), 2),
+            "percent": round(float(vm.percent), 1),
+        }
+    except Exception:
+        return {"used_gb": 0.0, "available_gb": 0.0, "total_gb": 0.0, "percent": 0.0}
+
+
 def collect_gpu_telemetry(pytorch_state: Any, vram_profiler: Any) -> Dict[str, Any]:
-    """Return real live GPU/VRAM and latest inference timing telemetry."""
+    """Return real live GPU/VRAM, Host RAM, prefix KV cache, expert pager, and inference telemetry."""
     has_cuda = bool(HAS_TORCH and torch is not None and torch.cuda.is_available())
     vram = vram_profiler.get_vram_stats()
     alloc_gb = float(vram.get("allocated_gb", 0.0))
@@ -162,11 +178,39 @@ def collect_gpu_telemetry(pytorch_state: Any, vram_profiler: Any) -> Dict[str, A
         "oom_risk": bool(total_gb > 0.0 and (alloc_gb / total_gb) >= 0.90),
     }
     last_inf = getattr(pytorch_state, "last_inference_telemetry", None)
+    model = getattr(pytorch_state, "model", None)
+
+    prefix_cache_out: Optional[Dict[str, int]] = None
+    cg_runner = (
+        getattr(model, "_lm_cg_runner", None) or getattr(model, "_lm_hf_cg_runner", None)
+        if model is not None
+        else None
+    )
+    if cg_runner is not None:
+        prefix_cache_out = {
+            "hits": int(getattr(cg_runner, "prefix_cache_hits", 0) or 0),
+            "tokens_reused": int(getattr(cg_runner, "prefix_tokens_reused", 0) or 0),
+            "last_reused": int(getattr(cg_runner, "last_prefix_reused", 0) or 0),
+        }
+
+    expert_pager_out: Optional[Dict[str, Any]] = None
+    if model is not None and hasattr(model, "pager_telemetry"):
+        try:
+            pt = model.pager_telemetry()
+            if isinstance(pt, dict) and pt:
+                expert_pager_out = pt
+        except Exception:
+            pass
+
     return {
         "status": "ok",
         "cuda_available": has_cuda,
         "device_name": getattr(pytorch_state, "device_name", "CPU"),
+        "runtime": str(getattr(pytorch_state, "active_runtime", "pytorch") or "pytorch"),
         "vram": vram_out,
+        "ram": _collect_host_ram_stats(),
+        "prefix_cache": prefix_cache_out,
+        "expert_pager": expert_pager_out,
         "active_model": getattr(pytorch_state, "active_model_id", None),
         "weights_loaded": bool(getattr(pytorch_state, "weights_loaded", False)),
         "active_checkpoint": getattr(pytorch_state, "active_checkpoint", None)

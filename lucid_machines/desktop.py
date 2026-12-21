@@ -20,6 +20,35 @@ import webbrowser
 from pathlib import Path
 
 
+def _ensure_native_core_async(workspace_root: Path) -> None:
+    """Silently build the native C++/SIMD core library in the background if missing."""
+    try:
+        from lucid_machines.ops._c_bridge import is_native_c_available
+
+        if is_native_c_available():
+            return
+    except Exception:
+        return
+    build_script = workspace_root / "csrc" / "build_native.py"
+    if not build_script.is_file():
+        return
+
+    def _worker() -> None:
+        try:
+            subprocess.run(
+                [sys.executable, str(build_script)],
+                cwd=str(workspace_root),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="lucid-native-autobuild", daemon=True).start()
+
+
 def _is_port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     """Check if a network port is already in use."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -172,6 +201,7 @@ def launch_desktop_app(
 
     api_proc = None
 
+    _ensure_native_core_async(workspace_root)
     if not server_already_running:
         if local_has_cuda:
             # Native Python with CUDA PyTorch
