@@ -802,7 +802,7 @@ export default function App() {
                   Junkie<span>01</span>
                 </h2>
                 <p>
-                  Our flagship model
+                  Our research model
                   <br />
                   family, code in the open.
                 </p>
@@ -1640,34 +1640,35 @@ export default function App() {
             Junkie<span>Model brief</span>
           </h2>
           <p className="dialog-intro">
-            Looped Split-Plasticity MoE trained on consumer Blackwell 8 GB VRAM.
+            Looped Split-Plasticity Mixture-of-Experts with recurrent linear attention and adaptive depth.
           </p>
           <p>
-            Version history: v2 established the 500M base (28.23 PPL), conformal CALM+JEV exits,
-            and the 500M-to-1.57B layer-streamed upcycle. v5 moves to a 2.35B NVFP4 Looped MoE
-            (293.5M dense core + 2.02B across 640 routed experts) resident in ~6.9 GB on one 8 GB
-            RTX 5070. On the same GPU, Polysom NVFP4 serves Qwen3-4B at 57.6 tok/s (3.44 GB VRAM).
+            Junkie pairs a looped hybrid linear-attention core with fine-grained 4-bit routed
+            experts and calibrated early exits. Earlier v2 runs established the 500M base and
+            1.57B layer-streamed upcycle; v5 scales to a 2.35B architecture (293.5M dense core +
+            2.02B across 640 routed experts). The same NVFP4 runtime serves Qwen3-4B at 57.6 tok/s
+            in 3.44 GB VRAM.
           </p>
           <dl>
             <div>
               <dt>Current stage</dt>
               <dd>
-                5M-token equal-FLOPs ablation passed (1.7260 vs. 1.7399 GLA / 1.9114 Dense SDPA);
-                50M–100M scaling, zeroed-expert check, and full downstream eval pending
+                Controlled 5M-token equal-FLOPs ablation complete (1.7260 vs. 1.7399 GLA / 1.9114
+                Dense SDPA); larger-scale ablations and downstream benchmarks in progress
               </dd>
             </div>
             <div>
               <dt>Technical foundation</dt>
               <dd>
-                Junkie v5 Looped MoE · CentroidSteer + Muon · NVFP4 + LayerStreamingEngine ·
-                Polysom Hub / KCX
+                Junkie Looped MoE · CentroidSteer + Muon · NVFP4 + LayerStreamingEngine · Polysom
+                Studio &amp; KCX
               </dd>
             </div>
             <div>
               <dt>Release information</dt>
               <dd>
-                v1.1.1 (Dec 2026) is open source and unsigned; no trained weights included.
-                v1.2.0 plans SignPath signing, Store MSIX, PyPI and winget.
+                v1.1.1 ships the open-source architecture, training stack, and runtime; trained
+                Junkie weights will be released after full downstream evaluation.
               </dd>
             </div>
           </dl>
