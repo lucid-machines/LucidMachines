@@ -1,0 +1,143 @@
+{
+  "benchmark": "qwen3_4b_rtx5070_cold_warm",
+  "model": "ollama:qwen3:4b",
+  "measured_arms": [
+    {
+      "arm": "polysom_ggml_q4km",
+      "status": "ok",
+      "model": "ollama:qwen3:4b",
+      "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "torch_version": "2.14.1+cu132",
+      "load_s": 8.54,
+      "layer_counts": {
+        "GGMLQuantLinear": 252,
+        "Linear": 1
+      },
+      "cg_active": true,
+      "peak_vram_mb": 3299.0,
+      "cold_ttft_ms_median": 519.5,
+      "decode_tok_s_median": 48.55,
+      "overall_tok_s_median": 40.83,
+      "warm_turn1_ttft_ms": 516.4,
+      "warm_turn2_ttft_ms": 592.1,
+      "warm_turn2_prefix_cached_tokens": 55,
+      "warm_turn2_sample": "Okay, the user wants me to summarize the main hardware bottleneck in one sentence. Let me recall what I know about hardware bottlenecks in ML systems.\n\nFirst, I need to think about",
+      "cold_runs": [
+        {
+          "ttft_ms": 510.4,
+          "total_ms": 3082.51,
+          "decode_tok_s": 49.38,
+          "overall_tok_s": 41.52,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "HF",
+          "sample": "Okay, so I need to explain in three concise bullet points how Mixture-of-Experts (MoE) routing reduces FLOPs per token. Let me think about this.\n\nFirst, I remember that MoE is a technique used in large language models wh"
+        },
+        {
+          "ttft_ms": 526.0,
+          "total_ms": 3183.42,
+          "decode_tok_s": 47.79,
+          "overall_tok_s": 40.21,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "HF",
+          "sample": "Okay, so I need to explain in three concise bullet points how KV caching speeds up autoregressive transformer decoding. Let me think about this.\n\nFirst, I remember that in autoregressive models like transformers, during "
+        },
+        {
+          "ttft_ms": 519.5,
+          "total_ms": 3135.21,
+          "decode_tok_s": 48.55,
+          "overall_tok_s": 40.83,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "HF",
+          "sample": "Okay, so I need to explain in three concise bullet points how 4-bit block quantization reduces GPU memory bandwidth. Let me think about this.\n\nFirst, I remember that quantization is about reducing the precision of number"
+        }
+      ],
+      "depth_guard_checks": {},
+      "transmute_meta": {
+        "num_layers": 36
+      }
+    },
+    {
+      "arm": "polysom_nvfp4_transmuted",
+      "status": "ok",
+      "model": "ollama:qwen3:4b",
+      "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+      "torch_version": "2.14.1+cu132",
+      "load_s": 9.3,
+      "layer_counts": {
+        "NVFP4Linear": 252,
+        "Linear": 11
+      },
+      "cg_active": true,
+      "peak_vram_mb": 3269.4,
+      "cold_ttft_ms_median": 53.7,
+      "decode_tok_s_median": 53.29,
+      "overall_tok_s_median": 52.53,
+      "warm_turn1_ttft_ms": 54.7,
+      "warm_turn2_ttft_ms": 151.7,
+      "warm_turn2_prefix_cached_tokens": 55,
+      "warm_turn2_sample": "Okay, the user wants a one-sentence summary of the main hardware bottleneck. Let me think about what the key hardware bottleneck is in modern ML systems.\n\nFirst, I need to recall t",
+      "cold_runs": [
+        {
+          "ttft_ms": 53.7,
+          "total_ms": 2436.71,
+          "decode_tok_s": 53.29,
+          "overall_tok_s": 52.53,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "CORTEX",
+          "sample": "Okay, so I need to explain how Mixture-of-Experts (MoE) routing reduces FLOPs per token in three concise bullet points. Let me start by recalling what MoE is. From what I remember, MoE is a technique used in large langua"
+        },
+        {
+          "ttft_ms": 51.7,
+          "total_ms": 2442.45,
+          "decode_tok_s": 53.12,
+          "overall_tok_s": 52.41,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "CORTEX",
+          "sample": "Okay, so I need to explain how KV caching speeds up autoregressive transformer decoding in three concise bullet points. Let me recall what I know about this.\n\nFirst, autoregressive models like the transformer for languag"
+        },
+        {
+          "ttft_ms": 54.3,
+          "total_ms": 2433.17,
+          "decode_tok_s": 53.39,
+          "overall_tok_s": 52.61,
+          "gen_tokens": 128,
+          "prefix_cached_tokens": 0,
+          "route": "CORTEX",
+          "sample": "Okay, so I need to explain how 4-bit block quantization reduces GPU memory bandwidth in three concise bullet points. Let me start by recalling what block quantization is. From what I remember, quantization is a technique"
+        }
+      ],
+      "depth_guard_checks": {
+        "reflex_guarded": "Okay, so the question is \"What is 2 + 2?\" and I need to answer in one short sentence",
+        "limbic_guarded": "Okay, so the question is \"What is 2 + 2?\" and I need to answer in one short sentence"
+      },
+      "transmute_meta": {
+        "transmute_mode": "early_exit",
+        "reflex_exit_layer": 9,
+        "limbic_exit_layer": 22,
+        "num_layers": 36,
+        "use_jev": true
+      }
+    }
+  ],
+  "reference_baselines_same_gpu": {
+    "unsloth_4bit": {
+      "decode_tok_s": 34.34,
+      "overall_tok_s": 34.07,
+      "ttft_ms": 51.01,
+      "peak_vram_mb": 3540.0,
+      "notes": "Measured on same RTX 5070 Laptop 8 GB (unsloth 2026.10.10, unsloth/Qwen3-4B-unsloth-bnb-4bit)"
+    },
+    "ollama_llamacpp_q4km": {
+      "decode_tok_s": 98.55,
+      "overall_tok_s": 96.87,
+      "ttft_ms": 9.42,
+      "peak_vram_mb": 4553.0,
+      "notes": "Measured on same RTX 5070 Laptop 8 GB (native C++/CUDA llama.cpp via Ollama)"
+    }
+  }
+}

@@ -5383,6 +5383,8 @@
       setInspectLogprobs,
       chatSpeculative,
       setChatSpeculative,
+      chatEnableThinking,
+      setChatEnableThinking,
       systemPrompt,
       setSystemPrompt,
       maxTokens,
@@ -5726,6 +5728,18 @@
               onChange: ev => setChatSpeculative(ev.target.checked)
             }),
             e('span', { className: 'chat-param-label' }, 'Speculative')
+          ),
+          e('label', {
+            className: 'chat-param-control',
+            style: { cursor: 'pointer' },
+            title: 'Enable step-by-step chain-of-thought reasoning (<think> blocks) for reasoning models like Qwen3'
+          },
+            e('input', {
+              type: 'checkbox',
+              checked: Boolean(chatEnableThinking),
+              onChange: ev => setChatEnableThinking(ev.target.checked)
+            }),
+            e('span', { className: 'chat-param-label' }, 'Think')
           ),
           e('div', { className: 'chat-param-control', title: 'Sampling Temperature (0.00 - 2.00)' },
             e('span', { className: 'chat-param-label' }, 'Temp:'),
@@ -6325,6 +6339,11 @@
     const [repPenalty, setRepPenalty] = useState(1.2);
     const [inspectLogprobs, setInspectLogprobs] = useState(false);
     const [chatSpeculative, setChatSpeculative] = useState(false);
+    const [chatEnableThinking, setChatEnableThinking] = useState(false);
+    const [confirmDialog, setConfirmDialog] = useState(null);
+    const openConfirmDialog = (title, message, onConfirm, confirmLabel = 'Confirm', danger = false) => {
+      setConfirmDialog({ title, message, onConfirm, confirmLabel, danger });
+    };
     const [maxTokens, setMaxTokens] = useState(256);
     const [gpuTelemetry, setGpuTelemetry] = useState(null);
     const [mindTelemetry, setMindTelemetry] = useState(null);
@@ -7065,22 +7084,29 @@
       }
     };
 
-    const handleWorkspaceDeleteFile = async (relPath) => {
+    const handleWorkspaceDeleteFile = (relPath) => {
       if (!relPath) return;
-      if (!window.confirm(`Delete "${relPath}" from the workspace? This cannot be undone.`)) return;
-      try {
-        const res = await apiFetch(`/v1/workspace/file?path=${encodeURIComponent(relPath)}`, {
-          method: 'DELETE'
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `Delete failed (${res.status})`);
-        setWsOpenTabs(prev => prev.filter(t => t.relPath !== relPath));
-        if (wsActiveTabPath === relPath) setWsActiveTabPath('');
-        await refreshWorkspaceState();
-        showToast(`Deleted ${data.deleted || relPath}`);
-      } catch (err) {
-        showToast(`Delete failed: ${err.message}`);
-      }
+      openConfirmDialog(
+        'Delete Workspace File',
+        `Delete "${relPath}" from the workspace? This cannot be undone.`,
+        async () => {
+          try {
+            const res = await apiFetch(`/v1/workspace/file?path=${encodeURIComponent(relPath)}`, {
+              method: 'DELETE'
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || `Delete failed (${res.status})`);
+            setWsOpenTabs(prev => prev.filter(t => t.relPath !== relPath));
+            if (wsActiveTabPath === relPath) setWsActiveTabPath('');
+            await refreshWorkspaceState();
+            showToast(`Deleted ${data.deleted || relPath}`);
+          } catch (err) {
+            showToast(`Delete failed: ${err.message}`);
+          }
+        },
+        'Delete File',
+        true
+      );
     };
 
     const handleWorkspaceSearch = async () => {
@@ -9677,26 +9703,33 @@
       }
     };
 
-    const handleMergeAdapterIntoEngine = async () => {
+    const handleMergeAdapterIntoEngine = () => {
       if (!activeAdapter) return;
-      if (!window.confirm(`Permanently merge adapter "${activeAdapter.name}" into the base model weights? This will directly modify the base model parameters.`)) return;
-      try {
-        const res = await apiFetch('/v1/finetune/merge', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' }
-        });
-        const data = await res.json();
-        if (data.status === 'success') {
-          setActiveAdapter(null);
-          showToast(data.message || 'LoRA weights successfully merged into base model!');
-          fetchAvailableAdapters();
-          fetchCheckpoints();
-        } else {
-          showToast(`Merge failed: ${data.message}`);
-        }
-      } catch (err) {
-        showToast(`Could not merge adapter: ${err.message || 'network error'}`);
-      }
+      openConfirmDialog(
+        'Merge LoRA Adapter',
+        `Permanently merge adapter "${activeAdapter.name}" into the base model weights? This directly modifies the active model parameters.`,
+        async () => {
+          try {
+            const res = await apiFetch('/v1/finetune/merge', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' }
+            });
+            const data = await res.json();
+            if (data.status === 'success') {
+              setActiveAdapter(null);
+              showToast(data.message || 'LoRA weights successfully merged into base model!');
+              fetchAvailableAdapters();
+              fetchCheckpoints();
+            } else {
+              showToast(`Merge failed: ${data.message}`);
+            }
+          } catch (err) {
+            showToast(`Could not merge adapter: ${err.message || 'network error'}`);
+          }
+        },
+        'Merge Weights',
+        true
+      );
     };
 
     const handleExportAdapter = async (adapterPath) => {
@@ -13071,7 +13104,7 @@
             logprobs: Boolean(inspectLogprobs),
             top_logprobs: 5,
             speculative: Boolean(chatSpeculative),
-            enable_thinking: systemPrompt === (SYSTEM_TEMPLATES.find(t => t.id === 'deep-reasoning')?.prompt || ''),
+            enable_thinking: Boolean(chatEnableThinking) || systemPrompt === (SYSTEM_TEMPLATES.find(t => t.id === 'deep-reasoning')?.prompt || ''),
             max_tokens: maxTokens,
             route: route,
             session_id: activeSessionId,
@@ -13499,17 +13532,25 @@
     };
 
     const handleClearChat = () => {
-      if (isGenerating || !window.confirm('Clear all messages from this conversation?')) return;
-      setMessages([
-        {
-          sender: 'Polysom Studio',
-          text: 'Conversation cleared. Ready for fresh research questions or prompt evaluations.',
-          time: new Date().toLocaleTimeString(),
-          isAssistant: true,
-          telemetry: { route: 'AUTO', vram: 'Live', latency: 'Direct' }
-        }
-      ]);
-      showToast('Chat session reset');
+      if (isGenerating) return;
+      openConfirmDialog(
+        'Clear Conversation',
+        'Clear all messages from this conversation?',
+        () => {
+          setMessages([
+            {
+              sender: 'Polysom Studio',
+              text: 'Conversation cleared. Ready for fresh research questions or prompt evaluations.',
+              time: new Date().toLocaleTimeString(),
+              isAssistant: true,
+              telemetry: { route: 'AUTO', vram: 'Live', latency: 'Direct' }
+            }
+          ]);
+          showToast('Chat session reset');
+        },
+        'Clear Chat',
+        true
+      );
     };
 
     const handleCopyMessage = (text) => {
@@ -13653,11 +13694,7 @@
       }
     };
 
-    const handleActivateModule = async (m) => {
-      const needsCodeTrust = m.type === 'plugin' && !String(m.download_url || '').startsWith('builtin://');
-      if (needsCodeTrust && !window.confirm(
-        `Activate third-party plugin “${m.name}”?\n\nThis runs Python code inside the Polysom Studio process with the same permissions as the current user. The static safety checks are not a sandbox. Only continue if you have reviewed and trust this source.`
-      )) return;
+    const _runActivateModule = async (m, needsCodeTrust) => {
       setActiveActivatingModId(m.id);
       showToast(`Activating ${m.name}...`);
       try {
@@ -13691,6 +13728,21 @@
       } finally {
         setActiveActivatingModId(null);
       }
+    };
+
+    const handleActivateModule = (m) => {
+      const needsCodeTrust = m.type === 'plugin' && !String(m.download_url || '').startsWith('builtin://');
+      if (needsCodeTrust) {
+        openConfirmDialog(
+          `Activate Third-Party Plugin "${m.name}"?`,
+          'This runs Python code inside the Polysom Studio process with your current user permissions. Static checks are not a sandbox. Only continue if you trust this source.',
+          () => _runActivateModule(m, true),
+          'Trust & Activate',
+          true
+        );
+        return;
+      }
+      _runActivateModule(m, false);
     };
 
     const handleEjectModel = async () => {
@@ -13897,15 +13949,22 @@
     };
 
     const deleteCustomTheme = theme => {
-      if (!window.confirm(`Remove “${theme.name}” from this device?`)) return;
-      const updated = customThemes.filter(item => item.id !== theme.id);
-      setCustomThemes(updated);
-      if (editingThemeId === theme.id) {
-        setEditingThemeId('');
-        setThemeDraft({ ...DEFAULT_THEME_DRAFT, palette: { ...DEFAULT_THEME_DRAFT.palette } });
-      }
-      if (studioTheme === theme.id) setStudioTheme('hypnagogic');
-      showToast(`${theme.name} removed from your library.`);
+      openConfirmDialog(
+        'Remove Custom Theme',
+        `Remove “${theme.name}” from this device?`,
+        () => {
+          const updated = customThemes.filter(item => item.id !== theme.id);
+          setCustomThemes(updated);
+          if (editingThemeId === theme.id) {
+            setEditingThemeId('');
+            setThemeDraft({ ...DEFAULT_THEME_DRAFT, palette: { ...DEFAULT_THEME_DRAFT.palette } });
+          }
+          if (studioTheme === theme.id) setStudioTheme('hypnagogic');
+          showToast(`${theme.name} removed from your library.`);
+        },
+        'Remove',
+        true
+      );
     };
 
     return e('div', {
@@ -14649,6 +14708,17 @@
                 disabled: backendStatus !== 'online' || isTraining || isGenerating || isLoadingSavedModel || isEjectingModel,
                 title: 'Unload the active local model, not just unused GPU cache'
               }, isEjectingModel ? 'Ejecting…' : 'Eject model')
+            ),
+
+            // Live Runtime / Host RAM / Prefix KV Cache Pill
+            gpuTelemetry && (gpuTelemetry.runtime || (gpuTelemetry.ram && gpuTelemetry.ram.total_gb > 0) || (gpuTelemetry.prefix_cache && gpuTelemetry.prefix_cache.hits > 0)) && e('div', {
+              className: 'pill',
+              style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
+              title: 'Live Engine Runtime, Host RAM, and GPU Prefix KV Cache telemetry'
+            },
+              gpuTelemetry.runtime && e('span', { style: { color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase' } }, gpuTelemetry.runtime),
+              gpuTelemetry.ram && gpuTelemetry.ram.total_gb > 0 && e('span', { style: { color: 'var(--text-muted)' } }, `RAM ${gpuTelemetry.ram.used_gb}/${gpuTelemetry.ram.total_gb}G`),
+              gpuTelemetry.prefix_cache && gpuTelemetry.prefix_cache.hits > 0 && e('span', { style: { color: 'var(--accent-sage)', fontWeight: 600 } }, `KV ${gpuTelemetry.prefix_cache.hits}✓`)
             ),
 
             // Model Selector & PC Scanner Loading Menu
@@ -15628,6 +15698,8 @@
                       setInspectLogprobs,
                       chatSpeculative,
                       setChatSpeculative,
+                      chatEnableThinking,
+                      setChatEnableThinking,
                       systemPrompt,
                       setSystemPrompt,
                       maxTokens,
@@ -16490,10 +16562,16 @@
                             style: { background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer', padding: '0 2px', display: 'inline-flex', alignItems: 'center' },
                             onClick: (ev) => {
                               ev.stopPropagation();
-                              if (tab.dirty && !window.confirm(`Close "${tab.name}" without saving changes?`)) return;
-                              const rem = wsOpenTabs.filter(t => t.relPath !== tab.relPath);
-                              setWsOpenTabs(rem);
-                              if (wsActiveTabPath === tab.relPath) setWsActiveTabPath(rem[0] ? rem[0].relPath : '');
+                              const doClose = () => {
+                                const rem = wsOpenTabs.filter(t => t.relPath !== tab.relPath);
+                                setWsOpenTabs(rem);
+                                if (wsActiveTabPath === tab.relPath) setWsActiveTabPath(rem[0] ? rem[0].relPath : '');
+                              };
+                              if (tab.dirty) {
+                                openConfirmDialog('Discard Unsaved Changes?', `Close "${tab.name}" without saving changes?`, doClose, 'Close Without Saving', true);
+                              } else {
+                                doClose();
+                              }
                             }
                           }, renderIcon('close', 10))
                         ))
@@ -20526,8 +20604,13 @@
                               className: 'btn-sec', disabled: isTraining || isLoadingSavedModel,
                               title: 'Requires remote HF loading permission and local disk space',
                               onClick: () => {
-                                if (window.confirm('Download model weights to disk and replace the active model with ' + hf.id + '?'))
-                                  handleLoadSavedModel(hf.id, { diskStream: true });
+                                openConfirmDialog(
+                                  'Download & Disk-Stream Model?',
+                                  `Download model weights to disk and replace the active model with ${hf.id}?`,
+                                  () => handleLoadSavedModel(hf.id, { diskStream: true }),
+                                  'Download & Stream',
+                                  false
+                                );
                               }
                             }, 'Disk stream (experimental)'),
                             hf.installed ?
@@ -20806,7 +20889,71 @@
             if (switchToModelsTab) setActiveTab('models');
             handleUpgradeModel(modelId, autoRun, extraOpts || undefined);
           }
-        })
+        }),
+
+        // Global Portal Confirm Dialog (WebView2-safe replacement for blocking window.confirm)
+        confirmDialog && (() => {
+          const dlg = e('div', {
+            role: 'dialog',
+            'aria-modal': 'true',
+            onClick: ev => { if (ev.target === ev.currentTarget) setConfirmDialog(null); },
+            style: {
+              position: 'fixed',
+              inset: 0,
+              zIndex: 100000,
+              background: 'rgba(10, 12, 16, 0.72)',
+              backdropFilter: 'blur(6px)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '24px'
+            }
+          },
+            e('div', {
+              style: {
+                width: 'min(440px, 92vw)',
+                background: 'var(--bg-card)',
+                border: '1px solid var(--border-color)',
+                borderRadius: '12px',
+                padding: '20px',
+                boxShadow: '0 24px 64px rgba(0,0,0,0.5)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px'
+              }
+            },
+              e('h3', { style: { margin: 0, fontSize: '16px', fontFamily: 'var(--font-heading)' } }, confirmDialog.title),
+              e('p', { style: { margin: 0, fontSize: '13px', lineHeight: 1.5, color: 'var(--text-muted)' } }, confirmDialog.message),
+              e('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '6px' } },
+                e('button', {
+                  type: 'button',
+                  className: 'btn-sec',
+                  style: { padding: '6px 14px', fontSize: '12.5px' },
+                  onClick: () => setConfirmDialog(null)
+                }, 'Cancel'),
+                e('button', {
+                  type: 'button',
+                  className: 'btn-transmute-action',
+                  style: {
+                    padding: '6px 14px',
+                    fontSize: '12.5px',
+                    fontWeight: 700,
+                    background: confirmDialog.danger ? '#dc2626' : 'var(--primary)',
+                    color: '#fff'
+                  },
+                  onClick: () => {
+                    const fn = confirmDialog.onConfirm;
+                    setConfirmDialog(null);
+                    if (typeof fn === 'function') fn();
+                  }
+                }, confirmDialog.confirmLabel || 'Confirm')
+              )
+            )
+          );
+          return (typeof ReactDOM !== 'undefined' && ReactDOM.createPortal && typeof document !== 'undefined' && document.body)
+            ? ReactDOM.createPortal(dlg, document.body)
+            : dlg;
+        })()
       )
     );
   }
