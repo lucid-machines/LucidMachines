@@ -552,6 +552,52 @@ $270.56\text{M}$ & $0.63\text{ ms}$ ($14.64\text{ MB}$) & $\mathbf{6,197.4\text{
 }
 \end{table}
 
+\subsection{Consumer-GPU 4B Serving \& Controlled Equal-FLOPs Ablation}
+\label{sec:qwen4b_and_ablation}
+
+To validate the Polysom inference stack on a widely used $4\text{B}$ open-weight model and isolate Triune's looped hybrid architecture at matched compute on the same $8\text{ GB}$ RTX~5070 Laptop GPU, we run two reproducible end-to-end evaluations:
+
+\paragraph{4B Open-Weight Cold/Warm Serving (\texttt{Qwen3-4B}, 36L)} Table~\ref{tab:qwen3_4b_serving} (\texttt{benchmarks/qwen3\_4b\_rtx5070\_benchmark.json}) evaluates cold-start ($3$ disjoint prompts, $128$ generated tokens) and warm multi-turn prefix-cached serving of \texttt{Qwen3-4B} across Polysom's native \texttt{NVFP4Linear} transmutation ($252$ quantized projections + CUDA Graph decode + guarded 3-tier early exits) and direct \texttt{GGMLQuantLinear} Q4\_K\_M dequantization, compared against same-GPU \texttt{Unsloth} 4-bit (\texttt{2026.10.10}) and native C++/CUDA \texttt{Ollama} (\texttt{llama.cpp}). Polysom NVFP4 reaches $\mathbf{53.29\text{ tok/s}}$ median decode ($\mathbf{+55.2\%}$ vs.\ Unsloth's $34.34\text{ tok/s}$) at $53.7\text{ ms}$ cold TTFT and $\mathbf{3,269.4\text{ MB}}$ peak VRAM ($-270.6\text{ MB}$ vs.\ Unsloth, $-1,283.6\text{ MB}$ vs.\ Ollama), while caching $55$ shared prefix tokens on warm turn~2. Native C++/CUDA \texttt{llama.cpp} remains $1.85\times$ faster in raw decode ($98.55\text{ tok/s}$) because it avoids Python/PyTorch dispatch overhead per layer.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{\textbf{End-to-End \texttt{Qwen3-4B} (4.0B, 36L) Inference on 8 GB RTX~5070 Laptop GPU} (\texttt{qwen3\_4b\_rtx5070\_benchmark.json}; $128$ generated tokens, median of $3$ cold prompts).}
+\label{tab:qwen3_4b_serving}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Runtime / Quantization} & \textbf{Decode (tok/s)} & \textbf{Overall (tok/s)} & \textbf{Cold TTFT} & \textbf{Peak VRAM} & \textbf{Notes} \\
+\midrule
+\textbf{Polysom NVFP4 Transmuted} & $\mathbf{53.29}$ & $\mathbf{52.53}$ & $53.7\text{ ms}$ & $\mathbf{3,269.4\text{ MB}}$ & $+55.2\%$ vs.\ Unsloth; CUDA Graph; $55$-tok prefix cache \\
+Polysom GGML Q4\_K\_M & $48.55$ & $40.83$ & $519.5\text{ ms}$ & $3,299.0\text{ MB}$ & $+41.4\%$ vs.\ Unsloth; direct GGUF blob ($8.5\text{ s}$ load) \\
+Unsloth 4-bit (\texttt{bnb-4bit}) & $34.34$ & $34.07$ & $51.0\text{ ms}$ & $3,540.0\text{ MB}$ & Same GPU, \texttt{unsloth 2026.10.10} \\
+Ollama (\texttt{llama.cpp} Q4\_K\_M) & $98.55$ & $96.87$ & $\mathbf{9.4\text{ ms}}$ & $4,553.0\text{ MB}$ & Native C++/CUDA reference ($+1.28\text{ GB}$ VRAM) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\paragraph{Controlled Equal-Tokens \& Equal-FLOPs Architecture Ablation} Table~\ref{tab:equal_flops_ablation} (\texttt{benchmarks/dense\_vs\_junkie\_ablation\_5m.json}) compares active-parameter-matched \texttt{Dense SDPA} ($100.09\text{M}$), \texttt{Plain-GLA} ($104.81\text{M}$), and \texttt{Junkie Looped} ($105.86\text{M}$ active / $163.13\text{M}$ total, $2$ recurrent loops) on identical tokenized data ($4.92\text{M}$ tokens at equal tokens; $3.60 \times 10^{15}$ training FLOPs at equal compute, giving \texttt{Dense SDPA} $1,939$ steps / $7.94\text{M}$ tokens and \texttt{Plain-GLA} $1,825$ steps / $7.48\text{M}$ tokens). \texttt{Junkie Looped} achieves the lowest held-out FineWeb-Edu bits-per-byte ($\mathbf{1.7260}$ BPB, $4.3667$ val loss) at both equal tokens and equal FLOPs, outperforming \texttt{Plain-GLA} ($1.7399$ BPB) and \texttt{Dense SDPA} ($1.9114$ BPB). Because this run is limited to $4.92\text{M}$--$7.94\text{M}$ tokens, we treat it as a directional proof-of-concept rather than a scaling-law claim; $50\text{M}$--$100\text{M}$ token ablations remain future work.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{\textbf{Controlled Matched Architecture Ablation at Equal Tokens ($4.92\text{M}$) and Equal FLOPs ($3.60 \times 10^{15}$)} (\texttt{dense\_vs\_junkie\_ablation\_5m.json}, held-out FineWeb-Edu BPB, RTX~5070).}
+\label{tab:equal_flops_ablation}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Architecture} & \textbf{Active / Total} & \textbf{Eq-Tok Val / BPB} & \textbf{Eq-FLOPs Steps} & \textbf{Eq-FLOPs Val / BPB} & \textbf{Tok/s} & \textbf{Peak VRAM} \\
+\midrule
+\texttt{Dense SDPA} & $100.09\text{M} / 100.09\text{M}$ & $5.3513 / 1.9860$ & $1,939$ ($7.94\text{M}$ tok) & $5.0720 / 1.9114$ & $\mathbf{14,561}$ & $\mathbf{2,631.7\text{ MB}}$ \\
+\texttt{Plain-GLA} & $104.81\text{M} / 104.81\text{M}$ & $4.7434 / 1.8211$ & $1,825$ ($7.48\text{M}$ tok) & $4.5116 / 1.7399$ & $14,012$ & $4,239.8\text{ MB}$ \\
+\textbf{\texttt{Junkie Looped}} & $105.86\text{M} / 163.13\text{M}$ & $\mathbf{4.3667 / 1.7260}$ & $1,200$ ($4.92\text{M}$ tok) & $\mathbf{4.3667 / 1.7260}$ & $6,542$ & $5,923.7\text{ MB}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
 \section{Related Work}
 
 \textbf{Sub-Quadratic Attention \& Delta-Rule State Tracking}: Linear transformers~\cite{katharopoulos2020transformers}, RWKV~\cite{peng2023rwkv}, RetNet~\cite{sun2023retentive}, Mamba~\cite{gu2023mamba}, and Gated Linear Attention (GLA)~\cite{yang2023gated} establish linear-complexity training and constant-memory decode. Fast-weight delta updates~\cite{schlag2021linear} and Gated DeltaNet~\cite{yang2024gateddeltanet} strengthen associative key-overwrite memory over decaying linear recurrences—properties measured directly on MQAR~\cite{arora2024zoology}. Triune integrates stabilized chunked parallel GLA and Gated DeltaNet with custom Triton~\cite{tillet2019triton} scans and RoPE-phase~\cite{su2024roformer} span compression inspired by subword/n-gram tokenization~\cite{sennrich2016bpe}.

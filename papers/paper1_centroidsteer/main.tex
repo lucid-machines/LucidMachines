@@ -628,6 +628,35 @@ Suite 4: 75.8M FineWeb Continuation & \texttt{No-Steer Low-Rank} & $4.9945 \pm 0
 }
 \end{table*}
 
+\subsection{Independent LR-Swept 7-Optimizer Benchmark on FP32 Masters}
+\label{sec:lr_swept_7opt}
+
+To eliminate fixed-LR bias and isolate CentroidSteer's routing-conditioned steering from Muon alone, Table~\ref{tab:lr_swept_7opt} compares seven optimizers---including a dedicated \texttt{Muon + AdamW} ablation (Muon on Tier~1 hidden 2D matrices, standard AdamW on Tier~2 experts, no steering)---on identical $90.79\text{M}$-parameter MoE initializations with uniform FP32 master weights, identical warmup-cosine schedules, and gradient clipping $1.0$ (\texttt{benchmarks/optimizer\_lr\_sweep\_fp32\_master.json}). Each optimizer's learning rate is swept independently for $200$ steps on a dedicated validation shard before $500$-step evaluation ($1.024\text{M}$ tokens/run) across $N=5$ disjoint seeds $\{42, 1337, 2026, 777, 1024\}$ on a disjoint held-out shard. All memory figures use uniform pointer-deduplicated byte accounting reported alongside peak allocated VRAM.
+
+Across all seven methods, \texttt{CentroidSteer} ($r=16$) achieves the lowest mean validation loss ($\mathbf{6.1788 \pm 0.0251}$), winning $5/5$ seeds against \texttt{AdamW} ($\Delta = -0.1349$, $t=-11.08$), \texttt{8-bit AdamW} ($\Delta = -0.1967$, $t=-12.99$), \texttt{GaLore} $r=16$ ($\Delta = -0.1027$, $t=-19.41$), \texttt{Lion} ($\Delta = -0.3134$, $t=-5.90$), and \texttt{Adafactor} ($\Delta = -0.4728$, $t=-40.92$). Against \texttt{Muon + AdamW} ($6.2095 \pm 0.0268$), \texttt{CentroidSteer} improves mean loss by $-0.0307$ nats ($4/5$ seeds, paired $95\%$ CI $[-0.0841, +0.0228]$, $t=-1.59$) while cutting total weight+state memory by $\mathbf{45.6\%}$ ($5.49$ vs.\ $10.10$\,B/p), expert state by $\mathbf{96.0\%}$ ($0.32$ vs.\ $8.00$\,B/p), and peak VRAM by $394.4$\,MB ($2,202.2$ vs.\ $2,596.6$\,MB). We transparently note two caveats: (i) in eager Python, \texttt{CentroidSteer} runs at $7,222\text{ tok/s}$ vs.\ $14,365\text{ tok/s}$ for \texttt{Muon + AdamW} due to per-step expert subspace projections, and (ii) six of seven optimizers selected the upper edge of the initial LR grid, so longer multi-thousand-step horizons remain an important scaling check.
+
+\begin{table*}[t]
+\centering
+\small
+\caption{\textbf{Independent LR-Swept 7-Optimizer Benchmark on 90.79M MoE (FP32 Masters, $N=5$ Seeds)} (\texttt{optimizer\_lr\_sweep\_fp32\_master.json}, $500$ steps / $1.024\text{M}$ tokens/run, disjoint sweep and eval shards, RTX~5070). Total B/p counts all model weights plus optimizer state symmetrically; Expert B/p counts Tier~2 expert optimizer state.}
+\label{tab:lr_swept_7opt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss (Mean $\pm$ Std)} & \textbf{Total B/p} & \textbf{Expert B/p} & \textbf{Peak VRAM} & \textbf{Tok/s} & \textbf{CS $\Delta$ (Wins)} \\
+\midrule
+\texttt{AdamW} & $2\times 10^{-3}$ & $6.3138 \pm 0.0219$ & $11.99$ & $8.00$ & $2,760.1\text{ MB}$ & $13,998$ & $-0.1349$ ($5/5$) \\
+\texttt{8-bit AdamW} & $2\times 10^{-3}$ & $6.3755 \pm 0.0449$ & $6.03$ & $2.04$ & $2,244.4\text{ MB}$ & $13,573$ & $-0.1967$ ($5/5$) \\
+\texttt{Muon + AdamW} & $1\times 10^{-3}$ & $6.2095 \pm 0.0268$ & $10.10$ & $8.00$ & $2,596.6\text{ MB}$ & $14,365$ & $-0.0307$ ($4/5$) \\
+\texttt{Lion} & $1\times 10^{-3}$ & $6.4923 \pm 0.1225$ & $8.00$ & $4.00$ & $2,414.1\text{ MB}$ & $\mathbf{20,363}$ & $-0.3134$ ($5/5$) \\
+\texttt{Adafactor} & $6\times 10^{-3}$ & $6.6517 \pm 0.0196$ & $\mathbf{4.02}$ & $\mathbf{0.02}$ & $\mathbf{2,069.8\text{ MB}}$ & $10,269$ & $-0.4728$ ($5/5$) \\
+\texttt{GaLore} ($r=16$) & $2\times 10^{-3}$ & $6.2815 \pm 0.0259$ & $9.01$ & $0.37$ & $2,502.2\text{ MB}$ & $10,710$ & $-0.1027$ ($5/5$) \\
+\textbf{\texttt{CentroidSteer} ($r=16$)} & $2\times 10^{-3}$ & $\mathbf{6.1788 \pm 0.0251}$ & $5.49$ & $0.32$ & $2,202.2\text{ MB}$ & $7,222$ & --- (\#1 of 7) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
 \subsection{Wall-Clock Refresh Amortization \& Grassmann Drift}
 \label{sec:amortization_drift}
 
