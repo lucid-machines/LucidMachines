@@ -724,7 +724,7 @@ export default function App() {
               <div className="hero-introduction" data-tilt="">
                 <span className="note-heading">Research, from first principles.</span>
                 <p>
-                  We build local-first AI architectures and the systems that make them run on consumer GPUs.
+                  We research new AI architectures and the systems that make them efficient at every scale.
                   Fundamental research, from first principles to real machines.
                 </p>
                 <a href="#research" className="inline-link">
