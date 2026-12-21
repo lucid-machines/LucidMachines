@@ -14689,10 +14689,14 @@
                         return;
                       }
                       if (found && (found.can_load_direct === false || found.has_weights === false || ['ollama', 'gguf'].includes(found.kind) || ['ollama', 'gguf'].includes(found.source))) {
-                        setUpgradeModelName(val);
-                        setActiveTab('models');
-                        handleUpgradeModel(val, false);
-                        showToast(`Selected ${found.name || val} in Universal Upgrader — click Transmute & Run or inspect layers.`);
+                        if (['ollama', 'gguf'].includes(found.kind) || ['ollama', 'gguf'].includes(found.source)) {
+                          handleLoadSavedModel(val, { quantize: 'ggml' });
+                        } else {
+                          setUpgradeModelName(val);
+                          setActiveTab('models');
+                          handleUpgradeModel(val, false);
+                          showToast(`Selected ${found.name || val} in Universal Upgrader.`);
+                        }
                         return;
                       }
                       handleLoadSavedModel(val, {
@@ -15057,9 +15061,20 @@
                               className: 'btn-transmute-action',
                               disabled: isInspectActive || isUpgradingModel,
                               onClick: () => {
-                                if (!isInspectActive) handleUpgradeModel(inspectorTargetModel, true);
+                                if (!isInspectActive) {
+                                  const tgtLow = String(inspectorTargetModel || '').toLowerCase();
+                                  const isRealWeightSrc = tgtLow.startsWith('ollama:') || tgtLow.endsWith('.gguf') || tgtLow.includes('/') || tgtLow.includes('\\') || (savedModels || []).some(m => m.id === inspectorTargetModel && m.has_weights !== false);
+                                  const isGgufSrc = tgtLow.startsWith('ollama:') || tgtLow.endsWith('.gguf');
+                                  handleUpgradeModel(
+                                    inspectorTargetModel,
+                                    true,
+                                    isRealWeightSrc
+                                      ? { transferWeights: true, transferMode: 'early_exit', quantize: isGgufSrc ? 'nvfp4' : undefined }
+                                      : undefined
+                                  );
+                                }
                               },
-                              title: isInspectActive ? 'Current active architecture running in live PyTorch engine' : 'Instantly transmute and activate this architecture in the live Triune inference engine'
+                              title: isInspectActive ? 'Current active architecture running in live PyTorch engine' : 'Load real weights with Triune 3-tier Reflex/Limbic/Cortex routing'
                             }, [
                               renderIcon(isInspectActive ? 'check' : 'bolt', 11, { marginRight: '4px' }),
                               isInspectActive ? 'Active in Engine' : (isUpgradingModel ? 'Transmuting…' : 'Transmute & Run')

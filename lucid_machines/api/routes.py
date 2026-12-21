@@ -9581,7 +9581,8 @@ PARAMETER num_ctx 4096
                 slug = model_name
             target_active_id = f"triune-{slug}"
 
-            if bool(getattr(req, "transfer_weights", False)) and HAS_TORCH:
+            _is_local_gguf_or_ollama = raw_name.lower().startswith("ollama:") or Path(raw_name).suffix.lower() == ".gguf"
+            if (bool(getattr(req, "transfer_weights", False)) or _is_local_gguf_or_ollama) and HAS_TORCH:
                 from lucid_machines.model.transmuter import ollama_to_hf_candidate
                 from lucid_machines.runtime.model_scanner import _is_tag_live_in_ollama, query_ollama_running_tags
 
