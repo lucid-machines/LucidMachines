@@ -202,56 +202,46 @@ if is_triton_available():
         x_row_ptr = X_ptr + pid_m * stride_xm
         acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
         N_GRP: tl.constexpr = HALF_K // 8
+        j_base = tl.arange(0, HALF_K)
+        g_base = tl.arange(0, N_GRP)
         k_flat = tl.arange(0, 2 * HALF_K)
 
         for k_byte in range(0, half_k_total, HALF_K):
-            j_offs = k_byte + tl.arange(0, HALF_K)
+            j_offs = k_byte + j_base
             j_mask = j_offs < half_k_total
+            g_offs = (k_byte // 8) + g_base
+            g_mask = g_offs < scale_k_total
 
             p_bytes = tl.load(
                 Packed_ptr + n_offs[:, None] * stride_pn + j_offs[None, :] * stride_pk,
                 mask=n_mask[:, None] & j_mask[None, :],
                 other=0,
             ).to(tl.int32)
-            g_offs = j_offs // 8
             scales = tl.load(
                 Scale_ptr + n_offs[:, None] * stride_sn + g_offs[None, :] * stride_sk,
-                mask=n_mask[:, None] & (g_offs[None, :] < scale_k_total),
+                mask=n_mask[:, None] & g_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
 
-            w0 = _decode_e2m1(p_bytes & 0x0F) * scales
-            w1 = _decode_e2m1((p_bytes >> 4) & 0x0F) * scales
+            p_g = tl.reshape(p_bytes, (BLOCK_N, N_GRP, 8))
+            w0 = _decode_e2m1(p_g & 0x0F) * scales[:, :, None]
+            w1 = _decode_e2m1((p_g >> 4) & 0x0F) * scales[:, :, None]
 
+            k_idx = k_byte * 2 + k_flat
+            x_k = tl.load(
+                x_row_ptr + k_idx * stride_xk,
+                mask=k_idx < K,
+                other=0.0,
+            ).to(tl.float32)
+            x_u = tl.reshape(x_k, (N_GRP, 8, 2))
             if HADAMARD:
-                k_idx = k_byte * 2 + k_flat
-                x_k = tl.load(
-                    x_row_ptr + k_idx * stride_xk,
-                    mask=k_idx < K,
-                    other=0.0,
-                ).to(tl.float32)
-                x_u = tl.reshape(x_k, (N_GRP, 8, 2))
                 for _ in range(4):
                     a, b = tl.split(x_u)
                     x_u = tl.join(a + b, a - b)
                     x_u = tl.reshape(tl.permute(x_u, (0, 2, 1)), (N_GRP, 8, 2))
                 x_u = x_u * 0.25
-                xe, xo = tl.split(x_u)
-                x_even = tl.reshape(xe, (HALF_K,))
-                x_odd = tl.reshape(xo, (HALF_K,))
-            else:
-                x_even = tl.load(
-                    x_row_ptr + (j_offs * 2) * stride_xk,
-                    mask=(j_offs * 2) < K,
-                    other=0.0,
-                ).to(tl.float32)
-                x_odd = tl.load(
-                    x_row_ptr + (j_offs * 2 + 1) * stride_xk,
-                    mask=(j_offs * 2 + 1) < K,
-                    other=0.0,
-                ).to(tl.float32)
-
-            acc += tl.sum(w0 * x_even[None, :] + w1 * x_odd[None, :], axis=1)
+            xe, xo = tl.split(x_u)
+            acc += tl.sum(tl.reshape(w0 * xe[None, :, :] + w1 * xo[None, :, :], (BLOCK_N, HALF_K)), axis=1)
 
         if HAS_BIAS:
             bias = tl.load(Bias_ptr + n_offs, mask=n_mask, other=0.0).to(tl.float32)
@@ -649,10 +639,16 @@ def nvfp4_linear(
         if m <= 8:
             # Fuse FWHT-16 directly in registers (zero extra cuBLAS launch / HBM round-trip!)
             x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
-            block_n = 16 if n >= 512 else 8
-            half_k = 128 if (n >= 4096 and k >= 2048 and block_n == 16) else 64
-            if n >= 8192 and k <= 4096:
-                half_k = 64
+            if n >= 65536:
+                block_n, half_k, n_warps = 4, 256, 2
+            elif n >= 16384:
+                block_n, half_k, n_warps = 8, 64, 2
+            elif k >= 4096:
+                block_n, half_k, n_warps = 8, 128, 4
+            elif n >= 4096:
+                block_n, half_k, n_warps = 8, 256, 2
+            else:
+                block_n, half_k, n_warps = 8, 128, 4
             grid = (triton.cdiv(n, block_n), m)
             _nvfp4_fused_gemv_kernel[grid](
                 x_contig,
@@ -675,7 +671,7 @@ def nvfp4_linear(
                 HADAMARD=bool(hadamard),
                 BLOCK_N=block_n,
                 HALF_K=half_k,
-                num_warps=2,
+                num_warps=n_warps,
             )
         else:
             # Pre-rotate input once instead of repeating FWHT-16 inside every output tile
