@@ -554,6 +554,10 @@ COMMAND_GROUPS = {
     "Studio and workspace": {
         "studio": "Open Polysom Studio",
         "engine": "Use the running Studio engine",
+        "connection": "Manage named local or remote server profiles",
+        "status": "Inspect live server health, VRAM/RAM, and cache stats",
+        "monitor": "Live terminal telemetry monitor (GPU, RAM, tok/s)",
+        "logs": "View or follow runtime server logs",
         "hub": "Search, cache or activate datasets",
         "serve": "Start the API and web interface",
         "agent": "Run a workspace agent",
