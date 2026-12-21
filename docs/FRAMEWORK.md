@@ -36,7 +36,7 @@ Lucid Machines/
 │   ├── api/                    # FastAPI server, OpenAI-compatible endpoints, WebSocket telemetry
 │   └── desktop.py              # Native desktop host & process lifecycle manager
 ├── studio/                     # Tier 3: Polysom Studio Frontend & Native Host (6 editorial themes)
-│   ├── src/                    # Web frontend assets (DAG editor, Obsidian 3D Neuron Scope)
+│   ├── src/                    # Web frontend assets (DAG editor, 3D Neuron Scope)
 │   ├── windows/                # Visual Studio WPF + WebView2 native host & C# P/Invoke bridge
 │   └── installer/              # Automated hardware-aware installers
 ├── models/                     # Triune architecture templates (`triune-*.json`) & `junkie.json` flagship model target

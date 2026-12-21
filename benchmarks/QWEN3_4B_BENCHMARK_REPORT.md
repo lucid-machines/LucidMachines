@@ -11,7 +11,8 @@
 
 | Runtime / Arm | Packed Layers | Load Time | Cold-Prompt TTFT | Steady Decode tok/s | Peak VRAM | vs. Unsloth 4-bit |
 | --- | --- | --- | --- | --- | --- | --- |
-| **`polysom_nvfp4_transmuted`** (NVFP4 + 3-Tier Exits + CG) | `NVFP4Linear: 252`, `Linear: 11` | `9.65 s` | **`53.7 ms`** | **`53.29 tok/s`** | **`3,269.4 MB`** | **+55.2% decode, -271 MB VRAM** |
+| **`polysom_nvfp4_transmuted` (GEMV v2 + QKV/Gate+Up/`lm_head`, `78b55ef`, warm)** | `NVFP4Linear: 145`, `Linear: 10` | `14.31 s` | **`63.5 ms`** | **`57.62 tok/s` (`59.13` peak)** | **`3,436.1 MB`** | **+67.8% decode (+65.8% E2E), -104 MB VRAM** |
+| **`polysom_nvfp4_transmuted` (baseline, cool)** | `NVFP4Linear: 252`, `Linear: 11` | `9.65 s` | **`53.7 ms`** | **`53.29 tok/s`** | **`3,269.4 MB`** | **+55.2% decode, -271 MB VRAM** |
 | **`polysom_ggml_q4km`** (Triton GGML Q4_K/Q6_K + CG) | `GGMLQuantLinear: 252`, `Linear: 1` | `9.19 s` | `519.5 ms` | **`48.55 tok/s`** | **`3,299.0 MB`** | **+41.4% decode, -241 MB VRAM** |
 | `unsloth_4bit` (`unsloth 2026.10.10`, bnb 4-bit) | `Linear4bit: 210`, `Linear: 43` | `5.41 s` | `51.01 ms` | `34.34 tok/s` | `3,540.0 MB` | Baseline |
 | `ollama_llamacpp_q4km` (native C++/CUDA `llama.cpp`) | Full C++ GGML | — | `9.42 ms` | `98.55 tok/s` | `4,553 MB` total | C++ Reference |

@@ -1,36 +1,26 @@
 ﻿# Lucid Machines - Roadmap
 
-_Last updated: 2026-12-20 (current release `v1.1.1`, next release `v1.2.0`)_
+_Last updated: 2026-12-22 (current release `v1.1.1`, next release `v1.2.0`)_
 
-This file is the live status board: what is shipping, what is running right now, what research is being prepared for publication, and the concrete goals for the next release. For the long-horizon architecture ideas (MLA, radix prompt cache, loss-free routing, etc.) see [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md). For manuscript status see [papers/README.md](../papers/README.md) and [papers/PUBLICATION_CHECKLIST.md](../papers/PUBLICATION_CHECKLIST.md).
+This file is the live status board: verified benchmarks, shipped releases, active research milestones, and concrete goals for `v1.2.0`. For long-horizon architecture ideas see [FRONTIER_RESEARCH_ROADMAP.md](FRONTIER_RESEARCH_ROADMAP.md). For manuscript status see [papers/README.md](../papers/README.md) and [papers/PUBLICATION_CHECKLIST.md](../papers/PUBLICATION_CHECKLIST.md).
 
 ---
 
-## 1. Now: Junkie v5 "usable frontier" campaign (Active)
+## 1. Current Verified Milestones & Active Research (Dec 2026)
 
-Single-checkpoint Junkie v5 campaign (`scripts/chain_v5_usable_frontier.sh`) run end-to-end on one RTX 5070 Laptop GPU (8 GB; ~6,998 MiB usable in WSL), from dense CPT through MoE co-adaptation, chat SFT, RLVR, two-track evaluation, HF export, and a leaderboard kit.
+### Verified Benchmarks (Single RTX 5070 Laptop 8 GB, SM120)
+- **Independent LR-Swept 7-Optimizer Benchmark (`benchmarks/optimizer_lr_sweep_fp32_master.json`, `moe75m`, FP32 masters, $N=5$ seeds, disjoint sweep/eval shards):** `CentroidSteer` ($r=16$) ranked **#1 of 7** (`6.1788 ± 0.0251` val loss, `5.49 B/p` total, `0.32 B/p` expert, `2,202 MB` VRAM), winning `5/5` seeds vs. `AdamW`, `8-bit AdamW`, `GaLore`, `Lion`, and `Adafactor`, and `4/5` seeds vs. `Muon + AdamW` (`-0.0307` nats, `-45.6%` total weight+state memory).
+- **Controlled 5M-Token Equal-Tokens & Equal-FLOPs Ablation (`benchmarks/dense_vs_junkie_ablation_5m.json`, $4.92\text{M}$ tokens / $3.60\times 10^{15}$ matched FLOPs, held-out FineWeb-Edu BPB):** `Junkie Looped` (`105.86M` active / `163.13M` total, 2 loops) achieved **`1.7260` BPB** (`4.3667` val loss), outperforming matched `Plain-GLA` (`1.7399` BPB at 1,825 steps) and `Dense SDPA` (`1.9114` BPB at 1,939 steps).
+- **`Qwen3-4B` (4.0B, 36L) Cold/Warm Serving (`benchmarks/qwen3_4b_rtx5070_benchmark.json` + vectorized NVFP4 GEMV v2):** Polysom NVFP4 reaches **`57.62 tok/s` median / `59.13 tok/s` peak** (`56.48 tok/s` end-to-end, `63.5 ms` cold TTFT, `3,436 MB` VRAM, `55` warm prefix tokens cached) — **`+65.8%` faster end-to-end than same-GPU Unsloth 4-bit** (`34.07 tok/s`, `3,540 MB`).
+- **Papers 1 & 2 Refreshed & Staged for arXiv:** Both `centroidsteer.pdf` (15 pp) and `triune_architecture.pdf` (16 pp) compile with zero errors/overfulls and are staged as verified arXiv tarballs in `papers/dist/arxiv/`.
 
-| Stage | What | Status | Result |
-| --- | --- | --- | --- |
-| 18a1 | Dense CPT (3,000 steps) | Done | val `3.7463 -> 3.4140`, best train `2.7758` (`checkpoints/junkie_v5_usable_cpt/`) |
-| 18a2 | MoE NVFP4 co-adaptation (300 steps) | Done | val `3.4289`; 640 experts packed (`2,015.2M` params) |
-| 18b | Chat SFT (800 steps) | Done | `chat_val 2.9135 -> 1.7526`, best at final step (`junkie_v4_chat_best.pt`, `chat_sft_metrics.json`) |
-| 18c | RLVR self-play curriculum (100 steps) | Partial | reached step 75; rewards flat `~0.15-0.20`; `junkie_v4_rlvr_latest.pt` exists |
-| 18d | Two-track MC eval + GSM8K TIR + HF export + leaderboard kit | **Blocked / not running** | track 1 at 11/14 task-lines; see below |
+### Active Junkie v5 Research Queue (Next Up)
+1. **Zeroed-Expert Contribution Check (2.35B v5 checkpoint):** Evaluate held-out loss with `set_routed_expert_scale(0.0)` vs. `1.0` + router entropy / dead-expert audit to measure real expert utilization before publishing any 2.35B quality claims.
+2. **50M–100M Token Matched Ablation & 1-at-a-Time Component Ablations:** Scale the `Dense SDPA` vs. `Plain-GLA` vs. `Junkie Looped` equal-FLOPs comparison from 5M to 50M–100M tokens and isolate selective loss, 2-step MTP, JEV, and pointer copy individually.
+3. **Full Downstream Evaluation & `lm-eval-harness` Cross-Check:** Run full-split MC/TIR evaluation (with `--resume`) and cross-check one checkpoint against official `lm-eval-harness`.
+4. **Sub-4-bit GGUF Quants & Self-Speculative Calibration:** Add `IQ4_XS`, `Q3_K`, and `IQ3_XXS` Triton GEMV kernels to `fast_ggml.py` and calibrate Reflex-L9 / Limbic-L22 exits for `100+ tok/s` speculative decode on 4B models.
 
-**18d results captured so far (n=150, cross-entropy / MC, no NVMe RAG):**
-
-- `loops_2`: arc_easy `0.3200`, arc_challenge `0.2733`, piqa `0.5600`, hellaswag `0.3000`, boolq `0.6200`, winogrande `0.4933`, mmlu `0.1800`.
-- `adaptive_calm`: arc_easy `0.3000`, arc_challenge `0.2667`, piqa `0.5667` (slightly worse than `loops_2`, no measured win yet).
-- Missing: remaining track 1 tasks, `adaptive_calm` on the rest, track 2, GSM8K TIR, `benchmarks/junkie_v5_usable_track1_mc.json`, `..._track2_mc.json`, `..._gsm8k_tir.json`, `release/hf_junkie_v5_usable`.
-
-**18d blocker and fix plan:**
-
-- The stage died silently (`state: running` left stale in `v5_usable_status.json` since 2026-12-14; no traceback, no `FAILED` line, no artifact) at least 4 times, correlated with host/Modern Standby suspends and WSL restarts.
-- Previous runs had no recovery file. Stage 18d now uses `eval_downstream.py --resume` to save each completed mode/task pair in `<report>.json.partial`. Restart with the same inputs and arguments; the unfinished task restarts. The final report appears only after all tasks finish.
-- Next actions: relaunch 18d under supervision on a host that stays awake; capture the cause of any further termination (OOM, standby, or external WSL shutdown).
-
-**18c decision:** RLVR was allowed to finish rather than cut short because 18d falls back `RLVR_BEST -> RLVR_FINAL -> SFT_PICK`; a half-trained truncated checkpoint would otherwise become the eval target. If RLVR is abandoned in a future run, export/eval must pin `SFT_PICK` explicitly.
+*(Historical v5 prototype stages: 18a1 Dense CPT `3.4140` val loss; 18a2 MoE NVFP4 co-adaptation `3.4289` val loss; 18b separate assistant-masked Chat SFT `1.7526` chat_val; 18c RLVR partial at step 75. Note: CPT and assistant-masked SFT losses are on different datasets/masking and are not directly comparable.)*
 
 ---
 
