@@ -7639,7 +7639,8 @@ if HAS_FASTAPI:
         if raw_source.lower().startswith("ollama:"):
             from lucid_machines.runtime.model_scanner import _is_tag_live_in_ollama, query_ollama_running_tags
 
-            if _is_tag_live_in_ollama(raw_source, query_ollama_running_tags()):
+            native_requested = bool(req.nvfp4 or req.disk_stream or (req.quantize and str(req.quantize).strip()))
+            if not native_requested and _is_tag_live_in_ollama(raw_source, query_ollama_running_tags()):
                 try:
                     state_info = await asyncio.to_thread(pytorch_state.load_ollama_model, raw_source)
                     return {
@@ -7649,14 +7650,29 @@ if HAS_FASTAPI:
                     }
                 except Exception as exc:
                     return {"status": "error", "message": str(exc)}
-            return {
-                "status": "error",
-                "message": (
-                    f"{raw_source} is not running in local Ollama. Start Ollama (`ollama serve`) and pull/run the tag, "
-                    "load a local .gguf / Hugging Face / SafeTensors / NVFP4 path directly, "
-                    "or use Transmute with compatible local weights."
-                ),
-            }
+            # Load the local Ollama GGUF blob natively in Polysom without requiring the Ollama daemon.
+            eff_quant = req.quantize or ("nvfp4" if req.nvfp4 else "ggml")
+            try:
+                state_info = await asyncio.to_thread(
+                    pytorch_state.load_hf_model,
+                    raw_source,
+                    nvfp4=bool(req.nvfp4),
+                    quantize=eff_quant,
+                    disk_stream=bool(req.disk_stream),
+                    quantize_lm_head=bool(req.quantize_lm_head),
+                    disk_cache_dir=req.disk_cache_dir,
+                    expert_pager=bool(req.expert_pager),
+                    expert_store=req.expert_store,
+                    max_gpu_experts=int(req.max_gpu_experts),
+                    max_ram_experts=int(req.max_ram_experts),
+                )
+                return {
+                    "status": "success",
+                    "message": f"Loaded {raw_source} natively in Polysom ({eff_quant})",
+                    **state_info,
+                }
+            except Exception as exc:
+                return {"status": "error", "message": str(exc)}
         if Path(raw_source).suffix.lower() == ".gguf":
             gguf_p = Path(raw_source).resolve(strict=False)
             allowed_gguf_roots = _get_allowed_roots(
