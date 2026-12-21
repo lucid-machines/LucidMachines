@@ -1,4 +1,6 @@
-# Workflow 2: High-Efficiency Token & Rules Compliance Workflow (`Lucid Machines v1.0.0`)
+# Workflow 2: High-Efficiency Token & Rules Compliance Workflow
+
+> **Archived `v1.0.0` contributor protocol.** For current release status (`v1.1.1`) and live research milestones, see [`docs/ROADMAP.md`](ROADMAP.md) and [`RELEASE_NOTES.md`](../RELEASE_NOTES.md).
 
 This document codifies **Workflow 2** for all human and AI agent contributors working in the **Lucid Machines** (`TriuneTransformer` architecture, `Junkie` models, `CentroidSteer` optimizer, and `Polysom Studio` workbench) repository. A machine-readable copy is also registered at [`.agent/workflows/workflow-2.md`](../.agent/workflows/workflow-2.md).
 

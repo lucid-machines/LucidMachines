@@ -57,13 +57,13 @@ python3 studio/installer/installer.py --yes --no-launch
 ## 3. Manual Python SDK Installation (`pip`)
 
 ```bash
-# Core framework
+# Core framework + standalone KCX + local API/serving engine (full feature set)
 pip install -e .
 
-# With Polysom Studio web/API server dependencies
+# Optional: add pywebview desktop wrapper & W&B logging
 pip install -e ".[studio]"
 
-# Full developer & training installation
+# Full developer & training extras (bitsandbytes, pytest, ruff)
 pip install -e ".[all]"
 ```
 

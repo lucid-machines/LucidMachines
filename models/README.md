@@ -1,6 +1,6 @@
 ﻿# Lucid Machines — Triune Architecture Presets & Inaugural `Junkie` Configurations
 
-This directory contains architecture specifications and configuration files for the **Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` inside the `lucid_machines` package, plus `UniversalTransformer`), including the 12 `triune-*` architecture scale templates (`models/configs/triune-*.json`) and the dedicated configurations for **Junkie** (`models/configs/junkie-mini.json`, `junkie-1b.json`, `junkie-3b.json`, `junkie-7b.json`, and `junkie.json`), Lucid Machines' inaugural flagship model family. Current training and evaluation status is tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md).
+This directory contains architecture specifications and configuration files for the **Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` inside the `lucid_machines` package, plus `UniversalTransformer`), including the 12 `triune-*` architecture scale templates (`models/configs/triune-*.json`) and the dedicated configurations for **Junkie** (`models/configs/junkie-mini.json`, `junkie-1b.json`, `junkie-3b.json`, `junkie-7b.json`, and `junkie.json`), Lucid Machines' research model family. Current training and evaluation status is tracked in [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ## Architecture Overview
 
@@ -13,7 +13,7 @@ This directory contains architecture specifications and configuration files for 
   - **Cortex Head**: Full-depth exit at final layer (100% depth).
   - Intermediate exit heads are normalized with parameter-free `RMSNorm` to match Cortex representation scale and calibrated via conformal CALM margin gating (`exit_policy="calm"`).
 
-## Inaugural Flagship Model To Be Trained (`models/configs/junkie*.json`)
+## `Junkie` Research Model Configurations (`models/configs/junkie*.json`)
 
 | Config File | Model Name | Total Params (Exact `meta`) | Active Params (Reflex / Limbic / Cortex / Expected) | Layers | Hidden Dim | Heads | Experts | Exit Layers |
 | :--- | :--- | ---: | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -36,19 +36,19 @@ This directory contains architecture specifications and configuration files for 
 | `triune-2.5b` | — | 18 | 1280 | 10 | 8 + 1 shared | L5, L13 | 2.45B Multi-Exit MoE |
 | `triune-large` | — | 28 | 1536 | 12 | 8 + 1 shared | L8, L19 | Deep Workstation MoE |
 | `triune-moe` | — | 24 | 1280 | 10 | 16 + 1 shared | L6, L16 | 16-Expert Sparse MoE |
-| `triune-7b` | — | 32 | 2048 | 16 | 8 + 1 shared | L8, L22 | 7.2B Flagship MoE |
+| `triune-7b` | — | 32 | 2048 | 16 | 8 + 1 shared | L8, L22 | 7.2B Research MoE |
 | `triune-frontier` | `triune-32b` | 48 | 2560 | 20 | 16 + 1 shared | L11, L30 | Frontier Sparse Scale |
 
 JSON configurations live in `models/configs/` (`triune-*.json` + `junkie.json`, all with `"architecture": "TriuneTransformer"` and `"model_type": "triune"`).
 
-> **Evaluated 90.79M Baseline Checkpoint**: All current end-to-end benchmarks evaluate the existing `90.79M` checkpoint (`checkpoints/triune_studio_step_36500_rescued.pt`, `step_40555`, **90,789,271** total / **64,206,871** active parameters per token), the 5-seed FineWeb-Edu cold-start LM benchmark (`Suite 3`, `0.264 B/p`, `2.2012` vs. `2.2472` `nosteer`, `p = 0.0112`, and `2.2585` `random_same_mem`, `p = 0.0006`), and the `75.8M` FineWeb-Edu continuation benchmark (`Suite 4`, `0.201 B/p`, `4.9934` vs. `4.9945` `nosteer`, `p = 0.0004`, `4.9945` `random_same_mem`, `p = 0.0005`, and `4.9954` `adamw`, `p = 0.0038`). **Junkie** (`models/configs/junkie*.json`) defines the inaugural flagship target presets. The active **Junkie v5 usable** research campaign trains a separate **2.35B NVFP4 MoE** (`293.5M` dense core + `2,015.2M` routed experts across `640` experts) on one 8 GB RTX 5070; it is not yet a usable model, the `v1.1.1` release ships no trained Junkie weights, and 18d evaluation is incomplete. See [`docs/ROADMAP.md`](../docs/ROADMAP.md).
+> **Current Evaluation Status**: End-to-end Triune benchmarks evaluate the `90.79M` checkpoint (`checkpoints/triune_studio_step_36500_rescued.pt`, `step_40555`), the 5-seed LR-swept 7-optimizer benchmark (`benchmarks/optimizer_lr_sweep_fp32_master.json`, `CentroidSteer` #1 of 7), the 5M-token equal-FLOPs ablation (`benchmarks/dense_vs_junkie_ablation_5m.json`, `Junkie Looped` `1.7260` BPB vs. `1.7399` GLA / `1.9114` Dense SDPA), and `Qwen3-4B` NVFP4 (`57.62 tok/s` / `3.44 GB`). **Junkie** (`models/configs/junkie*.json`) defines the research model presets; `v1.1.1` ships code only (no trained Junkie weights), and 50M–100M scaling + full downstream evaluations are in progress. See [`docs/ROADMAP.md`](../docs/ROADMAP.md).
 
 ## Loading Models
 
 ```python
 import lucid_machines
 
-# Load a Triune architecture template ("triune-2.5b") or first flagship target ("junkie")
+# Load a Triune architecture template ("triune-2.5b") or Junkie research preset ("junkie")
 model = lucid_machines.load_model("triune-2.5b")
 print(f"Loaded {model.__class__.__name__} ({sum(p.numel() for p in model.parameters()):,} parameters)")
 ```
