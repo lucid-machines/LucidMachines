@@ -2148,6 +2148,7 @@ if HAS_FASTAPI:
                 self.active_checkpoint = ckpt_label
                 self.active_model_id = active_model_id or f"triune-{slug_base or 'transmuted'}"
                 self.weights_loaded = bool(transfer_report.get("weights_transferred", True))
+                self.model_ejected = False
                 self.explicit_architecture_active = False
                 self.step = 0
                 self.total_tokens_trained = 0

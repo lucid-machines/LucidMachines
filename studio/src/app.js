@@ -8043,6 +8043,7 @@
             }
             if (data.weights_transferred) {
               setWeightsLoaded(true);
+              setModelEjected(false);
               setActiveCheckpointName(data.checkpoint || targetModel);
               setInspectorTargetModel('active');
               if (data.needs_distillation || transferMode === 'native_distill') {
