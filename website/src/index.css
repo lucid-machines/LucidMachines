@@ -80,7 +80,7 @@
   }
   html {
     scroll-behavior: smooth;
-    scroll-padding-top: 0px;
+    scroll-padding-top: 90px;
     overflow-x: clip;
   }
   body {
@@ -2185,7 +2185,7 @@
 
 @media (max-width: 899px) {
   html {
-    scroll-padding-top: 0px;
+    scroll-padding-top: 78px;
   }
   .desktop-nav,
   .header-source {
@@ -2585,7 +2585,7 @@
     --gutter: 24px;
   }
   html {
-    scroll-padding-top: 0px;
+    scroll-padding-top: 76px;
   }
   .section-space {
     padding-top: 90px;
