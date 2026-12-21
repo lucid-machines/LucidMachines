@@ -1092,7 +1092,30 @@ if HAS_FASTAPI:
             self.tokens_trained = restored
             self.current_lr = float(self.lr_schedule(self.config, self.step))
 
-            # Auto-restore active checkpoint weights on startup (single-pass load without duplicate CPU copies)
+            # Auto-restore active checkpoint or transmuted Ollama/GGUF weights on startup
+            if HAS_TORCH and not explicit_unloaded:
+                saved_ckpt_str = str(self.active_checkpoint or "").strip()
+                saved_arch = self.architecture_spec if isinstance(self.architecture_spec, dict) else {}
+                if saved_ckpt_str.lower().startswith("ollama:") or saved_ckpt_str.lower().endswith(".gguf"):
+                    try:
+                        saved_prec = str(saved_arch.get("precision") or "nvfp4").lower()
+                        q_arg = "ggml" if saved_prec == "ggml" else "nvfp4"
+                        if saved_arch.get("transmute_mode") == "early_exit":
+                            self.transmute_hf_model(
+                                saved_ckpt_str,
+                                quantize=q_arg,
+                                active_model_id=self.active_model_id,
+                            )
+                        else:
+                            self.load_hf_model(saved_ckpt_str, quantize=q_arg)
+                        print(f"[Triune Engine] Auto-restored local weights: {saved_ckpt_str} ({q_arg})")
+                        return
+                    except Exception as exc:
+                        print(f"[Triune Engine] Could not auto-restore {saved_ckpt_str}: {exc}")
+                        self.weights_loaded = False
+                        self.model_ejected = True
+                        return
+
             if HAS_TORCH and ckpt_dir.is_dir() and not explicit_unloaded:
                 target_ckpt = None
                 if self.active_checkpoint:

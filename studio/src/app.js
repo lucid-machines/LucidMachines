@@ -14753,11 +14753,11 @@
                   marginLeft: '2px'
                 }
               }, 'Purge'),
-              (weightsLoaded || isEjectingModel) && e('button', {
+              (weightsLoaded || isEjectingModel || (vramUsage && Number(vramUsage.allocated) > 0.05)) && e('button', {
                 className: 'btn-purge',
                 onClick: handleEjectModel,
                 disabled: backendStatus !== 'online' || isTraining || isGenerating || isLoadingSavedModel || isEjectingModel,
-                title: 'Unload the active local model, not just unused GPU cache'
+                title: 'Unload the active local model and free GPU VRAM'
               }, isEjectingModel ? 'Ejecting…' : 'Eject model')
             ),
 
