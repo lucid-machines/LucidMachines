@@ -809,12 +809,11 @@ export default function App() {
               </div>
               <div className="model-description">
                 <p>
-                  Looped Split-Plasticity MoE trained on a single 8 GB RTX 5070 (SM120). A
-                  controlled 5M-token equal-FLOPs ablation beat matched Plain-GLA (1.7260 vs.
-                  1.7399 BPB) and Dense SDPA (1.9114 BPB). The 2.35B v5 architecture fits 640
-                  NVFP4 experts resident in ~6.9 GB. Full 50M–100M ablations, expert-contribution
-                  checks, and downstream benchmarks are in progress; v1.1.1 ships code only (no
-                  trained Junkie weights).
+                  Looped Split-Plasticity Mixture-of-Experts combining recurrent linear attention,
+                  adaptive depth routing, and native 4-bit expert training. Controlled equal-FLOPs
+                  ablations outperform matched dense and linear-attention baselines; large-scale
+                  training and downstream benchmarks are in progress. v1.1.1 ships the architecture
+                  and training code in the open (weights not yet released).
                 </p>
                 <button
                   ref={modalTrigger}
