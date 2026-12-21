@@ -695,6 +695,19 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
     let h = 420;
     const frame = frameClock();
 
+    let pendingPw = 0;
+    let pendingPh = 0;
+    let needsResize = false;
+
+    const applyResize = () => {
+      if (!needsResize) return;
+      needsResize = false;
+      if (pendingPw > 0 && pendingPh > 0 && (canvas.width !== pendingPw || canvas.height !== pendingPh)) {
+        canvas.width = pendingPw;
+        canvas.height = pendingPh;
+      }
+    };
+
     const resize = () => {
       // Measure unrotated layout box via clientWidth/clientHeight so panel rotation never causes buffer skew
       w = canvas.clientWidth || 680;
@@ -703,21 +716,27 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
       const pw = Math.floor(w * currentDpr);
       const ph = Math.floor(h * currentDpr);
       if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
+        pendingPw = pw;
+        pendingPh = ph;
+        needsResize = true;
+        if (!closed && inView && !document.hidden) {
+          draw(performance.now(), true);
+        } else {
+          applyResize();
+        }
       }
     };
-    resize();
 
-    const draw = (now: number) => {
-      rafId = 0;
+    const draw = (now: number, force = false) => {
+      if (!force) rafId = 0;
       if (closed || !inView || document.hidden) return;
 
-      const elapsed = frame(now, dragging ? 60 : 30);
-      if (!elapsed) {
+      const elapsed = frame(now, dragging || force || needsResize ? 60 : 30);
+      if (!elapsed && !force && !needsResize) {
         schedule();
         return;
       }
+      applyResize();
       const steps = elapsed * 0.06;
       const t = now * 0.001;
 
@@ -761,7 +780,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
         drawStiefelManifold(ctx, w, h, t, smoothYaw, smoothPitch);
       }
 
-      rafId = window.requestAnimationFrame(draw);
+      if (!force) schedule();
     };
 
     const schedule = () => {
@@ -769,6 +788,7 @@ export function ManifoldCanvas({ type, active = true }: ManifoldCanvasProps) {
         rafId = window.requestAnimationFrame(draw);
       }
     };
+    resize();
 
     const onDown = (ev: PointerEvent) => {
       dragging = true;

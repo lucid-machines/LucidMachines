@@ -423,6 +423,20 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
 
     const frame = frameClock();
     let lastScroll = -1;
+    let pendingW = 0;
+    let pendingH = 0;
+    let needsResize = false;
+
+    const applyResize = () => {
+      if (!needsResize) return;
+      needsResize = false;
+      if (pendingW > 0 && pendingH > 0 && (canvas.width !== pendingW || canvas.height !== pendingH)) {
+        canvas.width = pendingW;
+        canvas.height = pendingH;
+        gl.viewport(0, 0, pendingW, pendingH);
+      }
+    };
+
     const resize = () => {
       const width = canvas.clientWidth || window.innerWidth;
       const height = canvas.clientHeight || window.innerHeight;
@@ -432,24 +446,31 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
       const w = Math.max(1, Math.floor(width * dpr));
       const h = Math.max(1, Math.floor(height * dpr));
       if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-        gl.viewport(0, 0, w, h);
-        if (bothLoaded && frozenProgress !== null) drawFrame(performance.now());
+        pendingW = w;
+        pendingH = h;
+        needsResize = true;
+        // Resize and paint atomically in the same task so the WebGL backbuffer
+        // is never composited blank/black between resize and next rAF.
+        if (bothLoaded && !closed && (frozenProgress !== null || (inView && !document.hidden))) {
+          drawFrame(performance.now(), true);
+        } else {
+          applyResize();
+        }
       }
     };
 
-    const drawFrame = (now: number) => {
-      rafId = 0;
+    const drawFrame = (now: number, force = false) => {
+      if (!force) rafId = 0;
       if (closed || !bothLoaded || (frozenProgress === null && (!inView || document.hidden))) return;
       const scrollY = window.scrollY;
-      const interacting = animStartRef.current !== null || scrollY !== lastScroll ||
+      const interacting = force || needsResize || animStartRef.current !== null || scrollY !== lastScroll ||
         Math.abs(targetPx - smoothPx) + Math.abs(targetPy - smoothPy) > 0.01;
       const elapsed = frame(now, interacting ? 60 : 24);
-      if (!elapsed && frozenProgress === null) {
+      if (!elapsed && !force && !needsResize && frozenProgress === null) {
         scheduleFrame();
         return;
       }
+      applyResize();
       lastScroll = scrollY;
 
       if (frozenProgress !== null) {
@@ -466,7 +487,7 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         }
       }
 
-      const easing = 1 - Math.pow(0.93, elapsed * 0.06);
+      const easing = 1 - Math.pow(0.93, (elapsed || 16) * 0.06);
       smoothPx += (targetPx - smoothPx) * easing;
       smoothPy += (targetPy - smoothPy) * easing;
       const scrollNorm = Math.min(1, Math.max(0, scrollY / Math.max(1, window.innerHeight)));
@@ -492,7 +513,7 @@ export function HeroCanvas({ refracted, onTransitioningChange }: HeroCanvasProps
         setReady(true);
       }
 
-      scheduleFrame();
+      if (!force) scheduleFrame();
     };
 
     const scheduleFrame = () => {
