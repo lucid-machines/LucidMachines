@@ -1,7 +1,7 @@
 """Named connection profiles, live status/monitor, and log helpers for KCX operator workflows.
 
-Provides PolyStrata/Strata-parity server management commands (`kcx connection`, `kcx status`,
-`kcx monitor`, `kcx logs`) without ever printing raw API keys or secrets.
+Provides server management commands (`kcx connection`, `kcx status`, `kcx monitor`, `kcx logs`)
+without ever printing raw API keys or secrets.
 """
 
 from __future__ import annotations

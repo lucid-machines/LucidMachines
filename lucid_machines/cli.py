@@ -1220,7 +1220,7 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     learn_parser.add_argument("--device", default="auto", help="Execution device (auto, cuda, cpu)")
     learn_parser.add_argument("--json", action="store_true", help="Emit JSON compilation telemetry")
 
-    # 27. Operator Connection / Status / Monitor / Logs commands (PolyStrata / Strata workflow parity)
+    # 27. Operator Connection / Status / Monitor / Logs commands
     conn_parser = subparsers.add_parser(
         "connection",
         help="Manage named local or remote Polysom/KCX server connection profiles",

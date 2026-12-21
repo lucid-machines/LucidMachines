@@ -459,7 +459,7 @@
       name: 'RerouteNode',
       title: 'Reroute Node',
       category: 'Reroute',
-      description: 'Blender-style junction socket to organize and redirect wires cleanly across the canvas.',
+      description: 'Junction socket to organize and redirect wires cleanly across the canvas.',
       inputs: ['in'],
       outputs: ['out'],
       details: 'label=reroute'
@@ -3829,7 +3829,7 @@
           e('div', {
             className: 'neuron-hud-item',
             style: { color: 'var(--primary)', fontWeight: 600 }
-          }, layoutMode === 'atlas2d' ? 'Obsidian 2D Atlas' : (layoutMode === 'obsidian' ? '3D Manifold' : '3D Pipeline')),
+          }, layoutMode === 'atlas2d' ? '2D Neural Atlas' : (layoutMode === 'obsidian' ? '3D Manifold' : '3D Pipeline')),
           e('div', { className: `neuron-hud-item ${(streamVelocity && streamVelocity.current > 0) || isGenerating ? 'accent' : ''}` },
             renderIcon('bolt', 11, { marginRight: '2px' }),
             (streamVelocity && streamVelocity.current > 0) ? `${streamVelocity.current} tok/s` : (isGenerating ? 'Active Flow' : '0 tok/s')
@@ -3847,14 +3847,14 @@
           }, [renderIcon('bolt', 11, { marginRight: '3px' }), 'Stimulate']),
           e('button', {
             className: `neuron-ctrl-btn ${layoutMode === 'atlas2d' ? 'active' : ''}`,
-            title: 'Cycle between 2D Obsidian Atlas, 3D Manifold, and 3D Pipeline views',
+            title: 'Cycle between 2D Neural Atlas, 3D Manifold, and 3D Pipeline views',
             onClick: () => {
               const order = ['atlas2d', 'obsidian', 'pipeline'];
               const next = order[(order.indexOf(layoutMode) + 1) % order.length];
               setLayoutMode(next);
               try { localStorage.setItem('lucid_machines_canvas_layout', next); } catch (_) {}
             }
-          }, [renderIcon('hub', 11, { marginRight: '3px' }), layoutMode === 'atlas2d' ? '2D Obsidian Atlas' : (layoutMode === 'obsidian' ? '3D Manifold' : '3D Pipeline')]),
+          }, [renderIcon('hub', 11, { marginRight: '3px' }), layoutMode === 'atlas2d' ? '2D Neural Atlas' : (layoutMode === 'obsidian' ? '3D Manifold' : '3D Pipeline')]),
           e('button', {
             className: 'neuron-ctrl-btn',
             title: 'Reset camera pan, orbit & zoom',
@@ -10843,7 +10843,7 @@
           e('div', { style: { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } },
             e('span', { style: { fontFamily: 'var(--font-heading)', fontSize: '18px', fontWeight: 600, color: 'var(--text-main)', display: 'flex', alignItems: 'center' } },
               renderIcon('hardware', 16, { marginRight: '6px' }),
-              'Hardware Acceleration & GPU Offload (Ollama / LM Studio Tuner)'
+              'Hardware Acceleration & GPU Offload Tuner'
             ),
             e('span', { className: 'hw-device-badge', style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
               renderIcon('hardware', 12),
