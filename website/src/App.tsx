@@ -1344,7 +1344,7 @@ export default function App() {
             <h2>
               Not just larger.
               <br />
-              <em>Built for 8 GB GPUs.</em>
+              <em>Engineered from first principles.</em>
             </h2>
             <a
               className="inline-link"
