@@ -1030,14 +1030,6 @@ export default function App() {
                   >
                     Download Windows portable bundle <Arrow />
                   </a>
-                  <a
-                    className="release-cta-link secondary"
-                    href={`${releaseDownloadBase}/${pythonWheel.filename}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {pythonWheel.filename} <Arrow />
-                  </a>
                 </div>
                 <p className="release-smartscreen-note">
                   {releaseManifest.tag} Windows builds are not code-signed yet; free SignPath Foundation
@@ -1206,21 +1198,37 @@ export default function App() {
               </div>
             )}
 
-            <div className="release-checksums-grid">
-              {releaseArtifacts.map((art) => (
-                <a
-                  key={art.filename}
-                  className="release-checksum-item"
-                  href={`${releaseDownloadBase}/${art.filename}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <span className="checksum-name">{art.filename}</span>
-                  <span className="checksum-meta">{art.label}</span>
-                  <code className="checksum-hash">{art.sha256}</code>
-                </a>
-              ))}
-            </div>
+            <details style={{ marginTop: "16px" }}>
+              <summary
+                style={{
+                  cursor: "pointer",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  color: "var(--muted)",
+                  userSelect: "none",
+                  padding: "8px 0",
+                }}
+              >
+                SHA-256 checksums &amp; other {selectedOs === "windows" ? "Windows" : selectedOs === "macos" ? "macOS" : "Linux"} / Python packages ({releaseManifest.tag})
+              </summary>
+              <div className="release-checksums-grid" style={{ marginTop: "10px" }}>
+                {releaseArtifacts
+                  .filter((art) => !art.filename.endsWith(".pdf") && (art.os === selectedOs || art.os === "all"))
+                  .map((art) => (
+                    <a
+                      key={art.filename}
+                      className="release-checksum-item"
+                      href={`${releaseDownloadBase}/${art.filename}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <span className="checksum-name">{art.filename}</span>
+                      <span className="checksum-meta">{art.label}</span>
+                      <code className="checksum-hash">{art.sha256}</code>
+                    </a>
+                  ))}
+              </div>
+            </details>
           </div>
         </section>
 
