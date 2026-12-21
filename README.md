@@ -180,7 +180,7 @@ kcx plan-memory --vram-gb 8.0
 Baseline `TriuneTransformer` templates:
 - **`junkie-mini`** (`models/configs/junkie-mini.json`): **535,101,975** (`535.10M`) total / **230.81M** expected active (`12L / 1024D / 8H / 4E+1S`, `3.12 GiB` BF16 static VRAM).
 - **`junkie-1b`** (`models/configs/junkie-1b.json`): **1,162,535,483** (`1.16B`) total / **374.99M** expected active (`22L / 1024D / 8H / 4E+1S`, `5.87 GiB` BF16 / `4.79 GiB` FP8 static VRAM).
-- **`junkie-3b`** (`models/configs/junkie-3b.json`): **2,990,355,155** (`2.99B`) total / **395.74M** MoE-trunk Cortex active / **206.73M** dynamic-exit active (`16L / 1024D / 8H / 16E+1S`, **`10.10 GiB` FP8 static** — `< 20 GiB` resident on Colab L4 24GB FP8, #1 200-CU sweet spot!).
+- **`junkie-3b`** (`models/configs/junkie-3b.json`): **2,990,355,155** (`2.99B`) total / **395.74M** MoE-trunk Cortex active / **206.73M** dynamic-exit active (`16L / 1024D / 8H / 16E+1S`, **`10.10 GiB` FP8 static** — streams cleanly on 8 GB GPUs via `LayerStreamingEngine`).
 - **`junkie-7b` / `junkie`** (`models/configs/junkie-7b.json` & `junkie.json`): **7,396,845,163** (`7.40B`) total / **1.95B** expected active (`32L / 2048D / 16H / 8E+1S`, `34.49 GiB` BF16 static on single 80GB A100 vs `82.67 GiB` OOM under FP32 AdamW).
 
 Triune architecture size templates live in `models/configs/triune-*.json`:

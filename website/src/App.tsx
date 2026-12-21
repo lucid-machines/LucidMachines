@@ -113,7 +113,7 @@ const systems = [
     category: "The optimizer",
     description:
       "Rethinking how optimization uses memory. An orthogonal direct-sum MoE optimizer capturing over 92% of routed gradient energy at <0.30 bytes/param across 5-seed FineWeb-Edu validation.",
-    features: ["<0.30 B/p expert state", "Grassmann transport", "5-seed FineWeb-Edu proof"],
+    features: ["<0.30 B/p expert state", "Grassmann transport", "5-seed FineWeb-Edu validation"],
     command: "lucid_machines.CentroidSteer",
     link: `${repository}/blob/main/benchmarks/CENTROIDSTEER_UPGRADE_VALIDATION_REPORT.md`,
     action: "Read the 5-seed validation",
@@ -724,7 +724,7 @@ export default function App() {
               <div className="hero-introduction" data-tilt="">
                 <span className="note-heading">Research, from first principles.</span>
                 <p>
-                  We develop frontier AI models and the systems that make them practical.
+                  We build local-first AI architectures and the systems that make them run on consumer GPUs.
                   Fundamental research, from first principles to real machines.
                 </p>
                 <a href="#research" className="inline-link">
@@ -804,16 +804,17 @@ export default function App() {
                 <p>
                   Our flagship model
                   <br />
-                  family, in the open.
+                  family, code in the open.
                 </p>
               </div>
               <div className="model-description">
                 <p>
-                  Looped Split-Plasticity MoE trained on a single 8 GB RTX 5070 (SM120). The
-                  active v5 usable campaign runs a full 2.35B NVFP4 Mixture-of-Experts with 640
-                  experts resident in ~6.9 GB: dense-core CPT reached 3.4140 validation loss,
-                  NVFP4 MoE co-adaptation 3.4289, and chat SFT 1.7526. Downstream evaluation is
-                  still in progress; v1.1.1 does not include trained Junkie weights.
+                  Looped Split-Plasticity MoE trained on a single 8 GB RTX 5070 (SM120). A
+                  controlled 5M-token equal-FLOPs ablation beat matched Plain-GLA (1.7260 vs.
+                  1.7399 BPB) and Dense SDPA (1.9114 BPB). The 2.35B v5 run fits 640 NVFP4 experts
+                  resident in ~6.9 GB (dense-core CPT 3.4140 val loss; MoE co-adaptation 3.4289;
+                  separate assistant-masked SFT 1.7526). Full downstream and 50M–100M ablations are
+                  in progress; v1.1.1 ships code only (no trained Junkie weights).
                 </p>
                 <button
                   ref={modalTrigger}
@@ -1635,7 +1636,7 @@ export default function App() {
               <span />
             </button>
           </div>
-          <p className="eyebrow">Frontier model / Junkie v5 usable campaign</p>
+          <p className="eyebrow">Research model / Junkie v5 campaign</p>
           <h2 id="model-dialog-title">
             Junkie<span>Model brief</span>
           </h2>
@@ -1653,8 +1654,8 @@ export default function App() {
             <div>
               <dt>Current stage</dt>
               <dd>
-                v5 usable campaign: 18d downstream MC/TIR evaluation in progress (partial;
-                adaptive-CALM comparison pending)
+                5M-token equal-FLOPs ablation passed (1.7260 vs. 1.7399 GLA / 1.9114 Dense SDPA);
+                50M–100M scaling, zeroed-expert check, and full downstream eval pending
               </dd>
             </div>
             <div>
