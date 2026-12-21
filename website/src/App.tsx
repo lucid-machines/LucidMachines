@@ -811,10 +811,10 @@ export default function App() {
                 <p>
                   Looped Split-Plasticity MoE trained on a single 8 GB RTX 5070 (SM120). A
                   controlled 5M-token equal-FLOPs ablation beat matched Plain-GLA (1.7260 vs.
-                  1.7399 BPB) and Dense SDPA (1.9114 BPB). The 2.35B v5 run fits 640 NVFP4 experts
-                  resident in ~6.9 GB (dense-core CPT 3.4140 val loss; MoE co-adaptation 3.4289;
-                  separate assistant-masked SFT 1.7526). Full downstream and 50M–100M ablations are
-                  in progress; v1.1.1 ships code only (no trained Junkie weights).
+                  1.7399 BPB) and Dense SDPA (1.9114 BPB). The 2.35B v5 architecture fits 640
+                  NVFP4 experts resident in ~6.9 GB. Full 50M–100M ablations, expert-contribution
+                  checks, and downstream benchmarks are in progress; v1.1.1 ships code only (no
+                  trained Junkie weights).
                 </p>
                 <button
                   ref={modalTrigger}
@@ -1344,7 +1344,7 @@ export default function App() {
             <h2>
               Not just larger.
               <br />
-              <em>Fundamentally better.</em>
+              <em>Built for 8 GB GPUs.</em>
             </h2>
             <a
               className="inline-link"
@@ -1644,11 +1644,10 @@ export default function App() {
             Looped Split-Plasticity MoE trained on consumer Blackwell 8 GB VRAM.
           </p>
           <p>
-            Junkie v5 trains a full 2.35B NVFP4 Mixture-of-Experts (293.5M dense core +
-            2,015.2M routed experts across 640 experts) resident on one 8 GB RTX 5070: dense-core
-            CPT, NVFP4 MoE co-adaptation, balanced chat/copy/TIR SFT with pointer-copy
-            supervision, and self-play RLVR. Earlier v2 work established the 500M 10k-step base
-            (28.23 PPL), conformal CALM+JEV exits and the 500M to 1.57B upcycle.
+            Version history: v2 established the 500M base (28.23 PPL), conformal CALM+JEV exits,
+            and the 500M-to-1.57B layer-streamed upcycle. v5 moves to a 2.35B NVFP4 Looped MoE
+            (293.5M dense core + 2.02B across 640 routed experts) resident in ~6.9 GB on one 8 GB
+            RTX 5070. On the same GPU, Polysom NVFP4 serves Qwen3-4B at 57.6 tok/s (3.44 GB VRAM).
           </p>
           <dl>
             <div>
