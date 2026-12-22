@@ -247,7 +247,7 @@ jobs:
             archive_name: PolysomStudio-${{ needs.verify-version.outputs.version }}-linux-x86_64.tar.gz
             bundle_dir: dist/linux
             bundle_item: PolysomStudio.AppDir
-          - os: macos-latest
+          - os: macos-14
             platform: macos
             label: macOS App Bundle
             archive_name: PolysomStudio-${{ needs.verify-version.outputs.version }}-macos-arm64.tar.gz
