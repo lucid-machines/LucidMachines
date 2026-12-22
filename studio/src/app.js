@@ -19446,8 +19446,8 @@
                         onChange: ev => setUpgradeTransferMode(ev.target.value),
                         className: 'transmutation-select'
                       },
-                        e('option', { value: 'early_exit' }, '3-Tier Early-Exit (Exact Weights)'),
-                        e('option', { value: 'native_distill' }, 'Native MoE/GLA Surgery (Distill)')
+                        e('option', { value: 'early_exit' }, '3-Tier Early-Exit (Exact Weights — Ready to Chat)'),
+                        e('option', { value: 'native_distill' }, 'Native MoE/GLA Surgery (Untrained — Needs Distillation)')
                       )
                     ),
                     e('div', { className: 'transmutation-form-field' },

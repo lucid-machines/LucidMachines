@@ -61,7 +61,13 @@ def compute_token_logprobs_and_entropy(
         model.eval()
         with torch.inference_mode():
             inp = torch.tensor(ids, dtype=torch.long, device=model_dev).unsqueeze(0)
-            out = model(inp)
+            if not hasattr(model, "init_cache") and not getattr(model, "_is_triune", False):
+                try:
+                    out = model(inp, use_cache=False)
+                except TypeError:
+                    out = model(inp)
+            else:
+                out = model(inp)
             if hasattr(out, "logits"):
                 logits = out.logits
             elif isinstance(out, (tuple, list)):

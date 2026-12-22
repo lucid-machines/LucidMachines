@@ -2130,7 +2130,7 @@ if HAS_FASTAPI:
             if mode_norm == "native_distill":
                 teacher_model, tokenizer, metadata, actual_dev, pad_id, eos_id = load_model_for_inference(
                     source_str,
-                    device=self.device,
+                    device="cpu",
                     quantize=None,
                     disk_stream=False,
                 )
@@ -2140,8 +2140,8 @@ if HAS_FASTAPI:
                     reflex_ratio=reflex_ratio,
                     num_experts=num_experts,
                 )
-                # Keep teacher on CPU for optional follow-up distillation steps without doubling GPU VRAM
-                self.distill_teacher = teacher_model.to("cpu") if hasattr(teacher_model, "to") else teacher_model
+                # Keep teacher on CPU for optional follow-up distillation steps without blowing GPU VRAM
+                self.distill_teacher = teacher_model
                 if hasattr(model, "to") and self.device.type == "cuda":
                     try:
                         model = model.to(self.device)
@@ -2150,6 +2150,9 @@ if HAS_FASTAPI:
                         torch.cuda.empty_cache()
                         model = model.to("cpu")
                         actual_dev = torch.device("cpu")
+                if self.device.type == "cuda":
+                    gc.collect()
+                    torch.cuda.empty_cache()
             else:
                 model, tokenizer, metadata, actual_dev, pad_id, eos_id = transmute_hf_to_triune(
                     source_str,
