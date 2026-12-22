@@ -15273,9 +15273,6 @@
                               ),
                               e('optgroup', { label: 'Switch Local Engine Model' },
                                 MODEL_PRESETS.map(p => e('option', { key: p.id, value: p.id }, `${p.name}`))
-                              ),
-                              e('optgroup', { label: 'Architecture Blueprints Only (Untrained Skeleton)' },
-                                UPGRADEABLE_MODELS.map(m => e('option', { key: m.id, value: m.id }, `Blueprint: ${m.name} (${m.layers}) -> Untrained Triune`))
                               )
                             ),
                             e('button', {
@@ -19440,38 +19437,16 @@
                       )
                     ),
                     e('div', { className: 'transmutation-form-field' },
-                      e('label', { className: 'transmutation-label' }, 'Weight Transfer Mode'),
-                      e('select', {
-                        value: upgradeTransferMode,
-                        onChange: ev => setUpgradeTransferMode(ev.target.value),
-                        className: 'transmutation-select'
-                      },
-                        e('option', { value: 'early_exit' }, '3-Tier Early-Exit (Exact Weights — Ready to Chat)'),
-                        e('option', { value: 'native_distill' }, 'Native MoE/GLA Surgery (Untrained — Needs Distillation)')
-                      )
-                    ),
-                    e('div', { className: 'transmutation-form-field' },
                       e('label', { className: 'transmutation-label' }, 'Quantization'),
                       e('select', {
                         value: upgradeQuantize,
                         onChange: ev => setUpgradeQuantize(ev.target.value),
                         className: 'transmutation-select'
                       },
-                        e('option', { value: '' }, 'Auto / Native'),
+                        e('option', { value: '' }, 'Auto (NVFP4 on GGUF/Ollama)'),
                         e('option', { value: 'nvfp4' }, '4-bit NVFP4'),
                         e('option', { value: 'ggml' }, 'GGML Q4/Q5/Q6/Q8'),
                         e('option', { value: 'fp8' }, 'FP8 E4M3')
-                      )
-                    ),
-                    e('div', { className: 'transmutation-form-field' },
-                      e('label', { className: 'transmutation-label' }, 'Cortex Linear Attn (GLA)'),
-                      e('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', cursor: 'pointer', height: '34px', fontFamily: 'var(--font-mono)', fontSize: '12px', color: 'var(--text-main)' } },
-                        e('input', {
-                          type: 'checkbox',
-                          checked: upgradeCortexGla,
-                          onChange: ev => setUpgradeCortexGla(ev.target.checked)
-                        }),
-                        'Enable O(S) GLA'
                       )
                     ),
                     e('div', { className: 'transmutation-form-field', style: { display: 'flex', gap: '12px', alignItems: 'center', paddingTop: '18px' } },
@@ -19495,36 +19470,25 @@
                     e('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
                       e('button', {
                         className: 'btn-transmute-action',
-                        onClick: () => handleUpgradeModel(effectiveTarget, false),
-                        disabled: isUpgradingModel || !effectiveTarget
-                      }, [
-                        renderIcon('bolt', 13, { marginRight: '4px' }),
-                        isUpgradingModel ? 'Transmuting Layers…' : '1-Click Transmute'
-                      ]),
-                      e('button', {
-                        className: 'btn-transmute-action',
-                        style: { background: 'var(--accent-olive)', color: '#fff' },
-                        onClick: () => handleUpgradeModel(effectiveTarget, true),
-                        disabled: isUpgradingModel || !effectiveTarget,
-                        title: 'Create a fresh UNTRAINED Triune architecture skeleton (random weights — for training from scratch, not chatting)'
-                      }, [
-                        renderIcon('bolt', 13, { marginRight: '4px' }),
-                        isUpgradingModel ? 'Building Skeleton…' : 'Create Untrained Skeleton'
-                      ]),
-                      e('button', {
-                        className: 'btn-transmute-action',
                         style: {
                           background: 'var(--primary)',
                           color: 'var(--primary-contrast, #ffffff)',
                           opacity: transferDisabledReason ? 0.55 : 1
                         },
-                        onClick: () => handleUpgradeModel(effectiveTarget, true, { transferWeights: true, transferMode: upgradeTransferMode }),
+                        onClick: () => handleUpgradeModel(effectiveTarget, true, { transferWeights: true, transferMode: 'early_exit' }),
                         disabled: isUpgradingModel || Boolean(transferDisabledReason),
-                        title: transferDisabledReason || 'Load real weights into Triune, attach 3-tier Reflex/Limbic/Cortex routing, and launch Chat & Playground'
+                        title: transferDisabledReason || 'Load real pretrained weights with 3-tier Reflex/Limbic/Cortex routing and launch Chat & Playground'
                       }, [
                         renderIcon('bolt', 13, { marginRight: '4px' }),
-                        isUpgradingModel ? 'Transferring Weights…' : 'Transfer Weights & Run'
+                        isUpgradingModel ? 'Loading Real Weights…' : 'Transmute & Run (Real Weights)'
                       ]),
+                      e('button', {
+                        className: 'btn-sec',
+                        style: { padding: '6px 10px', fontSize: '11.5px', fontWeight: 600 },
+                        onClick: () => handleUpgradeModel(effectiveTarget, false),
+                        disabled: isUpgradingModel || !effectiveTarget,
+                        title: 'Preview 3-tier Reflex/Limbic/Cortex layer mapping without changing the active chat model'
+                      }, isUpgradingModel ? 'Analyzing…' : 'Preview Architecture'),
                       upgradeResult && upgradeResult.activated && e('button', {
                         type: 'button',
                         className: 'btn-sec',
@@ -19541,6 +19505,30 @@
                         disabled: isDistillingModel || isUpgradingModel,
                         title: 'Run on-device KL teacher-student distillation on the active surgical model'
                       }, isDistillingModel ? 'Distilling…' : 'Distill Active')
+                    ),
+                    e('details', { style: { width: '100%', marginTop: '6px', borderTop: '1px solid var(--border-subtle)', paddingTop: '8px' } },
+                      e('summary', { style: { cursor: 'pointer', fontSize: '11px', fontFamily: 'var(--font-mono)', color: 'var(--text-muted)' } }, 'Advanced Research: Train from Scratch / Native GLA-MoE Surgery (Untrained)'),
+                      e('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center', marginTop: '8px' } },
+                        e('button', {
+                          type: 'button',
+                          className: 'btn-sec',
+                          style: { padding: '6px 10px', fontSize: '11px' },
+                          onClick: () => handleUpgradeModel(effectiveTarget, true),
+                          disabled: isUpgradingModel || !effectiveTarget,
+                          title: 'Create a fresh randomly initialized Triune skeleton for training from scratch (cannot chat until trained)'
+                        }, 'Create Untrained Skeleton'),
+                        e('button', {
+                          type: 'button',
+                          className: 'btn-sec',
+                          style: { padding: '6px 10px', fontSize: '11px' },
+                          onClick: () => {
+                            setUpgradeTransferMode('native_distill');
+                            handleUpgradeModel(effectiveTarget, true, { transferWeights: true, transferMode: 'native_distill' });
+                          },
+                          disabled: isUpgradingModel || Boolean(transferDisabledReason),
+                          title: 'Build a native GLA/MoE Triune skeleton with CPU teacher for distillation training (cannot chat until distilled)'
+                        }, 'Native GLA/MoE Surgery + Teacher (Untrained)')
+                      )
                     )
                   )
                 );
