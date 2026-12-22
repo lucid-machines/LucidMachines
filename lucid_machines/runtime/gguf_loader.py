@@ -33,10 +33,15 @@ _GGML_Q4_1 = 3
 _GGML_Q5_0 = 6
 _GGML_Q5_1 = 7
 _GGML_Q8_0 = 8
+_GGML_Q3_K = 11
 _GGML_Q4_K = 12
 _GGML_Q5_K = 13
 _GGML_Q6_K = 14
+_GGML_IQ4_XS = 23
 _GGML_BF16 = 30
+
+_IQ4NL_KVALUES_LIST = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)
+_IQ4NL_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 
 _GGUF_SCALAR_FMTS: dict[int, tuple[str, int]] = {
     0: ("<B", 1),
@@ -362,6 +367,43 @@ def _dequantize_ggml_torch_chunk(b: torch.Tensor, ggml_type: int, target_dtype: 
         d = b[:, :2].view(torch.float16).float()
         qs = b[:, 2:34].view(torch.int8).float()
         out = qs * d
+    elif ggml_type == _GGML_Q3_K:
+        hmask = b[:, 0:32]
+        qs = b[:, 32:96].reshape(nb, 2, 32)
+        sc_raw = b[:, 96:108].to(torch.int32)
+        u0 = sc_raw[:, 0:4]
+        u1 = sc_raw[:, 4:8]
+        u2 = sc_raw[:, 8:12]
+        s0 = (u0 & 0x0F) | ((u2 & 0x03) << 4)
+        s1 = (u1 & 0x0F) | (((u2 >> 2) & 0x03) << 4)
+        s2 = ((u0 >> 4) & 0x0F) | (((u2 >> 4) & 0x03) << 4)
+        s3 = ((u1 >> 4) & 0x0F) | (((u2 >> 6) & 0x03) << 4)
+        scales = (torch.cat([s0, s1, s2, s3], dim=1) - 32).float().reshape(nb, 16, 1)
+        d = b[:, 108:110].view(torch.float16).float().reshape(nb, 1, 1)
+        chunks = []
+        for half in range(2):
+            q_half = qs[:, half, :]
+            for j in range(4):
+                low2 = ((q_half >> (2 * j)) & 3).to(torch.int16)
+                hi_zero = ((hmask & (1 << (4 * half + j))) == 0).to(torch.int16) * 4
+                chunks.append(low2 - hi_zero)
+        q_all = torch.stack(chunks, dim=1).reshape(nb, 16, 16).float()
+        out = q_all * (d * scales)
+    elif ggml_type == _GGML_IQ4_XS:
+        d = b[:, 0:2].view(torch.float16).float().reshape(nb, 1, 1)
+        sh = b[:, 2:4].to(torch.int32)
+        scales_h = sh[:, 0:1] | (sh[:, 1:2] << 8)
+        sl = b[:, 4:8].to(torch.int32)
+        low4 = torch.stack([sl & 0x0F, (sl >> 4) & 0x0F], dim=2).reshape(nb, 8)
+        high2 = (scales_h >> (_get_shift_arange(8, dev).unsqueeze(0) * 2)) & 3
+        scales = ((low4 | (high2 << 4)) - 32).float().unsqueeze(-1)
+        lut = _IQ4NL_LUT_CACHE.get(dev)
+        if lut is None:
+            lut = torch.tensor(_IQ4NL_KVALUES_LIST, dtype=torch.float32, device=dev)
+            _IQ4NL_LUT_CACHE[dev] = lut
+        qs = b[:, 8:136].reshape(nb, 8, 16)
+        q_idx = torch.cat([(qs & 0x0F).to(torch.long), (qs >> 4).to(torch.long)], dim=2)
+        out = lut[q_idx] * (d * scales)
     elif ggml_type == _GGML_Q4_K:
         dm = b[:, :4].view(torch.float16).float()
         sc, mn = _unpack_scale_min_k4_torch(b[:, 4:16])
@@ -399,9 +441,11 @@ _BLOCK_META: dict[int, tuple[int, int]] = {
     _GGML_Q4_1: (32, 20),
     _GGML_Q5_0: (32, 22),
     _GGML_Q8_0: (32, 34),
+    _GGML_Q3_K: (256, 110),
     _GGML_Q4_K: (256, 144),
     _GGML_Q5_K: (256, 176),
     _GGML_Q6_K: (256, 210),
+    _GGML_IQ4_XS: (256, 136),
 }
 
 
@@ -491,6 +535,13 @@ def dequantize_ggml_tensor(
         f32 = _dequantize_q5_0(raw_bytes, numel)
     elif ggml_type == _GGML_Q8_0:
         f32 = _dequantize_q8_0(raw_bytes, numel)
+    elif ggml_type in (_GGML_Q3_K, _GGML_IQ4_XS):
+        blk_elems, blk_bytes = _BLOCK_META[ggml_type]
+        nb_cpu = numel // blk_elems
+        b_cpu = torch.from_numpy(np.frombuffer(raw_bytes, dtype=np.uint8, count=nb_cpu * blk_bytes).copy()).view(
+            nb_cpu, blk_bytes
+        )
+        f32 = _dequantize_ggml_torch_chunk(b_cpu, ggml_type, torch.float32).numpy()
     elif ggml_type == _GGML_Q4_K:
         f32 = _dequantize_q4_k(raw_bytes, numel)
     elif ggml_type == _GGML_Q5_K:

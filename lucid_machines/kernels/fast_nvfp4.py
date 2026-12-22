@@ -636,7 +636,7 @@ def nvfp4_linear(
         has_bias = bias is not None
         bias_arg = (bias if bias.is_contiguous() else bias.contiguous()) if has_bias else out_2d
 
-        if m <= 8:
+        if m <= 2:
             # Fuse FWHT-16 directly in registers (zero extra cuBLAS launch / HBM round-trip!)
             x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
             if n >= 65536:

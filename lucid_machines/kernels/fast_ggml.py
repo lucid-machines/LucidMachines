@@ -26,16 +26,20 @@ from .dispatcher import is_triton_available, is_turbo_mode_enabled
 
 GGML_Q4_0 = 2
 GGML_Q8_0 = 8
+GGML_Q3_K = 11
 GGML_Q4_K = 12
 GGML_Q5_K = 13
 GGML_Q6_K = 14
+GGML_IQ4_XS = 23
 
 GGML_TRITON_BLOCK_META: dict[int, tuple[int, int]] = {
     GGML_Q4_0: (32, 18),
     GGML_Q8_0: (32, 34),
+    GGML_Q3_K: (256, 110),
     GGML_Q4_K: (256, 144),
     GGML_Q5_K: (256, 176),
     GGML_Q6_K: (256, 210),
+    GGML_IQ4_XS: (256, 136),
 }
 
 _FREE_VRAM_CACHE: dict[int, tuple[int, int]] = {}
@@ -416,6 +420,139 @@ if is_triton_available():
             val += tl.load(Bias_ptr + n).to(tl.float32)
         tl.store(Out_ptr + m * stride_om + n * stride_on, val.to(Out_ptr.dtype.element_ty))
 
+    @triton.jit
+    def _decode_iq4nl(idx):
+        """Decode 4-bit index [0..15] to exact GGML kvalues_iq4nl float32 value in registers."""
+        v = tl.where(idx == 0, -127.0, 0.0)
+        v = tl.where(idx == 1, -104.0, v)
+        v = tl.where(idx == 2, -83.0, v)
+        v = tl.where(idx == 3, -65.0, v)
+        v = tl.where(idx == 4, -49.0, v)
+        v = tl.where(idx == 5, -35.0, v)
+        v = tl.where(idx == 6, -22.0, v)
+        v = tl.where(idx == 7, -10.0, v)
+        v = tl.where(idx == 8, 1.0, v)
+        v = tl.where(idx == 9, 13.0, v)
+        v = tl.where(idx == 10, 25.0, v)
+        v = tl.where(idx == 11, 38.0, v)
+        v = tl.where(idx == 12, 53.0, v)
+        v = tl.where(idx == 13, 69.0, v)
+        v = tl.where(idx == 14, 89.0, v)
+        v = tl.where(idx == 15, 113.0, v)
+        return v
+
+    @triton.jit
+    def _ggml_iq4_xs_gemv_kernel(
+        X_ptr,
+        Packed_ptr,
+        Bias_ptr,
+        Out_ptr,
+        N,
+        K,
+        num_blocks_per_row,
+        stride_xm,
+        stride_xk,
+        stride_pn,
+        stride_om,
+        stride_on,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """Fused IQ4_XS GEMV directly on packed ``[N, (K // 256) * 136]`` uint8 bytes."""
+        n = tl.program_id(0)
+        m = tl.program_id(1)
+        if n >= N:
+            return
+
+        t = tl.arange(0, 16)
+        acc = tl.zeros((16,), dtype=tl.float32)
+        row_p = Packed_ptr + n * stride_pn
+        row_x = X_ptr + m * stride_xm
+
+        for b in range(0, num_blocks_per_row):
+            blk = row_p + b * 136
+            d = _load_f16_le(blk)
+            sh = _load_u16_le(blk + 2).to(tl.int32)
+            base_k = b * 256
+            for ib in tl.static_range(0, 8):
+                sl_byte = tl.load(blk + 4 + (ib // 2)).to(tl.int32)
+                low4 = (sl_byte >> (4 * (ib % 2))) & 0x0F
+                high2 = (sh >> (2 * ib)) & 3
+                dl = d * ((low4 | (high2 << 4)) - 32).to(tl.float32)
+                qb = tl.load(blk + 8 + ib * 16 + t).to(tl.int32)
+                w_lo = _decode_iq4nl(qb & 0x0F) * dl
+                w_hi = _decode_iq4nl((qb >> 4) & 0x0F) * dl
+                x_lo = tl.load(row_x + (base_k + ib * 32 + t) * stride_xk).to(tl.float32)
+                x_hi = tl.load(row_x + (base_k + ib * 32 + 16 + t) * stride_xk).to(tl.float32)
+                acc += w_lo * x_lo + w_hi * x_hi
+
+        val = tl.sum(acc, axis=0)
+        if HAS_BIAS:
+            val += tl.load(Bias_ptr + n).to(tl.float32)
+        tl.store(Out_ptr + m * stride_om + n * stride_on, val.to(Out_ptr.dtype.element_ty))
+
+    @triton.jit
+    def _ggml_q3_k_gemv_kernel(
+        X_ptr,
+        Packed_ptr,
+        Bias_ptr,
+        Out_ptr,
+        N,
+        K,
+        num_blocks_per_row,
+        stride_xm,
+        stride_xk,
+        stride_pn,
+        stride_om,
+        stride_on,
+        HAS_BIAS: tl.constexpr,
+    ):
+        """Fused Q3_K GEMV directly on packed ``[N, (K // 256) * 110]`` uint8 bytes."""
+        n = tl.program_id(0)
+        m = tl.program_id(1)
+        if n >= N:
+            return
+
+        t = tl.arange(0, 32)
+        acc = tl.zeros((32,), dtype=tl.float32)
+        row_p = Packed_ptr + n * stride_pn
+        row_x = X_ptr + m * stride_xm
+
+        for b in range(0, num_blocks_per_row):
+            blk = row_p + b * 110
+            d = _load_f16_le(blk + 108)
+            hm = tl.load(blk + t).to(tl.int32)
+            base_k = b * 256
+            for half in tl.static_range(0, 2):
+                qh = tl.load(blk + 32 + half * 32 + t).to(tl.int32)
+                for j in tl.static_range(0, 4):
+                    low2 = (qh >> (2 * j)) & 3
+                    hi_sub = tl.where((hm & (1 << (4 * half + j))) == 0, 4, 0)
+                    q_val = (low2 - hi_sub).to(tl.float32)
+                    s_idx0 = 8 * half + 2 * j
+                    s_idx1 = s_idx0 + 1
+                    g0 = s_idx0 // 4
+                    o0 = s_idx0 % 4
+                    u0 = tl.load(blk + 96 + (o0 if g0 % 2 == 0 else 4 + o0)).to(tl.int32)
+                    u2_0 = tl.load(blk + 104 + o0).to(tl.int32)
+                    sc0 = (((u0 >> (0 if g0 < 2 else 4)) & 0x0F) | (((u2_0 >> (2 * g0)) & 0x03) << 4) - 32).to(
+                        tl.float32
+                    )
+                    g1 = s_idx1 // 4
+                    o1 = s_idx1 % 4
+                    u1 = tl.load(blk + 96 + (o1 if g1 % 2 == 0 else 4 + o1)).to(tl.int32)
+                    u2_1 = tl.load(blk + 104 + o1).to(tl.int32)
+                    sc1 = (((u1 >> (0 if g1 < 2 else 4)) & 0x0F) | (((u2_1 >> (2 * g1)) & 0x03) << 4) - 32).to(
+                        tl.float32
+                    )
+                    sc_vec = tl.where(t < 16, sc0, sc1) * d
+                    xk = tl.load(row_x + (base_k + (4 * half + j) * 32 + t) * stride_xk).to(tl.float32)
+                    acc += xk * (q_val * sc_vec)
+
+        val = tl.sum(acc, axis=0)
+        if HAS_BIAS:
+            val += tl.load(Bias_ptr + n).to(tl.float32)
+        tl.store(Out_ptr + m * stride_om + n * stride_on, val.to(Out_ptr.dtype.element_ty))
+
 
 def _dequantize_ggml_rows_chunk(
     packed_rows: torch.Tensor,
@@ -476,10 +613,14 @@ def ggml_gemv(
         kernel = _ggml_q8_0_gemv_kernel
     elif ggml_type == GGML_Q4_0:
         kernel = _ggml_q4_0_gemv_kernel
+    elif ggml_type == GGML_Q3_K:
+        kernel = _ggml_q3_k_gemv_kernel
     elif ggml_type == GGML_Q4_K:
         kernel = _ggml_q4_k_gemv_kernel
     elif ggml_type == GGML_Q5_K:
         kernel = _ggml_q5_k_gemv_kernel
+    elif ggml_type == GGML_IQ4_XS:
+        kernel = _ggml_iq4_xs_gemv_kernel
     else:
         kernel = _ggml_q6_k_gemv_kernel
 

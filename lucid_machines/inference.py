@@ -630,6 +630,23 @@ class _HFCUDAGraphDecodeRunner:
         self.static_pos = torch.zeros((1, 1), dtype=torch.long, device=device)
         self._graph: torch.cuda.CUDAGraph | None = None
         self._static_out: torch.Tensor | None = None
+        # Fixed K=5 (1 current + 4 draft) CUDA Graph verifier for lossless prompt-lookup speculation
+        self._verify_k = 5
+        self._verify_tok = torch.zeros((1, self._verify_k), dtype=torch.long, device=device)
+        self._verify_pos = torch.zeros((1, self._verify_k), dtype=torch.long, device=device)
+        self._verify_write_pos = torch.zeros((self._verify_k,), dtype=torch.long, device=device)
+        self._verify_mask = torch.full(
+            (1, 1, self._verify_k, self.max_cache_len), self.neg_inf, dtype=dtype, device=device
+        )
+        self._verify_causal = torch.triu(
+            torch.full((self._verify_k, self._verify_k), self.neg_inf, dtype=dtype, device=device), diagonal=1
+        )
+        self._verify_arange = torch.arange(self._verify_k, dtype=torch.long, device=device)
+        self._verify_attn_arg: Any = (
+            {"full_attention": self._verify_mask} if has_layer_types else self._verify_mask
+        )
+        self._verify_graph: torch.cuda.CUDAGraph | None = None
+        self._verify_out: torch.Tensor | None = None
         self._cached_prefix_ids: list[int] = []
         self._prompt_len = 0
         self._prompt_logits = None
@@ -682,6 +699,50 @@ class _HFCUDAGraphDecodeRunner:
             ).logits
         self._clear_exit_acts()
         self._graph = graph
+
+        # Capture fixed K=5 parallel verification graph (skipped if sliding_window is active)
+        if self.slide_mask is None and self.max_cache_len > self._verify_k + 2:
+            try:
+                scratch_start = self.max_cache_len - self._verify_k - 1
+                self._verify_mask.fill_(self.neg_inf)
+                self._verify_mask[0, 0, :, : self._verify_k].copy_(self._verify_causal)
+                self._verify_tok.fill_(0)
+                self._verify_pos.copy_(self._verify_arange.unsqueeze(0))
+                self._verify_write_pos.copy_(self._verify_arange + scratch_start)
+                orig_wp = self.cache._write_pos
+                self.cache._write_pos = self._verify_write_pos
+                self.cache._prefill_mode = False
+                self.cache._seen = self._verify_k
+
+                v_stream = torch.cuda.Stream(device=self.device)
+                v_stream.wait_stream(torch.cuda.current_stream(self.device))
+                with torch.cuda.stream(v_stream), torch.amp.autocast("cuda", enabled=False):
+                    for _ in range(2):
+                        _ = self.model(
+                            input_ids=self._verify_tok,
+                            attention_mask=self._verify_attn_arg,
+                            position_ids=self._verify_pos,
+                            past_key_values=self.cache,
+                            use_cache=True,
+                        )
+                        self._clear_exit_acts()
+                torch.cuda.current_stream(self.device).wait_stream(v_stream)
+
+                v_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(v_graph), torch.amp.autocast("cuda", enabled=False):
+                    self._verify_out = self.model(
+                        input_ids=self._verify_tok,
+                        attention_mask=self._verify_attn_arg,
+                        position_ids=self._verify_pos,
+                        past_key_values=self.cache,
+                        use_cache=True,
+                    ).logits
+                self._clear_exit_acts()
+                self.cache._write_pos = orig_wp
+                self._verify_graph = v_graph
+            except Exception:
+                self._verify_graph = None
+                self._verify_out = None
 
     def reset_prefix_cache(self) -> None:
         self._cached_prefix_ids = []
@@ -777,6 +838,48 @@ class _HFCUDAGraphDecodeRunner:
             self._cached_prefix_ids.append(token_id if token_id is not None else int(next_input[0, 0].item()))
         return self._static_out
 
+    def verify_draft(self, token_ids: list[int]) -> tuple[int, torch.Tensor]:
+        """Run a single parallel forward pass over ``[last_tok, *draft_tokens]`` for lossless speculative verification."""
+        start_pos = self.cache._seen
+        seq_len = len(token_ids)
+        if self._verify_graph is not None and seq_len == self._verify_k:
+            self._verify_tok[0].copy_(torch.tensor(token_ids, dtype=torch.long, device=self.device))
+            self._verify_pos[0].copy_(self._verify_arange + start_pos)
+            self._verify_write_pos.copy_(self._verify_arange + start_pos)
+            self._verify_mask[0, 0, :, :start_pos] = 0.0
+            self._verify_mask[0, 0, :, start_pos : start_pos + seq_len].copy_(self._verify_causal)
+            if start_pos + seq_len < self.max_cache_len:
+                self._verify_mask[0, 0, :, start_pos + seq_len :] = self.neg_inf
+            self._verify_graph.replay()
+            return start_pos, self._verify_out
+        tok_tensor = torch.tensor([token_ids], dtype=torch.long, device=self.device)
+        pos_ids = torch.arange(start_pos, start_pos + seq_len, dtype=torch.long, device=self.device).unsqueeze(0)
+        self.cache._prefill_mode = True
+        with torch.amp.autocast("cuda", enabled=False):
+            out = self.model(
+                input_ids=tok_tensor,
+                position_ids=pos_ids,
+                past_key_values=self.cache,
+                use_cache=True,
+            )
+        self._clear_exit_acts()
+        self.cache._prefill_mode = False
+        return start_pos, out.logits
+
+    def commit_verified(self, start_pos: int, accepted_tokens: list[int]) -> None:
+        """Advance static KV cache & attention masks to the exact number of verified accepted tokens."""
+        new_seen = start_pos + len(accepted_tokens)
+        self.cache._seen = new_seen
+        self.full_mask[0, 0, 0, start_pos:new_seen] = 0.0
+        if new_seen < self.max_cache_len:
+            self.full_mask[0, 0, 0, new_seen:] = self.neg_inf
+        if self.slide_mask is not None and self.sliding_window is not None:
+            self.slide_mask.fill_(self.neg_inf)
+            win_start = max(0, new_seen - self.sliding_window)
+            self.slide_mask[0, 0, 0, win_start:new_seen] = 0.0
+        del self._cached_prefix_ids[start_pos:]
+        self._cached_prefix_ids.extend(accepted_tokens)
+
     def release(self) -> None:
         self.reset_prefix_cache()
         if self._graph is not None:
@@ -784,6 +887,13 @@ class _HFCUDAGraphDecodeRunner:
                 self._graph.reset()
             except Exception:
                 pass
+        if self._verify_graph is not None:
+            try:
+                self._verify_graph.reset()
+            except Exception:
+                pass
+        self._verify_graph = None
+        self._verify_out = None
         self._graph = None
         self._static_out = None
         self.cache = None
@@ -1540,38 +1650,72 @@ def generate_response(
             decode_depth = int(model.last_depth_choice[0].item())
 
         cancelled = False
-        for step_idx in range(gen_limit):
+        use_pld_spec = (
+            cg_runner is not None
+            and temperature == 0
+            and repetition_penalty == 1.0
+            and os.environ.get("LUCID_MACHINES_SPECULATIVE_LOOKUP") == "1"
+        )
+        ctx_tokens: list[int] = list(token_ids) if use_pld_spec else []
+        spec_draft_proposed = 0
+        spec_draft_accepted = 0
+        pending_bonus_id: int | None = None
+
+        def _find_pld_draft(hist: list[int], max_k: int) -> list[int]:
+            n = len(hist)
+            if n < 5 or max_k < 4:
+                return []
+            scan_start = max(0, n - 2048)
+            # Only trigger on high-precision 3-gram matches with full 4-token draft
+            # so every verification hits the captured K=5 CUDA Graph.
+            ngram = 3
+            tail = hist[n - ngram :]
+            limit = n - ngram - 4
+            for idx in range(limit, scan_start - 1, -1):
+                if hist[idx : idx + ngram] == tail:
+                    return hist[idx + ngram : idx + ngram + 4]
+            return []
+
+        step_idx = 0
+        while step_idx < gen_limit:
             if cancel_event is not None and cancel_event.is_set():
                 cancelled = True
                 break
-            next_logits = logits[0, -1].float()
-            if next_logits.numel() > logits_limit:
-                # Guard against unmapped dynamic composite IDs or padded vocab
-                next_logits = next_logits[:logits_limit]
-            if temperature > 0:
-                next_logits = next_logits / temperature
-            if repetition_penalty != 1.0:
-                penalized = torch.where(
-                    next_logits > 0,
-                    next_logits / repetition_penalty,
-                    next_logits * repetition_penalty,
-                )
-                next_logits = torch.where(seen, penalized, next_logits)
-                next_logits = next_logits - 0.35 * (token_counts - 1.0).clamp_min(0.0)
-            if 0 <= pad_token_id < next_logits.numel() and pad_token_id not in stop_eos_ids:
-                next_logits[pad_token_id] = float("-inf")
-            if temperature == 0:
-                next_input = torch.argmax(next_logits).view(1, 1)
-                next_id = int(next_input.item())
+            if pending_bonus_id is not None:
+                next_id = pending_bonus_id
+                pending_bonus_id = None
+                next_input = torch.tensor([[next_id]], dtype=torch.long, device=device)
             else:
-                effective_top_k = min(top_k, next_logits.numel())
-                top_vals, top_indices = torch.topk(next_logits, effective_top_k)
-                sampled_pos = torch.multinomial(torch.softmax(top_vals, dim=-1), 1)
-                next_input = top_indices.gather(0, sampled_pos).view(1, 1)
-                next_id = int(next_input.item())
+                next_logits = logits[0, -1].float()
+                if next_logits.numel() > logits_limit:
+                    # Guard against unmapped dynamic composite IDs or padded vocab
+                    next_logits = next_logits[:logits_limit]
+                if temperature > 0:
+                    next_logits = next_logits / temperature
+                if repetition_penalty != 1.0:
+                    penalized = torch.where(
+                        next_logits > 0,
+                        next_logits / repetition_penalty,
+                        next_logits * repetition_penalty,
+                    )
+                    next_logits = torch.where(seen, penalized, next_logits)
+                    next_logits = next_logits - 0.35 * (token_counts - 1.0).clamp_min(0.0)
+                if 0 <= pad_token_id < next_logits.numel() and pad_token_id not in stop_eos_ids:
+                    next_logits[pad_token_id] = float("-inf")
+                if temperature == 0:
+                    next_input = torch.argmax(next_logits).view(1, 1)
+                    next_id = int(next_input.item())
+                else:
+                    effective_top_k = min(top_k, next_logits.numel())
+                    top_vals, top_indices = torch.topk(next_logits, effective_top_k)
+                    sampled_pos = torch.multinomial(torch.softmax(top_vals, dim=-1), 1)
+                    next_input = top_indices.gather(0, sampled_pos).view(1, 1)
+                    next_id = int(next_input.item())
             if next_id in stop_eos_ids:
                 break
             generated.append(next_id)
+            if use_pld_spec:
+                ctx_tokens.append(next_id)
             if first_token_latency_ms is None:
                 decode_started = time.perf_counter()
                 first_token_latency_ms = (decode_started - started) * 1000.0
@@ -1602,14 +1746,65 @@ def generate_response(
                     if hit_stop:
                         break
                     _emit_text(cum_text)
+            step_idx += 1
             # Junkie caches are request-local: no next token needs these logits.
-            if step_idx + 1 == gen_limit and getattr(model, "_is_junkie_v2", False):
+            if step_idx == gen_limit and getattr(model, "_is_junkie_v2", False):
                 break
             if repetition_penalty != 1.0:
                 seen[next_id] = True
                 token_counts[next_id] += 1.0
             if cg_runner is not None:
-                if step_idx + 1 < gen_limit:
+                if step_idx < gen_limit:
+                    rem = gen_limit - step_idx
+                    draft = (
+                        _find_pld_draft(ctx_tokens, min(4, rem - 1))
+                        if (use_pld_spec and rem >= 3 and cg_runner.cache._seen + 5 < cg_runner.max_cache_len)
+                        else []
+                    )
+                    if draft:
+                        verify_ids = [next_id, *draft]
+                        start_pos, v_logits = cg_runner.verify_draft(verify_ids)
+                        v_preds = torch.argmax(v_logits[0, :, :logits_limit].float(), dim=-1).tolist()
+                        spec_draft_proposed += len(draft)
+                        accepted: list[int] = [next_id]
+                        hit_eos_or_stop = False
+                        bonus_tok: int | None = None
+                        for d_i, d_tok in enumerate(draft):
+                            pred_tok = int(v_preds[d_i])
+                            if pred_tok == d_tok:
+                                spec_draft_accepted += 1
+                                if d_tok in stop_eos_ids:
+                                    hit_eos_or_stop = True
+                                    break
+                                accepted.append(d_tok)
+                                generated.append(d_tok)
+                                ctx_tokens.append(d_tok)
+                                step_idx += 1
+                                if stream_decoder is not None:
+                                    cum_text, delta = stream_decoder.step(d_tok)
+                                    if delta:
+                                        for stop_seq in ("\nUser:", "\nSystem:", "User:", "Assistant:"):
+                                            if stop_seq in cum_text:
+                                                _emit_text(cum_text.split(stop_seq, 1)[0])
+                                                hit_eos_or_stop = True
+                                                break
+                                        if hit_eos_or_stop:
+                                            break
+                                        _emit_text(cum_text)
+                                if step_idx >= gen_limit:
+                                    break
+                            else:
+                                bonus_tok = pred_tok
+                                break
+                        else:
+                            # All K draft tokens matched! Bonus token is v_preds[len(draft)]
+                            bonus_tok = int(v_preds[len(draft)])
+                        cg_runner.commit_verified(start_pos, accepted)
+                        if hit_eos_or_stop or step_idx >= gen_limit:
+                            break
+                        if bonus_tok is not None:
+                            pending_bonus_id = bonus_tok
+                            continue
                     logits = cg_runner.decode_step(next_input, token_id=next_id)
             elif cache is not None:
                 logits, cache = _forward_generation_step(model, next_input, cache, decode_depth)

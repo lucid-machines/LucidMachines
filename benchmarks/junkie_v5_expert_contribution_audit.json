@@ -1,0 +1,228 @@
+{
+  "shard": "data/junkie_v2_shards/junkie_knowledge_2026/shard_0005.bin",
+  "tokens_per_eval": 16384,
+  "device": "cuda",
+  "gpu": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "results": [
+    {
+      "checkpoint": "checkpoints/junkie_v5_usable_cpt/healed_best.pt",
+      "full_experts_1_0": {
+        "routed_expert_scale": 1.0,
+        "mean_loss": 4.7747,
+        "ppl": 118.475,
+        "tokens_evaluated": 16384,
+        "elapsed_s": 57.49,
+        "router_summary": {
+          "num_moe_layers": 10,
+          "total_experts": 640,
+          "active_experts": 341,
+          "dead_experts": 299,
+          "dead_pct": 46.72,
+          "mean_norm_entropy": 0.516,
+          "mean_max_load_share": 0.1243
+        },
+        "per_layer_router": {
+          "loop_core.0.ffn": {
+            "num_experts": 64,
+            "active_experts": 38,
+            "dead_experts": 26,
+            "norm_entropy": 0.5232,
+            "max_load_share": 0.1247,
+            "uniform_share": 0.0156
+          },
+          "loop_core.1.ffn": {
+            "num_experts": 64,
+            "active_experts": 31,
+            "dead_experts": 33,
+            "norm_entropy": 0.5065,
+            "max_load_share": 0.1247,
+            "uniform_share": 0.0156
+          },
+          "loop_core.2.ffn": {
+            "num_experts": 64,
+            "active_experts": 54,
+            "dead_experts": 10,
+            "norm_entropy": 0.5542,
+            "max_load_share": 0.12,
+            "uniform_share": 0.0156
+          },
+          "loop_core.3.ffn": {
+            "num_experts": 64,
+            "active_experts": 44,
+            "dead_experts": 20,
+            "norm_entropy": 0.5027,
+            "max_load_share": 0.1249,
+            "uniform_share": 0.0156
+          },
+          "loop_core.4.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.5.ffn": {
+            "num_experts": 64,
+            "active_experts": 45,
+            "dead_experts": 19,
+            "norm_entropy": 0.5283,
+            "max_load_share": 0.1238,
+            "uniform_share": 0.0156
+          },
+          "loop_core.6.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.7.ffn": {
+            "num_experts": 64,
+            "active_experts": 45,
+            "dead_experts": 19,
+            "norm_entropy": 0.5385,
+            "max_load_share": 0.1246,
+            "uniform_share": 0.0156
+          },
+          "loop_core.8.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.9.ffn": {
+            "num_experts": 64,
+            "active_experts": 60,
+            "dead_experts": 4,
+            "norm_entropy": 0.507,
+            "max_load_share": 0.1248,
+            "uniform_share": 0.0156
+          }
+        }
+      },
+      "zeroed_experts_0_0": {
+        "routed_expert_scale": 0.0,
+        "mean_loss": 4.73589,
+        "ppl": 113.964,
+        "tokens_evaluated": 16384,
+        "elapsed_s": 2.91
+      },
+      "delta_full_minus_zero_nats": 0.03881,
+      "experts_improve_loss": false
+    },
+    {
+      "checkpoint": "checkpoints/junkie_v5_usable_rlvr/junkie_v4_best.pt",
+      "full_experts_1_0": {
+        "routed_expert_scale": 1.0,
+        "mean_loss": 4.8248,
+        "ppl": 124.562,
+        "tokens_evaluated": 16384,
+        "elapsed_s": 58.06,
+        "router_summary": {
+          "num_moe_layers": 10,
+          "total_experts": 640,
+          "active_experts": 363,
+          "dead_experts": 277,
+          "dead_pct": 43.28,
+          "mean_norm_entropy": 0.514,
+          "mean_max_load_share": 0.1243
+        },
+        "per_layer_router": {
+          "loop_core.0.ffn": {
+            "num_experts": 64,
+            "active_experts": 37,
+            "dead_experts": 27,
+            "norm_entropy": 0.5191,
+            "max_load_share": 0.1247,
+            "uniform_share": 0.0156
+          },
+          "loop_core.1.ffn": {
+            "num_experts": 64,
+            "active_experts": 37,
+            "dead_experts": 27,
+            "norm_entropy": 0.5104,
+            "max_load_share": 0.1246,
+            "uniform_share": 0.0156
+          },
+          "loop_core.2.ffn": {
+            "num_experts": 64,
+            "active_experts": 60,
+            "dead_experts": 4,
+            "norm_entropy": 0.5583,
+            "max_load_share": 0.12,
+            "uniform_share": 0.0156
+          },
+          "loop_core.3.ffn": {
+            "num_experts": 64,
+            "active_experts": 48,
+            "dead_experts": 16,
+            "norm_entropy": 0.5044,
+            "max_load_share": 0.1249,
+            "uniform_share": 0.0156
+          },
+          "loop_core.4.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.5.ffn": {
+            "num_experts": 64,
+            "active_experts": 48,
+            "dead_experts": 16,
+            "norm_entropy": 0.5129,
+            "max_load_share": 0.1248,
+            "uniform_share": 0.0156
+          },
+          "loop_core.6.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.7.ffn": {
+            "num_experts": 64,
+            "active_experts": 45,
+            "dead_experts": 19,
+            "norm_entropy": 0.5188,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.8.ffn": {
+            "num_experts": 64,
+            "active_experts": 8,
+            "dead_experts": 56,
+            "norm_entropy": 0.5,
+            "max_load_share": 0.125,
+            "uniform_share": 0.0156
+          },
+          "loop_core.9.ffn": {
+            "num_experts": 64,
+            "active_experts": 64,
+            "dead_experts": 0,
+            "norm_entropy": 0.5158,
+            "max_load_share": 0.1245,
+            "uniform_share": 0.0156
+          }
+        }
+      },
+      "zeroed_experts_0_0": {
+        "routed_expert_scale": 0.0,
+        "mean_loss": 4.81831,
+        "ppl": 123.755,
+        "tokens_evaluated": 16384,
+        "elapsed_s": 5.48
+      },
+      "delta_full_minus_zero_nats": 0.00649,
+      "experts_improve_loss": false
+    }
+  ]
+}
