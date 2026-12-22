@@ -15257,11 +15257,16 @@
                               e('optgroup', { label: 'Active Engine Architecture' },
                                 e('option', { value: 'active', style: { fontWeight: 700, color: '#10b981' } }, `Active Model: ${activeModelSpec.model_name || activeModel} (${activeModelSpec.num_layers}L / ${activeModelSpec.num_experts}E)`)
                               ),
+                              (savedModels || []).filter(m => m && m.id && m.has_weights !== false).length > 0 && e('optgroup', { label: 'Local Models (Real Weights -> Triune)' },
+                                (savedModels || []).filter(m => m && m.id && m.has_weights !== false).map(m =>
+                                  e('option', { key: `local-${m.id}`, value: m.id }, `Transmute (Real Weights): ${m.name || m.id}`)
+                                )
+                              ),
                               e('optgroup', { label: 'Switch Local Engine Model' },
                                 MODEL_PRESETS.map(p => e('option', { key: p.id, value: p.id }, `${p.name}`))
                               ),
-                              e('optgroup', { label: 'Transmute External Dense Architecture' },
-                                UPGRADEABLE_MODELS.map(m => e('option', { key: m.id, value: m.id }, `Transmute: ${m.name} (${m.layers}) -> Triune`))
+                              e('optgroup', { label: 'Architecture Blueprints Only (Untrained Skeleton)' },
+                                UPGRADEABLE_MODELS.map(m => e('option', { key: m.id, value: m.id }, `Blueprint: ${m.name} (${m.layers}) -> Untrained Triune`))
                               )
                             ),
                             e('button', {

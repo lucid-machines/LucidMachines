@@ -9713,6 +9713,16 @@ PARAMETER num_ctx 4096
             target_active_id = f"triune-{slug}"
 
             _is_local_gguf_or_ollama = raw_name.lower().startswith("ollama:") or Path(raw_name).suffix.lower() == ".gguf"
+            if not _is_local_gguf_or_ollama and not Path(raw_name).exists():
+                # Auto-resolve bare names like 'qwen3-4b' or 'triune-qwen3-4b' to a matching local Ollama GGUF blob
+                from lucid_machines.runtime.gguf_loader import resolve_ollama_gguf_blob
+
+                bare = raw_name.lower().removeprefix("triune-")
+                for cand_tag in (f"ollama:{bare}", f"ollama:{bare.replace('-', ':', 1)}"):
+                    if resolve_ollama_gguf_blob(cand_tag) is not None:
+                        raw_name = cand_tag
+                        _is_local_gguf_or_ollama = True
+                        break
             if (bool(getattr(req, "transfer_weights", False)) or _is_local_gguf_or_ollama) and HAS_TORCH:
                 from lucid_machines.model.transmuter import ollama_to_hf_candidate
                 from lucid_machines.runtime.model_scanner import _is_tag_live_in_ollama, query_ollama_running_tags
@@ -9844,7 +9854,7 @@ PARAMETER num_ctx 4096
                             mode=transfer_mode,
                             num_experts=limbic_experts,
                             rank=int(getattr(req, "rank", 64) or 64),
-                            quantize=getattr(req, "quantize", None),
+                            quantize=getattr(req, "quantize", None) or ("nvfp4" if _is_local_gguf_or_ollama else None),
                             disk_stream=bool(getattr(req, "disk_stream", False)),
                             disk_cache_dir=getattr(req, "disk_cache_dir", None),
                             use_jev=bool(
