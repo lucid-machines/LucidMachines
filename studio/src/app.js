@@ -5407,6 +5407,10 @@
       setInspectLogprobs,
       chatSpeculative,
       setChatSpeculative,
+      activeDraftModel,
+      draftModelBusy,
+      draftModelOptions,
+      onSelectDraftModel,
       chatEnableThinking,
       setChatEnableThinking,
       systemPrompt,
@@ -5752,6 +5756,32 @@
               onChange: ev => setChatSpeculative(ev.target.checked)
             }),
             e('span', { className: 'chat-param-label' }, 'Speculative')
+          ),
+          e('div', {
+            className: 'chat-param-control',
+            title: 'Load a same-tokenizer NVFP4 draft model for dual-CUDA-Graph speculative decoding (active at Temp 0, Rep 1.0)'
+          },
+            e('span', { className: 'chat-param-label' }, 'Draft:'),
+            e('select', {
+              value: activeDraftModel || '',
+              disabled: Boolean(draftModelBusy),
+              onChange: ev => onSelectDraftModel && onSelectDraftModel(ev.target.value),
+              style: {
+                background: 'var(--bg-surface)',
+                color: activeDraftModel ? 'var(--accent-primary)' : 'var(--text-secondary)',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '6px',
+                fontSize: '11px',
+                padding: '2px 6px',
+                maxWidth: '150px',
+                cursor: draftModelBusy ? 'wait' : 'pointer'
+              }
+            },
+              e('option', { value: '' }, draftModelBusy ? 'Loading draft...' : 'None (off)'),
+              ...(Array.isArray(draftModelOptions) ? draftModelOptions : []).map(opt =>
+                e('option', { key: opt.value, value: opt.value }, opt.label)
+              )
+            )
           ),
           e('label', {
             className: 'chat-param-control',
@@ -6363,6 +6393,8 @@
     const [repPenalty, setRepPenalty] = useState(1.2);
     const [inspectLogprobs, setInspectLogprobs] = useState(false);
     const [chatSpeculative, setChatSpeculative] = useState(false);
+    const [activeDraftModel, setActiveDraftModel] = useState('');
+    const [draftModelBusy, setDraftModelBusy] = useState(false);
     const [chatEnableThinking, setChatEnableThinking] = useState(false);
     const [confirmDialog, setConfirmDialog] = useState(null);
     const openConfirmDialog = (title, message, onConfirm, confirmLabel = 'Confirm', danger = false) => {
@@ -13815,6 +13847,7 @@
         setWeightsLoaded(false);
         setActiveCheckpointName(null);
         setActiveAdapter(null);
+        setActiveDraftModel('');
         setModelEjected(true);
         if (data.vram) {
           setGpuTelemetry(prev => prev ? { ...prev, vram: data.vram, weights_loaded: false } : prev);
@@ -13826,6 +13859,50 @@
         setIsEjectingModel(false);
       }
     };
+
+    const handleSelectDraftModel = async (draftId) => {
+      if (draftModelBusy || isGenerating || isTraining) return;
+      const trimmed = String(draftId || '').trim();
+      setDraftModelBusy(true);
+      try {
+        if (!trimmed) {
+          const res = await apiFetch('/v1/models/draft', { method: 'DELETE' });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.detail || `Unload draft failed (${res.status})`);
+          setActiveDraftModel('');
+          showToast('Draft model unloaded & VRAM freed.');
+          return;
+        }
+        const res = await apiFetch('/v1/models/draft', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: trimmed, quantize: 'nvfp4', quantize_lm_head: true })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || `Load draft failed (${res.status})`);
+        setActiveDraftModel(data.draft_model || trimmed);
+        setTemperature(0);
+        setRepPenalty(1.0);
+        showToast(`Draft loaded: ${data.draft_model || trimmed} (NVFP4, ${Number(data.vram_gb || 0).toFixed(2)} GB VRAM; Temp=0, Rep=1.0).`);
+      } catch (err) {
+        showToast(`Draft model error: ${err.message || 'request failed'}`);
+      } finally {
+        setDraftModelBusy(false);
+      }
+    };
+
+    useEffect(() => {
+      let alive = true;
+      apiFetch('/v1/models/draft')
+        .then(r => (r.ok ? r.json() : null))
+        .then(d => {
+          if (alive && d && d.loaded && d.draft_model) {
+            setActiveDraftModel(String(d.draft_model));
+          }
+        })
+        .catch(() => {});
+      return () => { alive = false; };
+    }, []);
 
     const handleCheckStudioUpdate = async () => {
       setIsCheckingStudioUpdate(true);
@@ -15758,6 +15835,19 @@
                       setInspectLogprobs,
                       chatSpeculative,
                       setChatSpeculative,
+                      activeDraftModel,
+                      draftModelBusy,
+                      draftModelOptions: (() => {
+                        const opts = [
+                          { value: 'ollama:qwen3:0.6b', label: 'ollama:qwen3:0.6b (NVFP4)' },
+                          { value: 'Qwen/Qwen3-0.6B', label: 'Qwen/Qwen3-0.6B (HF)' }
+                        ];
+                        if (activeDraftModel && !opts.some(o => o.value === activeDraftModel)) {
+                          opts.unshift({ value: activeDraftModel, label: activeDraftModel });
+                        }
+                        return opts;
+                      })(),
+                      onSelectDraftModel: handleSelectDraftModel,
                       chatEnableThinking,
                       setChatEnableThinking,
                       systemPrompt,

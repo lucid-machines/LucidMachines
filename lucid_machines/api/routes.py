@@ -3139,6 +3139,9 @@ if HAS_FASTAPI:
                 "vram_gb": vram_stats.get("allocated_gb", 0.0),
                 "weights_loaded": self.weights_loaded,
                 "active_model": self.active_model_id,
+                "draft_model": self.draft_model_name,
+                "speculative_proposed": int(result.get("speculative_proposed", 0) or 0),
+                "speculative_accepted": int(result.get("speculative_accepted", 0) or 0),
             }
             return {
                 "text": generated_text,
@@ -3155,6 +3158,9 @@ if HAS_FASTAPI:
                 "cache": result.get("cache"),
                 "neuron_scope": neuron_snapshot,
                 "token_logprobs": token_logprobs_payload,
+                "draft_model": self.draft_model_name,
+                "speculative_proposed": int(result.get("speculative_proposed", 0) or 0),
+                "speculative_accepted": int(result.get("speculative_accepted", 0) or 0),
             }
 
         def warmup_inference_kernels(self) -> None:
@@ -7156,6 +7162,11 @@ if HAS_FASTAPI:
         cartridge_path: Optional[str] = None
         dynamic_tokenizer_path: Optional[str] = None
 
+    class DraftModelLoadRequest(BaseModel):
+        model: str
+        quantize: Optional[str] = "nvfp4"
+        quantize_lm_head: bool = True
+
     class CheckpointActionRequest(BaseModel):
         checkpoint_path: Optional[str] = None
         filename: Optional[str] = None
@@ -7617,6 +7628,53 @@ if HAS_FASTAPI:
             },
             "message": f"Successfully activated {arch.get('name', req.preset_id)} ({arch.get('num_layers')} layers, {arch.get('hidden_dim')} dim, {arch.get('precision', 'bf16').upper()}).",
         }
+
+    @router.get("/v1/models/draft")
+    async def get_draft_model_status() -> Any:
+        """Return currently loaded speculative draft model status."""
+        vram = VRAMProfiler.get_vram_stats(pytorch_state.device) if HAS_TORCH else {}
+        return {
+            "loaded": pytorch_state.draft_model is not None,
+            "draft_model": pytorch_state.draft_model_name,
+            "vram_gb": vram.get("allocated_gb", 0.0),
+        }
+
+    @router.post("/v1/models/draft")
+    async def load_draft_model_endpoint(req: DraftModelLoadRequest) -> Any:
+        """Load a same-tokenizer draft model for dual-CUDA-Graph speculative decoding."""
+        if not HAS_TORCH:
+            raise HTTPException(status_code=503, detail="PyTorch is not available in current environment.")
+        if pytorch_state.is_training:
+            raise HTTPException(status_code=409, detail="Pause training before loading a draft model.")
+        raw_src = str(req.model or "").strip()
+        if not raw_src:
+            raise HTTPException(status_code=400, detail="Draft model identifier is required.")
+        if _has_traversal_syntax(raw_src):
+            raise HTTPException(status_code=403, detail="Security restriction: path traversal is not permitted.")
+        try:
+            res = await asyncio.to_thread(
+                pytorch_state.load_draft_model,
+                raw_src,
+                quantize=req.quantize or "nvfp4",
+                quantize_lm_head=bool(req.quantize_lm_head),
+            )
+            return res
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Failed to load draft model '{raw_src}': {exc}") from exc
+
+    @router.delete("/v1/models/draft")
+    async def unload_draft_model_endpoint() -> Any:
+        """Unload active speculative draft model and release GPU VRAM."""
+        def _unload() -> Dict[str, Any]:
+            pytorch_state.draft_model = None
+            pytorch_state.draft_model_name = None
+            gc.collect()
+            if HAS_TORCH and getattr(pytorch_state, "device", None) is not None and pytorch_state.device.type == "cuda":
+                torch.cuda.empty_cache()
+            vram = VRAMProfiler.get_vram_stats(pytorch_state.device) if HAS_TORCH else {}
+            return {"status": "ok", "loaded": False, "draft_model": None, "vram_gb": vram.get("allocated_gb", 0.0)}
+
+        return await asyncio.to_thread(_unload)
 
     @router.post("/v1/models/load")
     async def load_model_checkpoint_endpoint(req: ModelLoadRequest) -> Any:
