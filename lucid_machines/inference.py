@@ -1238,9 +1238,18 @@ def load_model_for_inference(
             src_path, tokenizer_path, device=device, adapter_path=adapter_path
         )
         if quantize and "nvfp4" in quantize.lower():
+            from lucid_machines.kernels.fast_nvfp4 import NVFP4_GROUP_SIZE, NVFP4Linear
             from lucid_machines.model.fp4 import convert_to_nvfp4
 
             convert_to_nvfp4(model, hadamard=hadamard, protect_sensitive=True)
+            if quantize_lm_head:
+                lm_head = getattr(model, "lm_head", None)
+                if (
+                    isinstance(lm_head, torch.nn.Linear)
+                    and not isinstance(lm_head, NVFP4Linear)
+                    and lm_head.weight.size(1) % NVFP4_GROUP_SIZE == 0
+                ):
+                    model.lm_head = NVFP4Linear.from_linear(lm_head, hadamard=hadamard)
         return model, tokenizer, ckpt, dev, pad_id, eos_id
 
     target_dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -1302,9 +1311,18 @@ def load_model_for_inference(
         if not getattr(model, "_layer_streaming_active", False):
             model = model.to(device=target_dev)
         if quantize and "nvfp4" in quantize.lower():
+            from lucid_machines.kernels.fast_nvfp4 import NVFP4_GROUP_SIZE, NVFP4Linear
             from lucid_machines.model.fp4 import convert_to_nvfp4
 
             convert_to_nvfp4(model, hadamard=hadamard, protect_sensitive=True)
+            if quantize_lm_head:
+                lm_head = getattr(model, "lm_head", None)
+                if (
+                    isinstance(lm_head, torch.nn.Linear)
+                    and not isinstance(lm_head, NVFP4Linear)
+                    and lm_head.weight.size(1) % NVFP4_GROUP_SIZE == 0
+                ):
+                    model.lm_head = NVFP4Linear.from_linear(lm_head, hadamard=hadamard)
         tok_source = str(source)
         metadata = {"source": str(source), "best_eval_loss": "n/a (HF pretrained)"}
 
@@ -1518,6 +1536,7 @@ def generate_response(
     return_info: bool = False,
     cache=None,
     memory_cartridge=None,
+    draft_model=None,
 ) -> str | dict[str, object]:
     """Generate a response using Triune depth-routing or Hugging Face CausalLM execution."""
     if temperature < 0:
@@ -1612,9 +1631,20 @@ def generate_response(
                 device=torch.device(device),
             )
 
+        draft_cg: _HFCUDAGraphDecodeRunner | None = None
+        if draft_model is not None and cg_runner is not None and temperature == 0 and repetition_penalty == 1.0:
+            draft_cg = _get_or_create_hf_cg_runner(
+                draft_model,
+                prompt_len=prompt_len,
+                max_new_tokens=gen_limit,
+                device=torch.device(device),
+            )
+
         prefill_chunk_size = 1024
         if cg_runner is not None:
             logits = cg_runner.prefill(ids)
+            if draft_cg is not None:
+                _ = draft_cg.prefill(ids)
             if getattr(model, "_lucid_transmuted", False) or getattr(model, "_is_triune_transmuted", False):
                 model.last_depth_choice = torch.tensor([2], device=device, dtype=torch.long)
         elif is_lucid_model and prompt_len > prefill_chunk_size and cache is not None:
@@ -1756,6 +1786,71 @@ def generate_response(
             if cg_runner is not None:
                 if step_idx < gen_limit:
                     rem = gen_limit - step_idx
+                    if (
+                        draft_cg is not None
+                        and rem >= 3
+                        and cg_runner.cache._seen + 5 < cg_runner.max_cache_len
+                        and draft_cg.cache._seen + 5 < draft_cg.max_cache_len
+                    ):
+                        draft_start = draft_cg.cache._seen
+                        draft_toks: list[int] = []
+                        d_in = next_id
+                        for _ in range(4):
+                            d_t = torch.tensor([[d_in]], dtype=torch.long, device=device)
+                            d_logits = draft_cg.decode_step(d_t, token_id=d_in)
+                            d_next = int(torch.argmax(d_logits[0, -1, :logits_limit]).item())
+                            draft_toks.append(d_next)
+                            d_in = d_next
+                        verify_ids = [next_id, *draft_toks]
+                        start_pos, v_logits = cg_runner.verify_draft(verify_ids)
+                        v_preds = torch.argmax(v_logits[0, :, :logits_limit].float(), dim=-1).tolist()
+                        spec_draft_proposed += 4
+                        accepted: list[int] = [next_id]
+                        matched_cnt = 0
+                        hit_eos_or_stop = False
+                        bonus_tok: int | None = None
+                        for d_i, d_tok in enumerate(draft_toks):
+                            pred_tok = int(v_preds[d_i])
+                            if pred_tok == d_tok:
+                                spec_draft_accepted += 1
+                                matched_cnt += 1
+                                if d_tok in stop_eos_ids:
+                                    hit_eos_or_stop = True
+                                    break
+                                accepted.append(d_tok)
+                                generated.append(d_tok)
+                                step_idx += 1
+                                if stream_decoder is not None:
+                                    cum_text, delta = stream_decoder.step(d_tok)
+                                    if delta:
+                                        for stop_seq in ("\nUser:", "\nSystem:", "User:", "Assistant:"):
+                                            if stop_seq in cum_text:
+                                                _emit_text(cum_text.split(stop_seq, 1)[0])
+                                                hit_eos_or_stop = True
+                                                break
+                                        if hit_eos_or_stop:
+                                            break
+                                        _emit_text(cum_text)
+                                if step_idx >= gen_limit:
+                                    break
+                            else:
+                                bonus_tok = pred_tok
+                                break
+                        else:
+                            bonus_tok = int(v_preds[4])
+                        cg_runner.commit_verified(start_pos, accepted)
+                        if matched_cnt == 4 and not hit_eos_or_stop and step_idx < gen_limit:
+                            # Draft ran next_id, d0, d1, d2; feed d3 once so draft KV matches target KV
+                            draft_cg.commit_verified(draft_start, accepted[:4])
+                            d3_t = torch.tensor([[accepted[4]]], dtype=torch.long, device=device)
+                            _ = draft_cg.decode_step(d3_t, token_id=accepted[4])
+                        else:
+                            draft_cg.commit_verified(draft_start, accepted)
+                        if hit_eos_or_stop or step_idx >= gen_limit:
+                            break
+                        if bonus_tok is not None:
+                            pending_bonus_id = bonus_tok
+                            continue
                     draft = (
                         _find_pld_draft(ctx_tokens, min(4, rem - 1))
                         if (use_pld_spec and rem >= 3 and cg_runner.cache._seen + 5 < cg_runner.max_cache_len)
@@ -1840,4 +1935,6 @@ def generate_response(
         "cancelled": cancelled,
         "cache": cache,
         "prefix_cached_tokens": int(getattr(cg_runner, "last_prefix_reused", 0)) if cg_runner is not None else 0,
+        "speculative_proposed": spec_draft_proposed,
+        "speculative_accepted": spec_draft_accepted,
     }

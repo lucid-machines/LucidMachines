@@ -455,6 +455,11 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     launch_parser.add_argument("--calibrate", action="store_true", help="Calibrate transmuted early-exit heads at launch")
     launch_parser.add_argument("--depth", default="auto", choices=("auto", "reflex", "limbic", "cortex"), help="Default exit depth")
     launch_parser.add_argument("--speculative", action="store_true", help="Enable self-speculative decoding defaults")
+    launch_parser.add_argument(
+        "--draft",
+        default=None,
+        help="Optional same-tokenizer draft model for dual-CUDA-Graph speculative decoding (e.g. ollama:qwen3:0.6b)",
+    )
     launch_parser.add_argument("--expert-pager", action="store_true", help="Enable 3-tier MoE expert pager (Hot/Warm/Cold)")
     launch_parser.add_argument("--expert-store", default=None, help="Cold SafeTensors expert store directory")
     launch_parser.add_argument("--max-gpu-experts", type=int, default=16, help="Hot VRAM expert slots (default: 16)")
@@ -608,6 +613,11 @@ def build_cli_parser(prog: str | None = None) -> argparse.ArgumentParser:
     infer_parser.add_argument("--disk-cache", default=None, help="NVFP4 disk cache directory")
     infer_parser.add_argument(
         "--quantize-lm-head", action="store_true", help="Also pack lm_head into NVFP4 for tight VRAM"
+    )
+    infer_parser.add_argument(
+        "--draft",
+        default=None,
+        help="Optional same-tokenizer draft model for dual-CUDA-Graph speculative decoding (e.g. ollama:qwen3:0.6b)",
     )
     infer_parser.add_argument(
         "--transmute", action="store_true", help="Attach 3-tier early-exit heads when loading HF/SafeTensors"
@@ -1660,6 +1670,14 @@ def main() -> None:
                             pytorch_state.load_hf_model(
                                 target_src, nvfp4=eff_nvfp4, disk_stream=eff_disk_stream, **options
                             )
+                draft_src = getattr(args, "draft", None)
+                if draft_src:
+                    with status_spinner(f"Loading speculative draft model '{draft_src}'..."):
+                        pytorch_state.load_draft_model(
+                            draft_src,
+                            quantize=eff_quant or ("nvfp4" if eff_nvfp4 else "nvfp4"),
+                            quantize_lm_head=True,
+                        )
             except Exception as exc:
                 _cli_fail(f"Failed to preload model '{preload_model}': {exc}", code=1)
 
@@ -2413,6 +2431,14 @@ def main() -> None:
                             device=args.device,
                         )
                 tokenizer = _apply_local_options(args, source, model, tokenizer)
+                draft_model = None
+                if getattr(args, "draft", None):
+                    draft_model, _, _, _, _, _ = load_model_for_inference(
+                        args.draft,
+                        device=device,
+                        quantize=eff_infer_quant or "nvfp4",
+                        quantize_lm_head=True,
+                    )
         except Exception as exc:
             _cli_fail(f"Failed to load model '{source}': {exc}", code=1, use_json=use_json, command="infer")
         load_time = time.perf_counter() - load_t0
@@ -2459,6 +2485,7 @@ def main() -> None:
                     seed=seed_val,
                     on_text=_on_text if stream else None,
                     return_info=True,
+                    draft_model=draft_model,
                 )
         except Exception as exc:
             _cli_fail(f"Inference failed: {exc}", code=1, use_json=use_json, command="infer")

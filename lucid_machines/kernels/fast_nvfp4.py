@@ -299,26 +299,30 @@ if is_triton_available():
         scale_k_total = K // 16
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
         N_GRP: tl.constexpr = HALF_K // 8
+        j_base = tl.arange(0, HALF_K)
+        g_base = tl.arange(0, N_GRP)
         k_flat = tl.arange(0, 2 * HALF_K)
 
         for k_byte in range(0, half_k_total, HALF_K):
-            j_offs = k_byte + tl.arange(0, HALF_K)
+            j_offs = k_byte + j_base
             j_mask = j_offs < half_k_total
+            g_offs = (k_byte // 8) + g_base
+            g_mask = g_offs < scale_k_total
 
             p_bytes = tl.load(
                 Packed_ptr + n_offs[:, None] * stride_pn + j_offs[None, :] * stride_pk,
                 mask=n_mask[:, None] & j_mask[None, :],
                 other=0,
             ).to(tl.int32)
-            g_offs = j_offs // 8
             scales = tl.load(
                 Scale_ptr + n_offs[:, None] * stride_sn + g_offs[None, :] * stride_sk,
-                mask=n_mask[:, None] & (g_offs[None, :] < scale_k_total),
+                mask=n_mask[:, None] & g_mask[None, :],
                 other=0.0,
             ).to(tl.float32)
 
-            w0 = _decode_e2m1(p_bytes & 0x0F) * scales
-            w1 = _decode_e2m1((p_bytes >> 4) & 0x0F) * scales
+            p_g = tl.reshape(p_bytes, (BLOCK_N, N_GRP, 8))
+            w0 = tl.reshape(_decode_e2m1(p_g & 0x0F) * scales[:, :, None], (BLOCK_N, HALF_K))
+            w1 = tl.reshape(_decode_e2m1((p_g >> 4) & 0x0F) * scales[:, :, None], (BLOCK_N, HALF_K))
 
             k_idx = k_byte * 2 + k_flat
             x_k = tl.load(
@@ -636,13 +640,11 @@ def nvfp4_linear(
         has_bias = bias is not None
         bias_arg = (bias if bias.is_contiguous() else bias.contiguous()) if has_bias else out_2d
 
-        if m <= 2:
+        if m == 1 and not (16384 <= n < 65536 and x.dtype in (torch.bfloat16, torch.float16)):
             # Fuse FWHT-16 directly in registers (zero extra cuBLAS launch / HBM round-trip!)
             x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
             if n >= 65536:
                 block_n, half_k, n_warps = 4, 256, 2
-            elif n >= 16384:
-                block_n, half_k, n_warps = 8, 64, 2
             elif k >= 4096:
                 block_n, half_k, n_warps = 8, 128, 4
             elif n >= 4096:
@@ -672,6 +674,41 @@ def nvfp4_linear(
                 BLOCK_N=block_n,
                 HALF_K=half_k,
                 num_warps=n_warps,
+            )
+        elif m <= 16:
+            # Small-M Tensor-Core path (speculative verification K=2..16 + wide Gate+Up decode):
+            # loads weights & group scales ONCE per tile with in-register FWHT-16.
+            x_contig = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+            block_m = 16
+            block_n = 32
+            half_k = 64 if n >= 65536 else 128
+            grid = (triton.cdiv(n, block_n),)
+            _nvfp4_fused_gemm_kernel[grid](
+                x_contig,
+                p_contig,
+                s_contig,
+                bias_arg,
+                out_2d,
+                m,
+                n,
+                k,
+                x_contig.stride(0),
+                x_contig.stride(1),
+                p_contig.stride(0),
+                p_contig.stride(1),
+                s_contig.stride(0),
+                s_contig.stride(1),
+                out_2d.stride(0),
+                out_2d.stride(1),
+                HAS_BIAS=has_bias,
+                HADAMARD=bool(hadamard),
+                IS_FP32=(x.dtype == torch.float32),
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                HALF_K=half_k,
+                GROUP_M=1,
+                num_warps=4,
+                num_stages=2,
             )
         else:
             # Pre-rotate input once instead of repeating FWHT-16 inside every output tile

@@ -827,6 +827,8 @@ if HAS_FASTAPI:
             self.is_training = False
             self.active_generation_cancel: Optional[threading.Event] = None
             self.model = None
+            self.draft_model = None
+            self.draft_model_name: Optional[str] = None
             self.model_ejected = False
             self.optimizer = None
             self.tokenizer = None
@@ -1278,6 +1280,8 @@ if HAS_FASTAPI:
                 self.active_finetuner = None
             self.training_engine = None
             self.model = None
+            self.draft_model = None
+            self.draft_model_name = None
             self.optimizer = None
             self.distill_teacher = None
             self.tokenizer = None
@@ -1286,6 +1290,34 @@ if HAS_FASTAPI:
             if HAS_TORCH and getattr(self, "device", None) is not None and self.device.type == "cuda":
                 torch.cuda.empty_cache()
                 torch.cuda.ipc_collect()
+
+        def load_draft_model(
+            self,
+            source: str,
+            *,
+            quantize: Optional[str] = "nvfp4",
+            quantize_lm_head: bool = True,
+        ) -> Dict[str, Any]:
+            """Load a same-tokenizer draft model for dual-CUDA-Graph speculative decoding."""
+            if not HAS_TORCH:
+                raise RuntimeError("PyTorch is required to load a speculative draft model.")
+            from lucid_machines.inference import load_model_for_inference
+
+            draft, _, _, _, _, _ = load_model_for_inference(
+                source,
+                device=self.device,
+                quantize=quantize,
+                quantize_lm_head=quantize_lm_head,
+            )
+            self.draft_model = draft
+            self.draft_model_name = str(source)
+            vram = VRAMProfiler.get_vram_stats(self.device)
+            return {
+                "status": "ok",
+                "draft_model": self.draft_model_name,
+                "quantize": quantize,
+                "vram_gb": vram.get("allocated_gb", 0.0),
+            }
 
         def load_tokenizer(self):
             if self.tokenizer is not None:
@@ -3068,6 +3100,7 @@ if HAS_FASTAPI:
                         on_text=on_text,
                         return_info=True,
                         cache=cache,
+                        draft_model=self.draft_model,
                     )
             except BaseException:
                 if scope is not None:

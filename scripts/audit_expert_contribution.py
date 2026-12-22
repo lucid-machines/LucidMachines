@@ -70,7 +70,7 @@ def _evaluate_scale(
     total_nll = 0.0
     total_tokens = 0
     t0 = time.perf_counter()
-    with torch.inference_mode():
+    with torch.no_grad():
         for seq in batches:
             inp = seq[:, :-1].to(device, non_blocking=True)
             tgt = seq[:, 1:].to(device, non_blocking=True)
