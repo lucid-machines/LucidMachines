@@ -690,17 +690,29 @@ def build_hf_tokenizer_from_gguf(meta: dict[str, Any]):
         tok_obj.pre_tokenizer = pre_tokenizers.Metaspace(replacement="▁", prepend_scheme="never")
         tok_obj.decoder = decoders.Metaspace(replacement="▁")
 
-    # Register control / structural tokens with exact vocab IDs preserved so templates encode cleanly
+    # Register control / structural tokens with exact vocab IDs preserved so templates encode cleanly.
+    # Reasoning delimiters (<think>, </think>, etc.) must be non-special AddedTokens (matching HF Qwen3
+    # tokenizer_config.json) so encode() emits their exact single token IDs while decode(skip_special_tokens=True)
+    # preserves them for UI thought-block parsing instead of silently stripping them.
+    reasoning_delims = ("<think>", "</think>", "<|thought|>", "</|thought|>", "<|end_thought|>")
+    reasoning_delim_set = set(reasoning_delims)
     special_tokens = [
         AddedToken(str(tokens[i]), special=True, normalized=False)
         for i, tt in enumerate(token_types)
-        if tt == 3 and i < len(tokens)
+        if tt == 3 and i < len(tokens) and str(tokens[i]) not in reasoning_delim_set
     ]
     for st_name in ("<start_of_turn>", "<end_of_turn>", "<|eot_id|>", "<|im_start|>", "<|im_end|>"):
         if st_name in vocab and all(s.content != st_name for s in special_tokens):
             special_tokens.append(AddedToken(st_name, special=True, normalized=False))
     if special_tokens:
         tok_obj.add_special_tokens(special_tokens)
+    visible_added = [
+        AddedToken(rd, special=False, normalized=False)
+        for rd in reasoning_delims
+        if rd in vocab
+    ]
+    if visible_added:
+        tok_obj.add_tokens(visible_added)
 
     chat_tmpl = meta.get("tokenizer.chat_template")
     fast_tok = PreTrainedTokenizerFast(

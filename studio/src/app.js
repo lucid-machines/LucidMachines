@@ -2007,6 +2007,15 @@
         hasThought = true;
         isLiveThinking = Boolean(isGenerating);
       }
+    } else {
+      // Handle templates (e.g. Qwen3) that emit <think> inside the prompt so generated text only contains </think>
+      const closeOnly = rawText.match(/<\/\|thought\|>|<\|end_thought\|>|<\/think>/i);
+      if (closeOnly) {
+        thoughtText = rawText.slice(0, closeOnly.index).trim();
+        cleanText = rawText.slice(closeOnly.index + closeOnly[0].length).trim();
+        hasThought = true;
+        isLiveThinking = false;
+      }
     }
 
     const steps = [];
@@ -6400,7 +6409,7 @@
     const openConfirmDialog = (title, message, onConfirm, confirmLabel = 'Confirm', danger = false) => {
       setConfirmDialog({ title, message, onConfirm, confirmLabel, danger });
     };
-    const [maxTokens, setMaxTokens] = useState(256);
+    const [maxTokens, setMaxTokens] = useState(512);
     const [gpuTelemetry, setGpuTelemetry] = useState(null);
     const [mindTelemetry, setMindTelemetry] = useState(null);
     const [isLoadingMind, setIsLoadingMind] = useState(false);

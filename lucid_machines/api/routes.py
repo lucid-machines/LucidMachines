@@ -4577,6 +4577,15 @@ if HAS_FASTAPI:
                                 on_text=on_text,
                             )
                         else:
+                            prompt_opens_think = effective_prompt.rstrip().endswith("<think>")
+                            gen_on_text = on_text
+                            if prompt_opens_think and on_text is not None:
+                                def _think_prefixed_on_text(cum_text, _cb=on_text, **kw):
+                                    t = str(cum_text or "")
+                                    if t and not t.lstrip().startswith("<think>"):
+                                        t = "<think>\n" + t
+                                    return _cb(t, **kw)
+                                gen_on_text = _think_prefixed_on_text
                             res = pytorch_state.generate_text(
                                 effective_prompt,
                                 max_new_tokens=req.max_tokens,
@@ -4584,7 +4593,7 @@ if HAS_FASTAPI:
                                 force_depth=force_depth,
                                 cancel_event=cancel_event,
                                 prompt_is_formatted=prompt_is_formatted,
-                                on_text=on_text,
+                                on_text=gen_on_text,
                                 speculative=bool(getattr(req, "speculative", False)),
                                 k_draft=int(getattr(req, "k_draft", 3)),
                                 cache=cached_cache,
@@ -4594,6 +4603,10 @@ if HAS_FASTAPI:
                                 logprobs=bool(getattr(req, "logprobs", False)),
                                 top_logprobs=int(getattr(req, "top_logprobs", 5)),
                             )
+                            if prompt_opens_think:
+                                raw_t = str(res.get("text") or "")
+                                if raw_t and not raw_t.lstrip().startswith("<think>"):
+                                    res["text"] = "<think>\n" + raw_t
                         if session_id and is_triune_model and res.get("cache") is not None:
                             route_name = str(res.get("route", "")).upper()
                             tier_code = 0 if "REFLEX" in route_name else (1 if "LIMBIC" in route_name else 2)
