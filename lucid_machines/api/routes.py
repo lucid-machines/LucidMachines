@@ -10298,7 +10298,7 @@ PARAMETER num_ctx 4096
         if re.match(r"^(?:triune|junkie|lucid)(?:$|[-_/])", low):
             return True, candidate
 
-        if getattr(pytorch_state, "active_runtime", "pytorch") == "pytorch":
+        if getattr(pytorch_state, "active_runtime", "pytorch") != "ollama":
             active_id = str(getattr(pytorch_state, "active_model_id", "") or "").strip().lower()
             active_ckpt = str(getattr(pytorch_state, "active_checkpoint", "") or "").strip().lower()
             if (active_id and low == active_id) or (active_ckpt and low == active_ckpt):
@@ -10316,21 +10316,19 @@ PARAMETER num_ctx 4096
         with pytorch_state.worker_lock:
             if pytorch_state.model_ejected and pytorch_state.model is None:
                 raise HTTPException(status_code=409, detail="Local model ejected. Load a model first.")
+            is_local_loaded = (
+                getattr(pytorch_state, "model", None) is not None
+                and getattr(pytorch_state, "active_runtime", "pytorch") != "ollama"
+            )
             if candidate_id in CANONICAL_MODEL_SPECS or candidate_id in _LEGACY_PRESET_ALIASES:
                 target_id = candidate_id
             else:
-                if (
-                    getattr(pytorch_state, "model", None) is not None
-                    and getattr(pytorch_state, "active_runtime", "pytorch") == "pytorch"
-                ):
+                if is_local_loaded:
                     pytorch_state.load_tokenizer()
                     return str(getattr(pytorch_state, "active_model_id", None) or req_model)
                 target_id = str(getattr(pytorch_state, "active_model_id", None) or "triune-small").strip().lower()
 
-            if (
-                getattr(pytorch_state, "model", None) is not None
-                and getattr(pytorch_state, "active_runtime", "pytorch") == "pytorch"
-            ):
+            if is_local_loaded:
                 cur_id = str(getattr(pytorch_state, "active_model_id", "") or "").strip().lower()
                 target_canon = _LEGACY_PRESET_ALIASES.get(target_id, target_id)
                 cur_canon = _LEGACY_PRESET_ALIASES.get(cur_id, cur_id)
@@ -10341,10 +10339,7 @@ PARAMETER num_ctx 4096
             spec = get_model_spec(target_id)
             total_p, _ = spec.compute_exact_params()
             if total_p > 1_000_000_000:
-                if (
-                    getattr(pytorch_state, "model", None) is not None
-                    and getattr(pytorch_state, "active_runtime", "pytorch") == "pytorch"
-                ):
+                if is_local_loaded:
                     pytorch_state.load_tokenizer()
                     return str(getattr(pytorch_state, "active_model_id", None) or req_model)
                 pytorch_state.reconfigure_architecture("triune-small", instantiate_model=True, persist=False)
