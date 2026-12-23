@@ -1745,6 +1745,9 @@ def load_gguf_hf_model(
 
     model.eval()
     optimize_hf_model_for_inference(model)
+    gc.collect()
+    if target_dev.type == "cuda":
+        torch.cuda.empty_cache()
     hf_tok, extra_eos = _build_or_get_cached_gguf_tokenizer(tok_cache_key, meta, eos_id)
     tok_adapter = _HFInferenceTokenizerAdapter(hf_tok, model_vocab_size=vocab_size)
     model._lm_extra_eos_ids = extra_eos

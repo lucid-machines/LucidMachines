@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gc
 import os
 from pathlib import Path
 from typing import Any, Mapping
@@ -1357,6 +1358,9 @@ def load_model_for_inference(
         tuner.load_adapter(adapter_path)
     model.eval()
     optimize_hf_model_for_inference(model)
+    gc.collect()
+    if target_dev.type == "cuda":
+        torch.cuda.empty_cache()
     return model, tokenizer, metadata, target_dev, pad_id, eos_id
 
 

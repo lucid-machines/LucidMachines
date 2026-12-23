@@ -6394,22 +6394,70 @@
     const [isGenerating, setIsGenerating] = useState(false);
     const [inferenceWarmupStatus, setInferenceWarmupStatus] = useState('unknown');
     const [inferenceWarmupError, setInferenceWarmupError] = useState('');
-    const [route, setRoute] = useState('auto');
-    const [systemPrompt, setSystemPrompt] = useState(DEFAULT_SYSTEM_PROMPT);
-    const [temperature, setTemperature] = useState(0.7);
-    const [topP, setTopP] = useState(0.95);
-    const [topK, setTopK] = useState(50);
-    const [repPenalty, setRepPenalty] = useState(1.2);
-    const [inspectLogprobs, setInspectLogprobs] = useState(false);
-    const [chatSpeculative, setChatSpeculative] = useState(false);
+    const initialChatPrefs = useMemo(() => {
+      try {
+        const raw = window.localStorage.getItem('lucid_machines.studio.chatPrefs.v1');
+        return raw ? JSON.parse(raw) : {};
+      } catch (_) {
+        return {};
+      }
+    }, []);
+    const [route, setRoute] = useState(() => initialChatPrefs.route || 'auto');
+    const [systemPrompt, setSystemPrompt] = useState(() => (
+      typeof initialChatPrefs.systemPrompt === 'string' && initialChatPrefs.systemPrompt.length > 0
+        ? initialChatPrefs.systemPrompt
+        : DEFAULT_SYSTEM_PROMPT
+    ));
+    const [temperature, setTemperature] = useState(() => (
+      typeof initialChatPrefs.temperature === 'number' && Number.isFinite(initialChatPrefs.temperature)
+        ? initialChatPrefs.temperature
+        : 0.7
+    ));
+    const [topP, setTopP] = useState(() => (
+      typeof initialChatPrefs.topP === 'number' && Number.isFinite(initialChatPrefs.topP)
+        ? initialChatPrefs.topP
+        : 0.95
+    ));
+    const [topK, setTopK] = useState(() => (
+      typeof initialChatPrefs.topK === 'number' && Number.isFinite(initialChatPrefs.topK)
+        ? initialChatPrefs.topK
+        : 50
+    ));
+    const [repPenalty, setRepPenalty] = useState(() => (
+      typeof initialChatPrefs.repPenalty === 'number' && Number.isFinite(initialChatPrefs.repPenalty)
+        ? initialChatPrefs.repPenalty
+        : 1.2
+    ));
+    const [inspectLogprobs, setInspectLogprobs] = useState(() => Boolean(initialChatPrefs.inspectLogprobs));
+    const [chatSpeculative, setChatSpeculative] = useState(() => Boolean(initialChatPrefs.chatSpeculative));
     const [activeDraftModel, setActiveDraftModel] = useState('');
     const [draftModelBusy, setDraftModelBusy] = useState(false);
-    const [chatEnableThinking, setChatEnableThinking] = useState(false);
+    const [chatEnableThinking, setChatEnableThinking] = useState(() => Boolean(initialChatPrefs.chatEnableThinking));
     const [confirmDialog, setConfirmDialog] = useState(null);
     const openConfirmDialog = (title, message, onConfirm, confirmLabel = 'Confirm', danger = false) => {
       setConfirmDialog({ title, message, onConfirm, confirmLabel, danger });
     };
-    const [maxTokens, setMaxTokens] = useState(512);
+    const [maxTokens, setMaxTokens] = useState(() => (
+      typeof initialChatPrefs.maxTokens === 'number' && Number.isFinite(initialChatPrefs.maxTokens) && initialChatPrefs.maxTokens >= 32
+        ? initialChatPrefs.maxTokens
+        : 512
+    ));
+    useEffect(() => {
+      try {
+        window.localStorage.setItem('lucid_machines.studio.chatPrefs.v1', JSON.stringify({
+          route,
+          systemPrompt,
+          temperature,
+          topP,
+          topK,
+          repPenalty,
+          maxTokens,
+          inspectLogprobs: Boolean(inspectLogprobs),
+          chatSpeculative: Boolean(chatSpeculative),
+          chatEnableThinking: Boolean(chatEnableThinking)
+        }));
+      } catch (_) {}
+    }, [route, systemPrompt, temperature, topP, topK, repPenalty, maxTokens, inspectLogprobs, chatSpeculative, chatEnableThinking]);
     const [gpuTelemetry, setGpuTelemetry] = useState(null);
     const [mindTelemetry, setMindTelemetry] = useState(null);
     const [isLoadingMind, setIsLoadingMind] = useState(false);
