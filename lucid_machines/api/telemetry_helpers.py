@@ -156,19 +156,21 @@ def compute_token_logprobs_and_entropy(
 
 
 def _collect_host_ram_stats() -> Dict[str, float]:
-    """Return host RAM usage in GiB via psutil when available, else stdlib fallback."""
+    """Return host RAM and current engine process RSS usage in GiB via psutil."""
     try:
         import psutil
 
         vm = psutil.virtual_memory()
+        proc_rss_gb = round(float(psutil.Process().memory_info().rss) / (1024.0**3), 2)
         return {
+            "process_gb": proc_rss_gb,
             "used_gb": round(float(vm.used) / (1024.0**3), 2),
             "available_gb": round(float(vm.available) / (1024.0**3), 2),
             "total_gb": round(float(vm.total) / (1024.0**3), 2),
             "percent": round(float(vm.percent), 1),
         }
     except Exception:
-        return {"used_gb": 0.0, "available_gb": 0.0, "total_gb": 0.0, "percent": 0.0}
+        return {"process_gb": 0.0, "used_gb": 0.0, "available_gb": 0.0, "total_gb": 0.0, "percent": 0.0}
 
 
 def collect_gpu_telemetry(pytorch_state: Any, vram_profiler: Any) -> Dict[str, Any]:

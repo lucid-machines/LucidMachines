@@ -14902,14 +14902,15 @@
               }, isEjectingModel ? 'Ejecting…' : 'Eject model')
             ),
 
-            // Live Runtime / Host RAM / Prefix KV Cache Pill
+            // Live Runtime / Engine Process RAM / Host System RAM / Prefix KV Cache Pill
             gpuTelemetry && (gpuTelemetry.runtime || (gpuTelemetry.ram && gpuTelemetry.ram.total_gb > 0) || (gpuTelemetry.prefix_cache && gpuTelemetry.prefix_cache.hits > 0)) && e('div', {
               className: 'pill',
               style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', fontFamily: 'var(--font-mono)' },
-              title: 'Live Engine Runtime, Host RAM, and GPU Prefix KV Cache telemetry'
+              title: 'Live Engine Runtime, Polysom Python Process RAM (APP), Total Windows/Host RAM (SYS), and GPU Prefix KV Cache'
             },
               gpuTelemetry.runtime && e('span', { style: { color: 'var(--primary)', fontWeight: 700, textTransform: 'uppercase' } }, gpuTelemetry.runtime),
-              gpuTelemetry.ram && gpuTelemetry.ram.total_gb > 0 && e('span', { style: { color: 'var(--text-muted)' } }, `RAM ${gpuTelemetry.ram.used_gb}/${gpuTelemetry.ram.total_gb}G`),
+              gpuTelemetry.ram && gpuTelemetry.ram.process_gb > 0 && e('span', { style: { color: 'var(--text-main)' } }, `· APP ${gpuTelemetry.ram.process_gb}G`),
+              gpuTelemetry.ram && gpuTelemetry.ram.total_gb > 0 && e('span', { style: { color: 'var(--text-muted)' } }, `· SYS ${gpuTelemetry.ram.used_gb}/${gpuTelemetry.ram.total_gb}G`),
               gpuTelemetry.prefix_cache && gpuTelemetry.prefix_cache.hits > 0 && e('span', { style: { color: 'var(--accent-sage)', fontWeight: 600 } }, `KV ${gpuTelemetry.prefix_cache.hits}✓`)
             ),
 
