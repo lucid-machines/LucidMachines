@@ -362,17 +362,60 @@ def _run_git_info(root: Path, target_rel: Optional[str] = None, *, include_diff:
         return {"is_git": False, "branch": "", "dirty_count": 0, "entries": [], "diff": ""}
 
 
+def _workspace_state_file() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Lucid Machines"
+    else:
+        base = Path.home() / ".lucid_machines"
+    return base / "workspace_state.json"
+
+
 class WorkspaceManager:
     """Thread-safe active workspace root & AgentHarness/AgentLoopManager binding."""
 
     def __init__(self, initial_root: Optional[Path] = None) -> None:
         self._lock = threading.RLock()
+        self._persist_state = initial_root is None
         root = (initial_root or _DEFAULT_WORKSPACE_ROOT).resolve(strict=False)
+        recent: list[str] = [str(root)]
+        if self._persist_state:
+            try:
+                sf = _workspace_state_file()
+                if sf.is_file():
+                    saved = json.loads(sf.read_text(encoding="utf-8"))
+                    saved_root = str(saved.get("root") or "").strip()
+                    if saved_root:
+                        cand = Path(saved_root).expanduser()
+                        if cand.is_dir():
+                            res = cand.resolve(strict=True)
+                            if not _is_forbidden_workspace_root(res):
+                                root = res
+                    saved_recent = saved.get("recent") or []
+                    if isinstance(saved_recent, list):
+                        clean_recent = [str(p) for p in saved_recent if isinstance(p, str) and p.strip()]
+                        recent = [str(root), *[p for p in clean_recent if p != str(root)]][:15]
+                    else:
+                        recent = [str(root)]
+            except Exception:
+                pass
         self._root: Path = root
-        self._recent: list[str] = [str(root)]
+        self._recent: list[str] = recent
         self.loop_manager = AgentLoopManager(workspace=root)
         self._harness: Optional[AgentHarness] = None
         self._context_index: Optional[WorkspaceContextIndex] = None
+
+    def _save_workspace_state(self, root_str: str, recent_list: list[str]) -> None:
+        if not self._persist_state:
+            return
+        try:
+            sf = _workspace_state_file()
+            sf.parent.mkdir(parents=True, exist_ok=True)
+            sf.write_text(
+                json.dumps({"root": root_str, "recent": recent_list[:15]}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
 
     def get_context_index(self) -> WorkspaceContextIndex:
         with self._lock:
@@ -434,6 +477,7 @@ class WorkspaceManager:
             if self._harness is not None:
                 self._harness.rebind_workspace(resolved)
             recent_copy = list(self._recent)
+            self._save_workspace_state(s_root, recent_copy)
 
         git_info = _run_git_info(resolved, include_diff=False)
         return {
