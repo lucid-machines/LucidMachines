@@ -94,9 +94,12 @@ python csrc/build_native.py
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windows.ps1
 ```
 
-### Download verification (v1.1.1, unsigned)
+### Download & Install (`v1.1.1`)
 
-Published builds are available from [GitHub Releases](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1). Windows v1.1.1 artifacts are **not code-signed**; SmartScreen may warn. Download [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.1/SHA256SUMS.txt) and compare every file (`Get-FileHash` on Windows, `sha256sum -c` on Linux/macOS) before running it. Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0. See the [v1.1.1 release notes](docs/releases/v1.1.1.md) for full verification and upgrade guidance.
+- **Python SDK & `kcx` CLI (PyPI):** `pip install lucid-machines` ([PyPI](https://pypi.org/project/lucid-machines/))
+- **Desktop installers & portable bundles:** [GitHub Releases (`v1.1.1`)](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1)
+
+Windows v1.1.1 installers are currently **not code-signed** (SmartScreen may warn). Verify downloads using [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.1/SHA256SUMS.txt) (`Get-FileHash` on Windows, `sha256sum -c` on Linux/macOS) or GitHub Sigstore build attestations (`gh attestation verify <file> -R lucid-machines/LucidMachines`). Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0. See [SECURITY.md](SECURITY.md) and the [v1.1.1 release notes](docs/releases/v1.1.1.md).
 
 ---
 

@@ -1115,7 +1115,7 @@ export default function App() {
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
                     <code>
-                      {`shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
+                      {`pip install lucid-machines\nkcx studio`}
                     </code>
                   </pre>
                   <button
@@ -1124,7 +1124,7 @@ export default function App() {
                     onClick={() =>
                       handleCopyText(
                         "cmd-macos",
-                        `shasum -a 256 ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`,
+                        `pip install lucid-machines\nkcx studio`,
                       )
                     }
                   >
@@ -1179,7 +1179,7 @@ export default function App() {
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
                     <code>
-                      {`sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`}
+                      {`pip install lucid-machines\nkcx studio`}
                     </code>
                   </pre>
                   <button
@@ -1188,7 +1188,7 @@ export default function App() {
                     onClick={() =>
                       handleCopyText(
                         "cmd-linux",
-                        `sha256sum ${pythonWheel.filename}\npython3 -m pip install ./${pythonWheel.filename}\nkcx studio`,
+                        `pip install lucid-machines\nkcx studio`,
                       )
                     }
                   >

@@ -349,6 +349,10 @@ jobs:
       needs.build-linux.result == 'success' &&
       needs.build-papers.result == 'success'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -388,6 +392,17 @@ jobs:
         with:
           name: release-winget
           path: winget-manifests/*.yaml
+
+      - name: Attest build provenance (Sigstore)
+        if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.zip
+            release-assets/*.tar.gz
+            release-assets/*.whl
+            release-assets/*.pdf
 
       - name: Publish or draft GitHub Release
         if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.dry_run)
