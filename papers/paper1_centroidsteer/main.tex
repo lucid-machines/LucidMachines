@@ -33,7 +33,7 @@
 \author{
     \textbf{Yash Bhardwaj}\thanks{Correspondence: \texttt{founder@lucidmachines.co}. Manuscript and figures are licensed under CC BY 4.0; the reference implementation in \texttt{lucid\_machines} is licensed under Apache 2.0.} \\
     Lucid Machines \\
-    \texttt{https://lucidmachines.co} \;$\cdot$\; \texttt{https://github.com/lucid-machines/triune}
+    \texttt{https://lucidmachines.co} \;$\cdot$\; \texttt{https://github.com/lucid-machines/LucidMachines}
 }
 
 \date{November 22, 2026}
@@ -729,7 +729,7 @@ While CentroidSteer achieves $<0.6$\,B/p expert state memory and statistically s
 
 \section{Reproducibility \& Artifact Provenance}
 
-To guarantee transparent verification of every quantitative and mathematical claim in this paper, all source implementations, benchmark generators, raw machine-readable JSON outputs, and automated validity checks are maintained in the Lucid Machines repository (\url{https://github.com/lucid-machines/triune}):
+To guarantee transparent verification of every quantitative and mathematical claim in this paper, all source implementations, benchmark generators, raw machine-readable JSON outputs, and automated validity checks are maintained in the Lucid Machines repository (\url{https://github.com/lucid-machines/LucidMachines}):
 \begin{itemize}\raggedright\setlength{\itemsep}{2pt}
     \item \textbf{Core Optimizer Implementation}: \nolinkurl{lucid_machines/optim/centroid.py} (\texttt{CentroidSteerOptimizer}, Exact Orthogonal Direct-Sum, Grassmann parallel transport, BF16 stochastic rounding, \texttt{get\_telemetry()}), \nolinkurl{lucid_machines/ops/centroid_steer.py} (\texttt{sCholQR2} \texttt{batched\_qr}, Kahan-Parlett projection, Triangular Core kernel), and \nolinkurl{lucid_machines/model/moe.py} (\texttt{last\_hidden\_centroids}).
     \item \textbf{Convergence \& 5-Seed Validation Scripts}: \nolinkurl{benchmarks/validate_centroid_steer_upgrade.py} (Suites 1--4, $N=5$ seeds), \nolinkurl{scripts/benchmark_convergence_100_steps.py} (dense sweep, $N=3$), \nolinkurl{scripts/benchmark_moe_convergence_100_steps.py} (MoE sweep including GaLore, BAdam, and ablation, $N=8$), and \nolinkurl{scripts/benchmark_full_matrix_comparison.py}.
