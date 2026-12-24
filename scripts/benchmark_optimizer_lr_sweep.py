@@ -51,6 +51,9 @@ from lucid_machines.data import load_tokenizer  # noqa: E402
 from lucid_machines.kernels.dispatcher import set_turbo_mode  # noqa: E402
 from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_  # noqa: E402
 from lucid_machines.kernels.fast_cross_entropy import chunked_cross_entropy_from_hidden  # noqa: E402
+from lucid_machines.model.moe import MoE_FFN  # noqa: E402
+from lucid_machines.model.norms import RMSNorm  # noqa: E402
+from lucid_machines.model.rotary import RotaryEmbedding, apply_rotary  # noqa: E402
 from lucid_machines.model.transformer import TriuneTransformer  # noqa: E402
 from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
 from lucid_machines.optim.muon import Muon  # noqa: E402
@@ -60,6 +63,7 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "adamw": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "adamw_8bit": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "muon_adamw": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "muon_adamw_8bit": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "lion": [3e-5, 1e-4, 3e-4, 6e-4, 1e-3],
     "adafactor": [1e-4, 3e-4, 1e-3, 3e-3, 6e-3],
     "galore_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
@@ -73,6 +77,7 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "adamw": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "adamw_8bit": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "muon_adamw": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "muon_adamw_8bit": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "lion": [1e-4, 3e-4, 1e-3, 2e-3, 4e-3],
     "adafactor": [1e-3, 3e-3, 6e-3, 1.2e-2, 2e-2],
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -87,6 +92,7 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "adamw": {"weight_decay": 0.01, "betas": (0.9, 0.999), "eps": 1e-8},
     "adamw_8bit": {"weight_decay": 0.01, "betas": (0.9, 0.999), "eps": 1e-8},
     "muon_adamw": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
+    "muon_adamw_8bit": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
     "lion": {"weight_decay": 0.10, "betas": (0.9, 0.99)},
     "adafactor": {"weight_decay": 0.01, "decay_rate": -0.8, "clip_threshold": 1.0},
     "galore_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 0.25},
@@ -686,7 +692,110 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
             use_fp4=False,
             use_fp8=False,
         )
-    raise ValueError(f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', or 'moe200m'")
+    if key == "mixtral_tiny":
+        return VanillaMixtralMoE(
+            vocab_size=int(vocab_size),
+            hidden_dim=64,
+            num_layers=2,
+            num_heads=2,
+            head_dim=32,
+            num_experts=4,
+            top_k=2,
+        )
+    if key == "mixtral_moe100m":
+        return VanillaMixtralMoE(
+            vocab_size=int(vocab_size),
+            hidden_dim=384,
+            num_layers=8,
+            num_heads=6,
+            head_dim=64,
+            num_experts=8,
+            top_k=2,
+        )
+    raise ValueError(
+        f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', 'moe200m', 'mixtral_tiny', or 'mixtral_moe100m'"
+    )
+
+
+class VanillaCausalAttention(nn.Module):
+    """Standard causal multi-head self-attention with RoPE (zero GLA / custom architecture)."""
+
+    def __init__(self, hidden_dim: int, num_heads: int, head_dim: int) -> None:
+        super().__init__()
+        self.num_heads = int(num_heads)
+        self.head_dim = int(head_dim)
+        self.q_proj = nn.Linear(hidden_dim, num_heads * head_dim, bias=False)
+        self.k_proj = nn.Linear(hidden_dim, num_heads * head_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_dim, num_heads * head_dim, bias=False)
+        self.o_proj = nn.Linear(num_heads * head_dim, hidden_dim, bias=False)
+        self.rope = RotaryEmbedding(head_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, _ = x.shape
+        q = self.q_proj(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(x).view(b, s, self.num_heads, self.head_dim).transpose(1, 2)
+        cos, sin = self.rope(s, x.device)
+        q, k = apply_rotary(q, k, cos, sin)
+        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        return self.o_proj(out.transpose(1, 2).contiguous().view(b, s, -1))
+
+
+class VanillaMixtralBlock(nn.Module):
+    """Standard Mixtral-style pre-RMSNorm Transformer block (causal SDPA + Top-k SwiGLU MoE)."""
+
+    def __init__(self, hidden_dim: int, num_heads: int, head_dim: int, num_experts: int, top_k: int = 2) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(hidden_dim)
+        self.attn = VanillaCausalAttention(hidden_dim, num_heads, head_dim)
+        self.norm2 = RMSNorm(hidden_dim)
+        self.ffn = MoE_FFN(
+            dim=hidden_dim,
+            num_experts=num_experts,
+            top_k=top_k,
+            use_fp4=False,
+            use_fp8=False,
+            shared_expert=False,
+            use_swiglu=True,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class VanillaMixtralMoE(nn.Module):
+    """Architecture-agnostic Mixtral-style Sparse MoE Transformer for Paper 1 generalization benchmarks."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        hidden_dim: int = 512,
+        num_layers: int = 12,
+        num_heads: int = 8,
+        head_dim: int = 64,
+        num_experts: int = 8,
+        top_k: int = 2,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = int(vocab_size)
+        self.hidden_dim = int(hidden_dim)
+        self.token_embed = nn.Embedding(vocab_size, hidden_dim)
+        self.layers = nn.ModuleList(
+            [
+                VanillaMixtralBlock(hidden_dim, num_heads, head_dim, num_experts, top_k=top_k)
+                for _ in range(num_layers)
+            ]
+        )
+        self.final_norm = RMSNorm(hidden_dim)
+        self.final_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        h = self.token_embed(input_ids)
+        for layer in self.layers:
+            h = layer(h)
+        return self.final_head(self.final_norm(h))
 
 
 def _get_bnb_adamw8bit() -> Optional[Any]:
@@ -729,6 +838,17 @@ def make_optimizer(
             muon_lr_ratio=float(hp.get("muon_lr_ratio", 20.0)),
             weight_decay=wd,
             use_8bit_base=False,
+            use_bf16_sr=use_bf16_sr,
+        )
+    if name == "muon_adamw_8bit":
+        if _get_bnb_adamw8bit() is None or device.type != "cuda":
+            return None
+        return MuonAdamWBaseline(
+            model,
+            lr=lr,
+            muon_lr_ratio=float(hp.get("muon_lr_ratio", 20.0)),
+            weight_decay=wd,
+            use_8bit_base=True,
             use_bf16_sr=use_bf16_sr,
         )
     if name == "lion":
@@ -1194,7 +1314,12 @@ def run_optimizer_lr_sweep(
 
 def main() -> dict[str, Any]:
     parser = argparse.ArgumentParser(description="Fair LR-Swept Memory-Matched Optimizer Benchmark (Paper 1).")
-    parser.add_argument("--scale", type=str, choices=["tiny", "moe75m", "moe200m"], default="moe75m")
+    parser.add_argument(
+        "--scale",
+        type=str,
+        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m"],
+        default="moe75m",
+    )
     parser.add_argument(
         "--optimizers",
         type=str,
