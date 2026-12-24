@@ -1,9 +1,12 @@
+prompt-toolkit>=3.0.43,<4
 torch>=2.0.0
 numpy>=1.24.0
 datasets>=2.0.0
 tokenizers>=0.13.0
 safetensors>=0.4.0
 transformers>=4.40.0
+huggingface-hub>=0.23.0
+pyyaml>=6.0
 rich>=13.0.0
 wandb>=0.15.0
 fastapi>=0.100.0

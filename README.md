@@ -2,7 +2,7 @@
 
 # Lucid Machines (`v1.1.1`) — Triune Architecture, Junkie & Polysom Studio
 
-**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
+**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **PyPI:** [`pip install lucid-machines`](https://pypi.org/project/lucid-machines/) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
 
 **Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.1** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural research model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
 
@@ -21,7 +21,8 @@
   - **Tier 3 (`AdamW` / `8-bit AdamW`)**: Fused adaptive moments for 1D vectors, norms, router gates, and vocabulary embeddings.
 - **Activation-Checkpointed Layer Streaming & Hugging Face Bridge (`LayerStreamingEngine`, `hf_compat`)**: Depth-invariant host-to-GPU layer virtualization with `activation_checkpointing=True`, `_is_bwd_staged` reentry guards, and non-parameter buffer copy-back cuts `102M` peak allocated VRAM by **`76.43%`** (`1,033.6 MB`), cuts `271M` VRAM by **`83.76%`** (`1,498.1 MB`, running **`1.97x` faster** than Windows WDDM paging spill), and trains **`695M` (`2,115.7 MB`)** and **`1.52B + CentroidSteer` (`3,132.6 MB`)** inside an `8 GB` consumer GPU.
 - **Native C/AVX2/CUDA/Triton Operator Engine (`csrc/` & `lucid_machines.ops`)**: Zero-copy `ctypes` / P/Invoke C ABI (`lucid_machines_core.dll` / `liblucid_machines_core.so`, with `triune_core.*` fallback) and Triton/Tensor Core kernels for RMSNorm, RoPE, GLA recurrent decode, chunked vocabulary-projection Cross-Entropy (**`98.5%` peak transient VRAM saved vs. PyTorch, `94.1%` vs. external baseline at `V=32,000, N=8,192`**), SwiGLU (**`1.95x` vs. PyTorch**), and Neuron Scope activation telemetry.
-- **Polysom Studio (`PolysomStudio.exe` / `PolysomStudioSetup.exe`) & R4 Security Architecture**: Self-contained native Windows desktop application (`.NET 10` + `WebView2`), WPF installer, 6 editorial themes (`Hypnagogic`, `Phosphene`, `Pareidolia`, `Afterimage`, `Mirage`, `Euphoria`), 40-node visual DAG IDE, Obsidian 3D brain topology inspector, PC model scanner (Ollama, HF, vLLM, Hermes), and R4 defense-in-depth security (`weights_only=True` checkpoint hydration, symlink-resolved path confinement, proxy-aware `LUCID_MACHINES_API_TOKEN` bearer authentication, Origin/CSRF/SSRF guards, Ed25519 cryptographic plugin verification with `trusted=False` default, and OS keyring credential storage).
+- **High-Throughput Consumer-GPU Serving (`Qwen3-4B` NVFP4 + Dual-CUDA-Graph Speculation & Triton GGML)**: Vectorized Triton NVFP4 GEMV v2 + small-$M$ Tensor-Core tiling ($m \le 16$, in-register FWHT-16, $0.00000$ rel err) + default Gate+Up / QKV / `lm_head` packing serves `Qwen3-4B` at **`73.96 tok/s`** single-model (`3.36 GB` VRAM) and **`93.43 tok/s` mean / `102.59 tok/s` math** (`100.22 tok/s` E2E, `4.37 GB` peak VRAM, lossless greedy parity) with a `Qwen3-0.6B` NVFP4 draft model (`2.72x–2.99x` faster than Unsloth `34.34 tok/s`). Native Triton GGML GEMV kernels (`fast_ggml.py`) also run raw packed `Q4_K`, `Q8_0`, `Q4_0`, `Q3_K`, and `IQ4_XS` GGUFs directly on GPU without Ollama daemon dependency.
+- **Polysom Studio (`PolysomStudio.exe` / `PolysomStudioSetup.exe`) & Security Architecture**: Self-contained native Windows desktop application (`.NET 10` + `WebView2`), WPF installer, dual OpenAI (`/v1/chat/completions`) + Anthropic (`/v1/messages`) local API server, 6 editorial themes (`Hypnagogic`, `Phosphene`, `Pareidolia`, `Afterimage`, `Mirage`, `Euphoria`), 40-node visual DAG IDE, 3D neural topology inspector, PC model scanner (Ollama, HF, GGUF, vLLM), collapsible `<think>` reasoning display, persistent workspace & chat settings, and defense-in-depth security (`weights_only=True` checkpoint hydration, symlink-resolved path confinement, `LUCID_MACHINES_API_TOKEN` bearer auth, Origin/CSRF/SSRF guards, Ed25519 plugin verification, and OS keyring storage).
 
 ---
 
@@ -37,13 +38,13 @@
 
 ---
 
-### Junkie (`500M -> 2.35B` Early-Pretrain Looped Split-Plasticity MoE — RTX 5070 8 GB Systems Research)
+### Junkie (`Looped Split-Plasticity MoE` — Controlled Ablation & Honest Audit)
 
-Early-pretrain systems and architecture research running end-to-end looped MoE pretraining, anchor-preserving mutation/RSI, dynamic-tokenizer memory ingestion, and depth/expert upcycling inside a single consumer **NVIDIA RTX 5070 (8 GB VRAM, Blackwell SM120)**. The active **Junkie v5 usable** campaign (`scripts/chain_v5_usable_frontier.sh`) trains a full **2.35B NVFP4 MoE** (`293.5M` dense core + `2,015.2M` routed experts across `640` experts) resident in **~6.9 GB**: dense CPT reached `3.4140` validation loss, NVFP4 MoE co-adaptation `3.4289`, and chat SFT `chat_val 2.9135 -> 1.7526`. RLVR self-play is partial (step 75/100), and the 18d two-track MC/GSM8K TIR evaluation is incomplete and currently not running, so this is **not yet a usable model** and `v1.1.1` ships **no trained Junkie weights**. Scaling to multi-billion tokens with matched dense baselines (`scripts/benchmark_dense_vs_junkie.py`), held-out bits-per-byte (BPB), and full `lm-eval-harness` splits remains the next milestone:
+All quantitative results and negative findings are tracked in the public claims ledger ([`CLAIMS.md`](CLAIMS.md)). `v1.1.1` ships open-source architecture, kernels, training code, KCX CLI, and Polysom Studio (**no trained Junkie weights are included yet**):
 
-- **500M -> 2.35B Looped MoE Pretrain & NVFP4 Resident Core:** Initial `494.08M` total / `242.27M` active checkpoint trained 10,000 steps (`eval_loss=3.3404`, `28.23` token PPL on local shards; use held-out BPB via `scripts/eval_downstream.py --bpb_file` for tokenizer-independent comparisons) at up to `5,158 tok/s` (`T=2`), then upcycled to **`2.35B`** (`293.5M` Dense Core + `2,015.2M` across 640 SwiGLU experts) running resident in `~6.9 GB` VRAM via batched NVFP4 grouped SwiGLU (`scripts/chain_v5_usable_frontier.sh`).
-- **Conformal CALM+JEV Coverage Curve & Anchor-Preserving Self-Mutation (`evolve_junkie_v2.py` / `run_lucid_rsi_loop.py`):** Full held-out CALM evaluation curve across `N=85,503` FineWeb-Edu tokens (`benchmarks/calm_calibration.json`, `AUROC=0.8159` Reflex / `0.8319` Limbic; `0.8542` on Junkie v2): **`63.24%` coverage @ `88.15%` agreement** ($\tau=0.05$), **`47.89%` @ `92.62%`** ($\tau=0.10$), **`31.34%` @ `95.73%`** ($\tau=0.20$), **`26.15%` @ `96.56%`** ($\tau=0.25$). Conformal thresholds are re-calibrated on held-out data after weight updates/mutations. `SelfMutationEngine` preserves frozen logic weights (`anchor_delta=0.0`), while behavioral forgetting and per-item flip counts (`wrong->right`, `right->wrong`) are gated on held-out sets inside `scripts/run_lucid_rsi_loop.py`.
-- **DynamicTokenizer Memory Ingestion & `500M -> 1.57B -> 2.35B` Upcycle:** `DynamicTokenizer` (`order_pool`) compressed `500,000` tokens by **`2.035x`** (`245,724` dynamic tokens), populating **`248,295` Hash Engrams** and a **`2.36 MB` DeltaNet memory cartridge** (`checkpoints/junkie_v2_500m/memory_pack/`). Frozen `uint16`-safe merge rules expanded the vocabulary **`32,000 -> 34,035`** (`1.211x` held-out compression, lossless roundtrip verified), and `scripts/expand_depth.py` + `lucid_machines/model/junkie_surgery.py` upcycled the model to `1.57B` and fine-grained `2.35B` (`640` SwiGLU experts).
+- **5M-Token Equal-FLOPs Controlled Ablation (`benchmarks/dense_vs_junkie_ablation_5m.json`)**: On identical FineWeb-Edu data at matched compute ($3.60 \times 10^{15}$ FLOPs, RTX 5070), the 8-expert **`Junkie Looped`** architecture (`105.86M` active / `163.13M` total, 2 recurrent loops) achieved **`1.7260` held-out BPB**, outperforming active-param-matched **`Plain-GLA`** (`1.7399` BPB) and **`Dense SDPA`** (`1.9114` BPB). Treated as a preliminary directional result pending a 50M–100M token scaling run and official `lm-eval-harness` cross-check.
+- **2.35B (640-Expert) Zeroed-Expert Audit (`benchmarks/junkie_v5_expert_contribution_audit.json`, Negative / Open Finding)**: While `2.35B` (`293.5M` dense core + `640` NVFP4 routed experts) fits resident in `~6.9 GB` VRAM, our held-out zeroed-expert audit (`16,384` tokens) measured `43.28%–46.72%` dead experts and `+0.0065` to `+0.0388` nats full-vs.-zeroed delta — showing that 64 experts/layer is over-sliced for a single-laptop token budget. Future Junkie scaling therefore focuses on the validated 8-expert **`Junkie Looped`** configuration.
+- **Conformal CALM+JEV Halting & `DynamicTokenizer` Memory**: Held-out CALM evaluation across `N=85,503` FineWeb-Edu tokens (`benchmarks/calm_calibration.json`, `AUROC=0.8159` Reflex / `0.8319` Limbic) certifies `95.73%` Reflex agreement at $\tau=0.20$ (`31.34%` coverage, `20.35%` FLOPs saved). `DynamicTokenizer` (`order_pool`) achieved `2.035x` compression on 500k tokens with lossless `uint16`-safe merge roundtrip (`32,000 -> 34,035` vocab).
 
 ---
 
@@ -110,7 +111,7 @@ Windows v1.1.1 installers are currently **not code-signed** (SmartScreen may war
 import torch
 import lucid_machines
 
-# Load a Triune architecture template ("triune-2.5b") or first flagship target ("junkie")
+# Load a Triune architecture template ("triune-2.5b") or research model ("junkie")
 model = lucid_machines.load_model("triune-2.5b")
 
 # Or upgrade any PyTorch / Hugging Face model with FastRMSNorm, LoRA & CentroidSteer
@@ -162,7 +163,13 @@ kcx chat --session-id experiment-01
 # Inside chat: /sessions [query] then /resume ID keeps the current model loaded.
 # In Polysom: Ctrl+K searches recent chat titles and IDs alongside commands.
 
-# Start embedded OpenAI-compatible API & UI server
+# One-command local OpenAI + Anthropic server with NVFP4 + dual-CUDA-Graph speculation (90–102 tok/s on RTX 5070)
+kcx launch ollama:qwen3:4b --nvfp4 --draft ollama:qwen3:0.6b --port 8000
+
+# Print ready-to-paste setup for Claude Code, Cursor, OpenCode, OpenAI, or Anthropic clients
+kcx connect claude-code --port 8000
+
+# Start embedded OpenAI + Anthropic API & Studio UI server
 kcx serve --port 8000
 
 # Run hardware & CUDA diagnostics
@@ -207,11 +214,14 @@ Triune architecture size templates live in `models/configs/triune-*.json`:
 
 ## Documentation Index
 
+- **[Public Claims Ledger (`CLAIMS.md`)](CLAIMS.md)**: Complete claim → JSON artifact → script → commit table (including negative findings and explicit non-claims).
+- **[Security & Code Signing Policy (`SECURITY.md`)](SECURITY.md)**: Vulnerability disclosure, Sigstore build attestations, PyPI Trusted Publishing, and SignPath Foundation signing policy.
+- **[Roadmap (`docs/ROADMAP.md`)](docs/ROADMAP.md)**: Current milestones from `v1.1.1` through `v1.2.0` (signing, MSIX/winget, 50M–100M ablations, `lm-eval-harness`).
 - [Release Name Selection & Conflict Report (`R1`)](docs/RELEASE_NAME_REPORT.md): Timestamped PyPI/npm/GitHub/DNS/web conflict matrix, 4-layer split (`Lucid Machines` company / `Triune` architecture / `Junkie` first model / `Polysom Studio` workbench), and non-legal disclaimer.
 - [Architecture Overview (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md): 6-layer system architecture, 3-Tier CALM pipeline, and R2 multi-directional CentroidSteer design.
 - [Installation Guide (`docs/INSTALL.md`)](docs/INSTALL.md) & [Windows Setup (`docs/WINDOWS_INSTALLATION.md`)](docs/WINDOWS_INSTALLATION.md): Native Windows `.NET 10` Polysom Studio installer, Python/CUDA bootstrap, and cross-platform setup.
 - [Mathematical Foundations (`docs/MATH_FOUNDATIONS.md`)](docs/MATH_FOUNDATIONS.md): Formulations and proofs for batched `sCholQR2`, multi-directional CentroidSteer, Muon, conformal CALM gating, and Leviathan speculative rejection sampling.
 - [Framework Guide (`docs/FRAMEWORK.md`)](docs/FRAMEWORK.md) & [Dynamic Modular Guide (`docs/DYNAMIC_MODULAR_GUIDE.md`)](docs/DYNAMIC_MODULAR_GUIDE.md): Subsystems, runtime layer streaming, DAG nodes, and configuration parameters.
-- [Published downloads (`v1.1.1`)](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1) · [v1.1.1 release notes & download verification](docs/releases/v1.1.1.md) · [v1.0.0 release notes (archived)](RELEASE_NOTES.md)
+- [PyPI (`lucid-machines`)](https://pypi.org/project/lucid-machines/) · [Published downloads (`v1.1.1`)](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1) · [v1.1.1 release notes](docs/releases/v1.1.1.md) · [v1.0.0 release notes (archived)](RELEASE_NOTES.md)
 - [Workflow 2 (`docs/WORKFLOW_2.md`)](docs/WORKFLOW_2.md) & [Cloud Runner Guide (`cloud/README.md`)](cloud/README.md): High-efficiency token & rules compliance workflow plus Colab Pro `Junkie-3B` L4 FP8 3-stage curriculum guide.
 - [Security Policy (`SECURITY.md`)](SECURITY.md) & [Contributing Policy (`CONTRIBUTING.md`)](CONTRIBUTING.md): R4 security boundaries and 5-tier empirical verification rules.
