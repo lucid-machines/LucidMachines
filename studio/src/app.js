@@ -5768,7 +5768,7 @@
           ),
           e('div', {
             className: 'chat-param-control',
-            title: 'Load a same-tokenizer NVFP4 draft model for dual-CUDA-Graph speculative decoding (active at Temp 0, Rep 1.0)'
+            title: 'Load a same-tokenizer NVFP4 draft model for dual-CUDA-Graph speculative decoding (works at any temperature via lossless rejection sampling)'
           },
             e('span', { className: 'chat-param-label' }, 'Draft:'),
             e('select', {
@@ -5790,7 +5790,14 @@
               ...(Array.isArray(draftModelOptions) ? draftModelOptions : []).map(opt =>
                 e('option', { key: opt.value, value: opt.value }, opt.label)
               )
-            )
+            ),
+            !activeDraftModel && !draftModelBusy && props.suggestedDraftModel && e('button', {
+              type: 'button',
+              className: 'btn-sec',
+              style: { padding: '2px 7px', fontSize: '10.5px', fontWeight: 700, color: 'var(--accent-sage)', borderColor: 'var(--accent-sage)' },
+              onClick: () => onSelectDraftModel && onSelectDraftModel(props.suggestedDraftModel),
+              title: `1-click load paired draft ${props.suggestedDraftModel} for ~90–102 tok/s lossless speculative decoding`
+            }, '⚡ Turbo')
           ),
           e('label', {
             className: 'chat-param-control',
@@ -13938,9 +13945,7 @@
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || `Load draft failed (${res.status})`);
         setActiveDraftModel(data.draft_model || trimmed);
-        setTemperature(0);
-        setRepPenalty(1.0);
-        showToast(`Draft loaded: ${data.draft_model || trimmed} (NVFP4, ${Number(data.vram_gb || 0).toFixed(2)} GB VRAM; Temp=0, Rep=1.0).`);
+        showToast(`Draft loaded: ${data.draft_model || trimmed} (NVFP4, ${Number(data.vram_gb || 0).toFixed(2)} GB VRAM; lossless speculative active).`);
       } catch (err) {
         showToast(`Draft model error: ${err.message || 'request failed'}`);
       } finally {
@@ -15906,6 +15911,14 @@
                           opts.unshift({ value: activeDraftModel, label: activeDraftModel });
                         }
                         return opts;
+                      })(),
+                      suggestedDraftModel: (() => {
+                        const cur = String(activeModel || '').toLowerCase();
+                        const has06b = (savedModels || []).some(m => String(m.id || '').toLowerCase() === 'ollama:qwen3:0.6b');
+                        if ((cur.includes('qwen3:4b') || cur.includes('qwen3-4b')) && has06b) {
+                          return 'ollama:qwen3:0.6b';
+                        }
+                        return '';
                       })(),
                       onSelectDraftModel: handleSelectDraftModel,
                       chatEnableThinking,

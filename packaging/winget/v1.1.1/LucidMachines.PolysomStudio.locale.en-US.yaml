@@ -1,0 +1,23 @@
+PackageIdentifier: LucidMachines.PolysomStudio
+PackageVersion: 1.1.1
+PackageLocale: en-US
+Publisher: "Lucid Machines"
+PublisherUrl: https://lucidmachines.co
+PublisherSupportUrl: https://github.com/lucid-machines/LucidMachines/issues
+Author: "Lucid Machines"
+PackageName: "Polysom Studio"
+PackageUrl: https://github.com/lucid-machines/LucidMachines
+License: Apache-2.0
+LicenseUrl: https://github.com/lucid-machines/LucidMachines/blob/main/LICENSE
+Copyright: "Copyright (c) 2026 Lucid Machines"
+ShortDescription: Local workbench for training, evaluating, and running Lucid Machines models
+Description: Polysom Studio provides a native Windows desktop workspace for managing datasets, running training jobs, evaluating checkpoints, and serving Lucid Machines models locally with an integrated Python engine.
+Tags:
+  - ai
+  - llm
+  - machine-learning
+  - studio
+  - pytorch
+ReleaseNotesUrl: https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

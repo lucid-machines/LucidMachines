@@ -1636,7 +1636,7 @@ def generate_response(
             )
 
         draft_cg: _HFCUDAGraphDecodeRunner | None = None
-        if draft_model is not None and cg_runner is not None and temperature == 0 and repetition_penalty == 1.0:
+        if draft_model is not None and cg_runner is not None:
             draft_cg = _get_or_create_hf_cg_runner(
                 draft_model,
                 prompt_len=prompt_len,
@@ -1798,24 +1798,72 @@ def generate_response(
                     ):
                         draft_start = draft_cg.cache._seen
                         draft_toks: list[int] = []
+                        draft_probs: list[torch.Tensor] = []
+                        is_pure_greedy = temperature <= 0 and repetition_penalty == 1.0
                         d_in = next_id
+
+                        def _spec_probs(raw_1d: torch.Tensor) -> torch.Tensor:
+                            l_vec = raw_1d.float()
+                            if repetition_penalty != 1.0 and seen.any():
+                                s_vals = l_vec[seen]
+                                l_vec = l_vec.clone()
+                                l_vec[seen] = torch.where(
+                                    s_vals > 0, s_vals / repetition_penalty, s_vals * repetition_penalty
+                                )
+                            if temperature <= 0:
+                                return l_vec
+                            l_vec = l_vec / max(float(temperature), 1e-5)
+                            if top_k > 0 and top_k < l_vec.numel():
+                                kth = torch.topk(l_vec, top_k).values[-1]
+                                l_vec = torch.where(l_vec < kth, torch.full_like(l_vec, float("-inf")), l_vec)
+                            return F.softmax(l_vec, dim=-1)
+
                         for _ in range(4):
                             d_t = torch.tensor([[d_in]], dtype=torch.long, device=device)
                             d_logits = draft_cg.decode_step(d_t, token_id=d_in)
-                            d_next = int(torch.argmax(d_logits[0, -1, :logits_limit]).item())
+                            if is_pure_greedy:
+                                d_next = int(torch.argmax(d_logits[0, -1, :logits_limit]).item())
+                            else:
+                                q_dist = _spec_probs(d_logits[0, -1, :logits_limit])
+                                if temperature <= 0:
+                                    d_next = int(torch.argmax(q_dist).item())
+                                else:
+                                    d_next = int(torch.multinomial(q_dist, 1).item())
+                                    draft_probs.append(q_dist)
                             draft_toks.append(d_next)
                             d_in = d_next
                         verify_ids = [next_id, *draft_toks]
                         start_pos, v_logits = cg_runner.verify_draft(verify_ids)
-                        v_preds = torch.argmax(v_logits[0, :, :logits_limit].float(), dim=-1).tolist()
+                        v_preds = (
+                            torch.argmax(v_logits[0, :, :logits_limit].float(), dim=-1).tolist()
+                            if is_pure_greedy
+                            else []
+                        )
                         spec_draft_proposed += 4
                         accepted: list[int] = [next_id]
                         matched_cnt = 0
                         hit_eos_or_stop = False
                         bonus_tok: int | None = None
                         for d_i, d_tok in enumerate(draft_toks):
-                            pred_tok = int(v_preds[d_i])
-                            if pred_tok == d_tok:
+                            if is_pure_greedy:
+                                pred_tok = int(v_preds[d_i])
+                                is_accepted = pred_tok == d_tok
+                            elif temperature <= 0:
+                                p_logits = _spec_probs(v_logits[0, d_i, :logits_limit])
+                                pred_tok = int(torch.argmax(p_logits).item())
+                                is_accepted = pred_tok == d_tok
+                            else:
+                                p_dist = _spec_probs(v_logits[0, d_i, :logits_limit])
+                                q_dist = draft_probs[d_i]
+                                ratio = float((p_dist[d_tok] / q_dist[d_tok].clamp_min(1e-12)).item())
+                                is_accepted = ratio >= 1.0 or float(torch.rand((), device=device).item()) < ratio
+                                if not is_accepted:
+                                    residual = torch.clamp(p_dist - q_dist, min=0.0)
+                                    res_sum = float(residual.sum().item())
+                                    pred_tok = int(
+                                        torch.multinomial(residual / res_sum if res_sum > 1e-12 else p_dist, 1).item()
+                                    )
+                            if is_accepted:
                                 spec_draft_accepted += 1
                                 matched_cnt += 1
                                 if d_tok in stop_eos_ids:
@@ -1823,6 +1871,9 @@ def generate_response(
                                     break
                                 accepted.append(d_tok)
                                 generated.append(d_tok)
+                                if repetition_penalty != 1.0:
+                                    seen[d_tok] = True
+                                    token_counts[d_tok] += 1.0
                                 step_idx += 1
                                 if stream_decoder is not None:
                                     cum_text, delta = stream_decoder.step(d_tok)
@@ -1841,7 +1892,15 @@ def generate_response(
                                 bonus_tok = pred_tok
                                 break
                         else:
-                            bonus_tok = int(v_preds[4])
+                            if is_pure_greedy:
+                                bonus_tok = int(v_preds[4])
+                            else:
+                                p_last = _spec_probs(v_logits[0, 4, :logits_limit])
+                                bonus_tok = int(
+                                    torch.argmax(p_last).item()
+                                    if temperature <= 0
+                                    else torch.multinomial(p_last, 1).item()
+                                )
                         cg_runner.commit_verified(start_pos, accepted)
                         if matched_cnt == 4 and not hit_eos_or_stop and step_idx < gen_limit:
                             # Draft ran next_id, d0, d1, d2; feed d3 once so draft KV matches target KV

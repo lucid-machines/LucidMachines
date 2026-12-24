@@ -98,6 +98,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_studio_windo
 ### Download & Install (`v1.1.1`)
 
 - **Python SDK & `kcx` CLI (PyPI):** `pip install lucid-machines` ([PyPI](https://pypi.org/project/lucid-machines/))
+  - *Windows CUDA note:* install CUDA PyTorch first (`pip install torch --index-url https://download.pytorch.org/whl/cu128`), then `pip install lucid-machines` so pip doesn't default to CPU-only `torch`.
 - **Desktop installers & portable bundles:** [GitHub Releases (`v1.1.1`)](https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1)
 
 Windows v1.1.1 installers are currently **not code-signed** (SmartScreen may warn). Verify downloads using [`SHA256SUMS.txt`](https://github.com/lucid-machines/LucidMachines/releases/download/v1.1.1/SHA256SUMS.txt) (`Get-FileHash` on Windows, `sha256sum -c` on Linux/macOS) or GitHub Sigstore build attestations (`gh attestation verify <file> -R lucid-machines/LucidMachines`). Free SignPath Foundation signing and a Microsoft Store MSIX package are planned for v1.2.0. See [SECURITY.md](SECURITY.md) and the [v1.1.1 release notes](docs/releases/v1.1.1.md).

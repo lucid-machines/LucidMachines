@@ -1030,27 +1030,33 @@ export default function App() {
                   >
                     Download Windows portable bundle <Arrow />
                   </a>
+                  <a
+                    className="release-cta-link secondary"
+                    href="https://pypi.org/project/lucid-machines/"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Python SDK &amp; CLI (PyPI) <Arrow />
+                  </a>
                 </div>
                 <p className="release-smartscreen-note">
                   {releaseManifest.tag} Windows builds are not code-signed yet; free SignPath Foundation
-                  signing and a Microsoft Store MSIX package are planned for v1.2.0. Until then
-                  SmartScreen may warn. Extract the portable ZIP to a user-writable folder, use
-                  the included launcher, and verify the SHA-256 digest against{" "}
+                  signing and a Microsoft Store package are planned for v1.2.0. Until then
+                  SmartScreen may warn. Verify downloads with{" "}
                   <a
                     href={`${releaseDownloadBase}/${releaseManifest.checksumFilename}`}
                     target="_blank"
                     rel="noreferrer"
                   >
                     {releaseManifest.checksumFilename}
-                  </a>
-                  . Only continue when the published digest matches the file you downloaded.
+                  </a>{" "}
+                  or <code>gh attestation verify</code>. For Python/CLI on Windows with CUDA GPUs,
+                  install CUDA PyTorch first, then <code>pip install lucid-machines</code>.
                 </p>
                 <div className="release-cmd-wrap">
                   <pre className="release-cmd-block">
                     <code>
-                      {windowsInstaller
-                        ? `Get-FileHash .\\${windowsInstaller.filename} -Algorithm SHA256\nGet-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`
-                        : `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`}
+                      {`pip install torch --index-url https://download.pytorch.org/whl/cu128\npip install lucid-machines\nkcx studio`}
                     </code>
                   </pre>
                   <button
@@ -1059,9 +1065,7 @@ export default function App() {
                     onClick={() =>
                       handleCopyText(
                         "cmd-windows",
-                        windowsInstaller
-                          ? `Get-FileHash .\\${windowsInstaller.filename} -Algorithm SHA256\nGet-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`
-                          : `Get-FileHash .\\${windowsPortable.filename} -Algorithm SHA256`,
+                        `pip install torch --index-url https://download.pytorch.org/whl/cu128\npip install lucid-machines\nkcx studio`,
                       )
                     }
                   >
