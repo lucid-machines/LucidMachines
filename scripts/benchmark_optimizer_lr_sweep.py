@@ -66,6 +66,16 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
 }
 
+EXPANDED_LR_GRIDS: dict[str, list[float]] = {
+    "adamw": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "adamw_8bit": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "muon_adamw": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "lion": [1e-4, 3e-4, 1e-3, 2e-3, 4e-3],
+    "adafactor": [1e-3, 3e-3, 6e-3, 1.2e-2, 2e-2],
+    "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+}
+
 # Recommended per-optimizer defaults (e.g., Lion requires ~10x higher decoupled WD than AdamW)
 DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "adamw": {"weight_decay": 0.01, "betas": (0.9, 0.999), "eps": 1e-8},
@@ -1183,6 +1193,11 @@ def main() -> dict[str, Any]:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--output_json", type=Path, default=Path("benchmarks/optimizer_lr_sweep_results.json"))
     parser.add_argument("--resume_trials", action="store_true", help="Save and reuse completed trials beside the report")
+    parser.add_argument(
+        "--expanded_lr_grid",
+        action="store_true",
+        help="Use wider LR grids up to 8e-3 (4e-3 Lion / 2e-2 Adafactor) to eliminate upper-boundary clipping",
+    )
     args = parser.parse_args()
 
     device = (
@@ -1205,6 +1220,7 @@ def main() -> dict[str, Any]:
         progress_path=progress,
         scale=args.scale,
         optimizers=opt_list,
+        lr_grids=EXPANDED_LR_GRIDS if args.expanded_lr_grid else None,
         sweep_steps=int(args.sweep_steps),
         eval_steps=int(args.eval_steps),
         seeds=seed_list,
