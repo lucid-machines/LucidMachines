@@ -68,6 +68,7 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "adafactor": [1e-4, 3e-4, 1e-3, 3e-3, 6e-3],
     "galore_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_steer_v2": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_random_subspace": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_nosteer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_no_muon": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
@@ -82,6 +83,7 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "adafactor": [1e-3, 3e-3, 6e-3, 1.2e-2, 2e-2],
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_steer_v2": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_random_subspace": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_nosteer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_no_muon": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -97,6 +99,7 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "adafactor": {"weight_decay": 0.01, "decay_rate": -0.8, "clip_threshold": 1.0},
     "galore_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 0.25},
     "centroid_steer": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
+    "centroid_steer_v2": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "expert_lr_ratio": 2.0},
 }
 
 
@@ -873,14 +876,16 @@ def make_optimizer(
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
         )
-    if name in ("centroid_steer", "centroid_random_subspace", "centroid_nosteer", "centroid_no_muon"):
-        cs_hp = DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {})
+    if name in ("centroid_steer", "centroid_steer_v2", "centroid_random_subspace", "centroid_nosteer", "centroid_no_muon"):
+        cs_hp = DEFAULT_OPT_HYPERPARAMS.get(name, DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {}))
         steer_mode = "random_same_mem" if name == "centroid_random_subspace" else "upgraded"
         steer_scale = 0.0 if name == "centroid_nosteer" else 1.0
         use_muon = name != "centroid_no_muon"
+        is_v2 = name == "centroid_steer_v2"
         return CentroidSteerOptimizer(
             model,
             lr=lr,
+            expert_lr=float(lr) * float(cs_hp.get("expert_lr_ratio", 1.0)),
             betas=tuple(cs_hp.get("betas", (0.9, 0.999))),
             rank=rank,
             weight_decay=float(cs_hp.get("weight_decay", 0.01)),
@@ -891,6 +896,12 @@ def make_optimizer(
             use_triangular_core=True,
             use_8bit_base=(device.type == "cuda"),
             surprise_orth_blend=(name != "centroid_nosteer"),
+            adaptive_subspace_refresh=is_v2,
+            energy_threshold=0.50,
+            min_subspace_gap=5,
+            max_subspace_gap=40,
+            perp_rms_match=is_v2,
+            use_rms_steer=is_v2,
             transport_drift_clip=1.0,
         )
     raise ValueError(f"Unknown optimizer {opt_name!r}")

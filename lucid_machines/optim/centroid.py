@@ -127,6 +127,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         steer_mode: str = "upgraded",
         num_steer_dirs: int = getattr(defaults, "CENTROID_SUBSPACE_DIRS", 4),
         use_rms_steer: bool = False,
+        perp_rms_match: bool = False,
         transport_drift_clip: float | None = None,
         surprise_orth_blend: bool = False,
         min_parallel_ratio: float = 0.25,
@@ -162,6 +163,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.steer_mode = steer_mode
         self.num_steer_dirs = max(1, int(num_steer_dirs))
         self.use_rms_steer = bool(use_rms_steer)
+        self.perp_rms_match = bool(perp_rms_match)
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
@@ -2260,9 +2262,10 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     rms_reg=0.0,
                 )
 
-        # 5. Reconstruct Orthogonal Direct-Sum Step: Delta_W = Delta_W_perp + steer_scale * Delta_W_parallel
+        # 5. Reconstruct Orthogonal Direct-Sum Step: Delta_W = Delta_W_perp + eff_steer * Delta_W_parallel
         beta_wd = 1.0 - expert_lr * expert_wd if expert_wd != 0 else 1.0
         alpha_upd = -expert_lr
+        eff_steer = float(self._effective_steer_scale())
         for (
             m,
             n,
@@ -2278,12 +2281,15 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             C_act,
             U_c_s_cache,
         ) in bucket_cache:
+            perp_scale = min(4.0, math.sqrt(float(min(m, n)) / float(max(1, r)))) if self.perp_rms_match else 1.0
             if dtype == torch.bfloat16 and device.type == "cuda":
                 delta_stack_bf = batch_delta_R[start:end, :r, :r].to(dtype=dtype)
                 if m <= n:
                     Delta_W = torch.bmm(torch.bmm(QL_act, delta_stack_bf), QR_act.transpose(1, 2))
                 else:
                     Delta_W = torch.bmm(torch.bmm(QR_act, delta_stack_bf.transpose(1, 2)), QL_act.transpose(1, 2))
+                if perp_scale != 1.0:
+                    Delta_W.mul_(perp_scale)
                 if active_s_idx and C_act is not None and U_c_s_cache is not None:
                     C_act_bf = C_act.to(dtype=dtype)
                     dw_perp_c = torch.bmm(Delta_W[active_s_idx], C_act_bf)
@@ -2291,7 +2297,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     Delta_W[active_s_idx] = (
                         Delta_W[active_s_idx]
                         - torch.bmm(dw_perp_c, C_act_bf.transpose(1, 2))
-                        + dW_par_act * float(self.steer_scale)
+                        + dW_par_act * eff_steer
                     )
                     del C_act_bf, dw_perp_c, dW_par_act
                 base_seed = (int(self.step_count) + 1) * 1_000_003
@@ -2311,6 +2317,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     Delta_W_perp = torch.bmm(
                         torch.bmm(QR_act.float(), delta_stack_f32.transpose(1, 2)), QL_act.float().transpose(1, 2)
                     )
+                if perp_scale != 1.0:
+                    Delta_W_perp.mul_(perp_scale)
 
                 if active_s_idx and C_act is not None and U_c_s_cache is not None:
                     dw_perp_c = torch.bmm(Delta_W_perp[active_s_idx], C_act)
@@ -2318,7 +2326,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     Delta_W_perp[active_s_idx] = (
                         Delta_W_perp[active_s_idx]
                         - torch.bmm(dw_perp_c, C_act.transpose(1, 2))
-                        + dW_par_act * float(self.steer_scale)
+                        + dW_par_act * eff_steer
                     )
                     del dw_perp_c, dW_par_act
 
