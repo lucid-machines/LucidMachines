@@ -64,6 +64,9 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "adafactor": [1e-4, 3e-4, 1e-3, 3e-3, 6e-3],
     "galore_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_random_subspace": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_nosteer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_no_muon": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
 }
 
 EXPANDED_LR_GRIDS: dict[str, list[float]] = {
@@ -74,6 +77,9 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "adafactor": [1e-3, 3e-3, 6e-3, 1.2e-2, 2e-2],
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_random_subspace": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_nosteer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_no_muon": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
 }
 
 # Recommended per-optimizer defaults (e.g., Lion requires ~10x higher decoupled WD than AdamW)
@@ -666,7 +672,21 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
             use_fp4=False,
             use_fp8=False,
         )
-    raise ValueError(f"Unsupported scale {scale!r}; expected 'tiny' or 'moe75m'")
+    if key == "moe200m":
+        return TriuneTransformer(
+            vocab_size=int(vocab_size),
+            hidden_dim=768,
+            num_layers=12,
+            num_heads=12,
+            head_dim=64,
+            num_experts=8,
+            router_prefix_layers=1,
+            reflex_exit_layer=3,
+            limbic_exit_layer=8,
+            use_fp4=False,
+            use_fp8=False,
+        )
+    raise ValueError(f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', or 'moe200m'")
 
 
 def _get_bnb_adamw8bit() -> Optional[Any]:
@@ -733,18 +753,24 @@ def make_optimizer(
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
         )
-    if name == "centroid_steer":
+    if name in ("centroid_steer", "centroid_random_subspace", "centroid_nosteer", "centroid_no_muon"):
+        cs_hp = DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {})
+        steer_mode = "random_same_mem" if name == "centroid_random_subspace" else "upgraded"
+        steer_scale = 0.0 if name == "centroid_nosteer" else 1.0
+        use_muon = name != "centroid_no_muon"
         return CentroidSteerOptimizer(
             model,
             lr=lr,
-            betas=tuple(hp.get("betas", (0.9, 0.999))),
+            betas=tuple(cs_hp.get("betas", (0.9, 0.999))),
             rank=rank,
-            weight_decay=wd,
-            use_muon=True,
-            muon_lr=float(lr) * float(hp.get("muon_lr_ratio", 20.0)),
+            weight_decay=float(cs_hp.get("weight_decay", 0.01)),
+            steer_mode=steer_mode,
+            steer_scale=steer_scale,
+            use_muon=use_muon,
+            muon_lr=float(lr) * float(cs_hp.get("muon_lr_ratio", 20.0)),
             use_triangular_core=True,
             use_8bit_base=(device.type == "cuda"),
-            surprise_orth_blend=True,
+            surprise_orth_blend=(name != "centroid_nosteer"),
             transport_drift_clip=1.0,
         )
     raise ValueError(f"Unknown optimizer {opt_name!r}")
@@ -1168,7 +1194,7 @@ def run_optimizer_lr_sweep(
 
 def main() -> dict[str, Any]:
     parser = argparse.ArgumentParser(description="Fair LR-Swept Memory-Matched Optimizer Benchmark (Paper 1).")
-    parser.add_argument("--scale", type=str, choices=["tiny", "moe75m"], default="moe75m")
+    parser.add_argument("--scale", type=str, choices=["tiny", "moe75m", "moe200m"], default="moe75m")
     parser.add_argument(
         "--optimizers",
         type=str,
