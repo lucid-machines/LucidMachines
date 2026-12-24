@@ -128,6 +128,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         num_steer_dirs: int = getattr(defaults, "CENTROID_SUBSPACE_DIRS", 4),
         use_rms_steer: bool = False,
         perp_rms_match: bool = False,
+        tail_scale: float = 0.0,
         transport_drift_clip: float | None = None,
         surprise_orth_blend: bool = False,
         min_parallel_ratio: float = 0.25,
@@ -164,6 +165,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.num_steer_dirs = max(1, int(num_steer_dirs))
         self.use_rms_steer = bool(use_rms_steer)
         self.perp_rms_match = bool(perp_rms_match)
+        self.tail_scale = max(0.0, float(tail_scale))
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
@@ -2217,8 +2219,18 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                 g["state"]["step"] += 1
                 step_list[idx] = float(sub_step)
 
+            tail_upd: torch.Tensor | None = None
+            if self.tail_scale > 0.0:
+                g_proj = torch.bmm(torch.bmm(QL_act.float(), S_bmm.float()), QR_act.float().transpose(1, 2))
+                g_tail = G_stack.float() - g_proj
+                if m > n:
+                    g_tail = g_tail.transpose(1, 2)
+                rms_t = g_tail.pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                tail_upd = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale).to(dtype=dtype)
+                del g_proj, g_tail, rms_t
+
             bucket_cache.append(
-                (m, n, r, start, end, g_list, QL_act, QR_act, QL_stack, QR_stack, active_s_idx, C_act, U_c_s_cache)
+                (m, n, r, start, end, g_list, QL_act, QR_act, QL_stack, QR_stack, active_s_idx, C_act, U_c_s_cache, tail_upd)
             )
             del G_raw, G_f32, G_stack, S_bmm
             if "G_perp_f32" in locals():
@@ -2280,6 +2292,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             active_s_idx,
             C_act,
             U_c_s_cache,
+            tail_upd,
         ) in bucket_cache:
             perp_scale = min(4.0, math.sqrt(float(min(m, n)) / float(max(1, r)))) if self.perp_rms_match else 1.0
             if dtype == torch.bfloat16 and device.type == "cuda":
@@ -2290,6 +2303,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     Delta_W = torch.bmm(torch.bmm(QR_act, delta_stack_bf.transpose(1, 2)), QL_act.transpose(1, 2))
                 if perp_scale != 1.0:
                     Delta_W.mul_(perp_scale)
+                if tail_upd is not None:
+                    Delta_W.add_(tail_upd.to(dtype=dtype))
                 if active_s_idx and C_act is not None and U_c_s_cache is not None:
                     C_act_bf = C_act.to(dtype=dtype)
                     dw_perp_c = torch.bmm(Delta_W[active_s_idx], C_act_bf)
@@ -2319,6 +2334,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     )
                 if perp_scale != 1.0:
                     Delta_W_perp.mul_(perp_scale)
+                if tail_upd is not None:
+                    Delta_W_perp.add_(tail_upd.float())
 
                 if active_s_idx and C_act is not None and U_c_s_cache is not None:
                     dw_perp_c = torch.bmm(Delta_W_perp[active_s_idx], C_act)
