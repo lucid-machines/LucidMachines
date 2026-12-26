@@ -67,6 +67,8 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "lion": [3e-5, 1e-4, 3e-4, 6e-4, 1e-3],
     "adafactor": [1e-4, 3e-4, 1e-3, 3e-3, 6e-3],
     "galore_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "fira_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "apollo_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer_v2": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer_tail": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
@@ -86,6 +88,8 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "lion": [1e-4, 3e-4, 1e-3, 2e-3, 4e-3],
     "adafactor": [1e-3, 3e-3, 6e-3, 1.2e-2, 2e-2],
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "fira_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "apollo_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_v2": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -106,6 +110,8 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "lion": {"weight_decay": 0.10, "betas": (0.9, 0.99)},
     "adafactor": {"weight_decay": 0.01, "decay_rate": -0.8, "clip_threshold": 1.0},
     "galore_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 0.25},
+    "fira_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 1.0, "limiter_gamma": 1.01},
+    "apollo_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0},
     "centroid_steer": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
     "centroid_steer_v2": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "expert_lr_ratio": 2.0},
     "centroid_steer_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
@@ -420,6 +426,226 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
                         upd,
                         beta_wd=(1.0 - lr * wd),
                         alpha_upd=-lr * self.scale,
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
+        return loss
+
+
+class FiraExpertOptimizer(torch.optim.Optimizer):
+    """Fira (Chen et al., 2024): low-rank SVD AdamW + norm-based residual scaling & norm-growth limiter on Tier-2 experts."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        lr: float = 3e-4,
+        rank: int = 16,
+        update_proj_gap: int = 20,
+        scale: float = 1.0,
+        limiter_gamma: float = 1.01,
+        betas: tuple[float, float] = (0.9, 0.999),
+        weight_decay: float = 0.01,
+        use_bf16_sr: bool = False,
+    ) -> None:
+        expert_2d: list[nn.Parameter] = []
+        other: list[nn.Parameter] = []
+        seen: set[int] = set()
+        for name, p in model.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            if ".experts." in name and p.ndim == 2 and min(p.shape) > rank:
+                expert_2d.append(p)
+            else:
+                other.append(p)
+        groups = [
+            {"params": expert_2d, "fira": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+            {"params": other, "fira": False, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+        ]
+        super().__init__(groups, dict(lr=lr, betas=betas, weight_decay=weight_decay))
+        self.rank = int(rank)
+        self.update_proj_gap = max(1, int(update_proj_gap))
+        self.scale = float(scale)
+        self.limiter_gamma = float(limiter_gamma)
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
+
+    @torch.no_grad()
+    def step(self, closure=None):  # type: ignore[override]
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            b1, b2 = group["betas"]
+            wd = float(group["weight_decay"])
+            is_fira = bool(group.get("fira", False))
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.float()
+                state = self.state[p]
+                if "step" not in state:
+                    state["step"] = 0
+                state["step"] += 1
+                step_t = state["step"]
+                if not is_fira:
+                    if "exp_avg" not in state:
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    m, v = state["exp_avg"], state["exp_avg_sq"]
+                    m.mul_(b1).add_(grad, alpha=1.0 - b1)
+                    v.mul_(b2).addcmul_(grad, grad, value=1.0 - b2)
+                    upd_full = (m / (1.0 - b1**step_t)) / ((v / (1.0 - b2**step_t)).sqrt().add_(1e-8))
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd_full,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-lr,
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
+                else:
+                    rows, cols = grad.shape
+                    left_side = rows <= cols
+                    r = min(self.rank, rows, cols)
+                    if "proj" not in state or (step_t - 1) % self.update_proj_gap == 0:
+                        u, _, vh = torch.linalg.svd(grad, full_matrices=False)
+                        state["proj"] = (u[:, :r] if left_side else vh[:r, :].t()).to(p.dtype).contiguous()
+                    proj = state["proj"].float()
+                    g_low = (proj.t() @ grad) if left_side else (grad @ proj)
+                    if "exp_avg" not in state or state["exp_avg"].shape != g_low.shape:
+                        state["exp_avg"] = torch.zeros_like(g_low)
+                        state["exp_avg_sq"] = torch.zeros_like(g_low)
+                    m, v = state["exp_avg"], state["exp_avg_sq"]
+                    m.mul_(b1).add_(g_low, alpha=1.0 - b1)
+                    v.mul_(b2).addcmul_(g_low, g_low, value=1.0 - b2)
+                    upd_low = (m / (1.0 - b1**step_t)) / ((v / (1.0 - b2**step_t)).sqrt().add_(1e-8))
+
+                    # Fira norm-based residual scaling + norm-growth limiter
+                    g_proj_full = (proj @ g_low) if left_side else (g_low @ proj.t())
+                    g_perp = grad - g_proj_full
+                    scale_ratio = upd_low.norm() / g_low.norm().clamp_min(1e-8)
+                    upd_perp = g_perp * scale_ratio
+                    cur_norm = float(upd_perp.norm().item())
+                    prev_norm = state.get("prev_perp_norm")
+                    if prev_norm is not None and prev_norm > 1e-8 and cur_norm > self.limiter_gamma * prev_norm:
+                        upd_perp.mul_((self.limiter_gamma * prev_norm) / max(cur_norm, 1e-12))
+                        cur_norm = self.limiter_gamma * prev_norm
+                    state["prev_perp_norm"] = cur_norm
+
+                    upd_sub = (proj @ upd_low) if left_side else (upd_low @ proj.t())
+                    upd = upd_sub + upd_perp
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-(lr * self.scale),
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
+        return loss
+
+
+class ApolloExpertOptimizer(torch.optim.Optimizer):
+    """APOLLO (Zhu et al., 2025): random projection (zero SVD) + channel-wise adaptive scaling on Tier-2 experts."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        lr: float = 3e-4,
+        rank: int = 16,
+        update_proj_gap: int = 200,
+        scale: float = 1.0,
+        betas: tuple[float, float] = (0.9, 0.999),
+        weight_decay: float = 0.01,
+        use_bf16_sr: bool = False,
+    ) -> None:
+        expert_2d: list[nn.Parameter] = []
+        other: list[nn.Parameter] = []
+        seen: set[int] = set()
+        for name, p in model.named_parameters():
+            if not p.requires_grad or id(p) in seen:
+                continue
+            seen.add(id(p))
+            if ".experts." in name and p.ndim == 2 and min(p.shape) > rank:
+                expert_2d.append(p)
+            else:
+                other.append(p)
+        groups = [
+            {"params": expert_2d, "apollo": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+            {"params": other, "apollo": False, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+        ]
+        super().__init__(groups, dict(lr=lr, betas=betas, weight_decay=weight_decay))
+        self.rank = int(rank)
+        self.update_proj_gap = max(1, int(update_proj_gap))
+        self.scale = float(scale)
+        self.use_bf16_sr = bool(use_bf16_sr)
+        self._sr_counter = 0
+
+    @torch.no_grad()
+    def step(self, closure=None):  # type: ignore[override]
+        loss = closure() if closure is not None else None
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            b1, b2 = group["betas"]
+            wd = float(group["weight_decay"])
+            is_apollo = bool(group.get("apollo", False))
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.float()
+                state = self.state[p]
+                if "step" not in state:
+                    state["step"] = 0
+                state["step"] += 1
+                step_t = state["step"]
+                if not is_apollo:
+                    if "exp_avg" not in state:
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    m, v = state["exp_avg"], state["exp_avg_sq"]
+                    m.mul_(b1).add_(grad, alpha=1.0 - b1)
+                    v.mul_(b2).addcmul_(grad, grad, value=1.0 - b2)
+                    upd_full = (m / (1.0 - b1**step_t)) / ((v / (1.0 - b2**step_t)).sqrt().add_(1e-8))
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd_full,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-lr,
+                        use_bf16_sr=self.use_bf16_sr,
+                        sr_seed=self._sr_counter,
+                    )
+                else:
+                    rows, cols = grad.shape
+                    left_side = rows <= cols
+                    r = min(self.rank, rows, cols)
+                    if "proj" not in state or (step_t - 1) % self.update_proj_gap == 0:
+                        proj_shape = (rows, r) if left_side else (cols, r)
+                        state["proj"] = (
+                            torch.randn(proj_shape, device=p.device, dtype=torch.float32) / math.sqrt(float(r))
+                        ).to(p.dtype)
+                    proj = state["proj"].float()
+                    g_low = (proj.t() @ grad) if left_side else (grad @ proj)
+                    if "exp_avg" not in state or state["exp_avg"].shape != g_low.shape:
+                        state["exp_avg"] = torch.zeros_like(g_low)
+                        state["exp_avg_sq"] = torch.zeros_like(g_low)
+                    m, v = state["exp_avg"], state["exp_avg_sq"]
+                    m.mul_(b1).add_(g_low, alpha=1.0 - b1)
+                    v.mul_(b2).addcmul_(g_low, g_low, value=1.0 - b2)
+                    b_low = (m / (1.0 - b1**step_t)) / ((v / (1.0 - b2**step_t)).sqrt().add_(1e-8))
+                    if left_side:
+                        ch_scale = b_low.norm(dim=0, keepdim=True) / g_low.norm(dim=0, keepdim=True).clamp_min(1e-8)
+                    else:
+                        ch_scale = b_low.norm(dim=1, keepdim=True) / g_low.norm(dim=1, keepdim=True).clamp_min(1e-8)
+                    upd = grad * ch_scale
+                    self._sr_counter += 1
+                    _apply_weight_update_(
+                        p,
+                        upd,
+                        beta_wd=(1.0 - lr * wd),
+                        alpha_upd=-(lr * self.scale),
                         use_bf16_sr=self.use_bf16_sr,
                         sr_seed=self._sr_counter,
                     )
@@ -891,6 +1117,27 @@ def make_optimizer(
             rank=rank,
             update_proj_gap=int(hp.get("update_proj_gap", 20)),
             scale=float(hp.get("scale", 0.25)),
+            weight_decay=wd,
+            use_bf16_sr=use_bf16_sr,
+        )
+    if name == "fira_r16":
+        return FiraExpertOptimizer(
+            model,
+            lr=lr,
+            rank=rank,
+            update_proj_gap=int(hp.get("update_proj_gap", 20)),
+            scale=float(hp.get("scale", 1.0)),
+            limiter_gamma=float(hp.get("limiter_gamma", 1.01)),
+            weight_decay=wd,
+            use_bf16_sr=use_bf16_sr,
+        )
+    if name == "apollo_r16":
+        return ApolloExpertOptimizer(
+            model,
+            lr=lr,
+            rank=rank,
+            update_proj_gap=int(hp.get("update_proj_gap", 200)),
+            scale=float(hp.get("scale", 1.0)),
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
         )
