@@ -55,7 +55,7 @@ from lucid_machines.model.moe import MoE_FFN  # noqa: E402
 from lucid_machines.model.norms import RMSNorm  # noqa: E402
 from lucid_machines.model.rotary import RotaryEmbedding, apply_rotary  # noqa: E402
 from lucid_machines.model.transformer import TriuneTransformer  # noqa: E402
-from lucid_machines.optim.centroid import CentroidSteerOptimizer  # noqa: E402
+from lucid_machines.optim.centroid import CentroidSteerOptimizer, attach_centroid_hooks  # noqa: E402
 from lucid_machines.optim.muon import Muon  # noqa: E402
 from lucid_machines.recipes import build_precision_context  # noqa: E402
 
@@ -75,6 +75,8 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "centroid_steer_tail_r32": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_random_tail": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_no_muon_tail": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_pure": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "centroid_pure_random": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_random_subspace": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_nosteer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_no_muon": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
@@ -96,6 +98,8 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "centroid_steer_tail_r32": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_random_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_no_muon_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_pure": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "centroid_pure_random": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_random_subspace": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_nosteer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_no_muon": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -117,6 +121,8 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "centroid_steer_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
     "centroid_random_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
     "centroid_no_muon_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
+    "centroid_pure": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
+    "centroid_pure_random": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "centroid_steer_tail_r32": {
         "weight_decay": 0.01,
         "betas": (0.9, 0.999),
@@ -959,8 +965,39 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
             num_experts=8,
             top_k=2,
         )
+    if key in ("hf_mixtral_tiny", "hf_mixtral_200m"):
+        from transformers import MixtralConfig, MixtralForCausalLM
+
+        if key == "hf_mixtral_tiny":
+            cfg = MixtralConfig(
+                vocab_size=int(vocab_size),
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                num_local_experts=4,
+                num_experts_per_tok=2,
+                max_position_embeddings=512,
+            )
+        else:
+            cfg = MixtralConfig(
+                vocab_size=int(vocab_size),
+                hidden_size=384,
+                intermediate_size=1536,
+                num_hidden_layers=8,
+                num_attention_heads=6,
+                num_key_value_heads=2,
+                num_local_experts=8,
+                num_experts_per_tok=2,
+                max_position_embeddings=1024,
+            )
+        hf_model = MixtralForCausalLM(cfg)
+        attach_centroid_hooks(hf_model, num_dirs=4)
+        return hf_model
     raise ValueError(
-        f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', 'moe200m', 'mixtral_tiny', or 'mixtral_moe100m'"
+        f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', 'moe200m', "
+        "'mixtral_tiny', 'mixtral_moe100m', 'hf_mixtral_tiny', or 'hf_mixtral_200m'"
     )
 
 
@@ -1148,14 +1185,21 @@ def make_optimizer(
         "centroid_steer_tail_r32",
         "centroid_random_tail",
         "centroid_no_muon_tail",
+        "centroid_pure",
+        "centroid_pure_random",
         "centroid_random_subspace",
         "centroid_nosteer",
         "centroid_no_muon",
     ):
         cs_hp = DEFAULT_OPT_HYPERPARAMS.get(name, DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {}))
-        steer_mode = "random_same_mem" if name in ("centroid_random_subspace", "centroid_random_tail") else "upgraded"
+        is_pure = name in ("centroid_pure", "centroid_pure_random")
+        steer_mode = (
+            "random_same_mem"
+            if name in ("centroid_random_subspace", "centroid_random_tail", "centroid_pure_random")
+            else "upgraded"
+        )
         steer_scale = 0.0 if name == "centroid_nosteer" else 1.0
-        use_muon = name not in ("centroid_no_muon", "centroid_no_muon_tail")
+        use_muon = name not in ("centroid_no_muon", "centroid_no_muon_tail", "centroid_pure", "centroid_pure_random")
         is_v2 = name == "centroid_steer_v2"
         eff_rank = int(cs_hp.get("rank_override", rank))
         return CentroidSteerOptimizer(
@@ -1170,7 +1214,7 @@ def make_optimizer(
             use_muon=use_muon,
             muon_lr=float(lr) * float(cs_hp.get("muon_lr_ratio", 20.0)),
             use_triangular_core=True,
-            use_8bit_base=(device.type == "cuda"),
+            use_8bit_base=(device.type == "cuda" and not is_pure),
             surprise_orth_blend=(name != "centroid_nosteer"),
             adaptive_subspace_refresh=is_v2,
             energy_threshold=0.50,
@@ -1184,10 +1228,13 @@ def make_optimizer(
     raise ValueError(f"Unknown optimizer {opt_name!r}")
 
 
-def _triune_loss(model: TriuneTransformer, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+def _triune_loss(model: nn.Module, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = model(x)
-    logits = out[0] if isinstance(out, (tuple, list)) else out
-    if logits.ndim == 3 and hasattr(model, "final_head"):
+    if hasattr(out, "logits"):
+        logits = out.logits
+    else:
+        logits = out[0] if isinstance(out, (tuple, list)) else out
+    if logits.ndim == 3 and (hasattr(model, "final_head") or hasattr(model, "lm_head")):
         return F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), y.reshape(-1))
     return chunked_cross_entropy_from_hidden(logits, model.final_head, y, chunk_size=512, force_chunked=True)
 
@@ -1605,7 +1652,7 @@ def main() -> dict[str, Any]:
     parser.add_argument(
         "--scale",
         type=str,
-        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m"],
+        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m", "hf_mixtral_tiny", "hf_mixtral_200m"],
         default="moe75m",
     )
     parser.add_argument(

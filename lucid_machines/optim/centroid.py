@@ -354,7 +354,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             num_expert_groups = 0
             counting_seen = set()
             for name, module in model.named_modules():
-                if isinstance(module, MoE_FFN):
+                if isinstance(module, MoE_FFN) or getattr(module, "_centroid_hook_attached", False):
                     for expert_idx, expert in enumerate(module.experts):
                         for subname, submod in expert.named_modules():
                             if hasattr(submod, "weight") and isinstance(submod.weight, torch.nn.Parameter):
@@ -367,7 +367,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
             # 1. Populate MoE routed experts (with Centroid Steering)
             for name, module in model.named_modules():
-                if isinstance(module, MoE_FFN):
+                if isinstance(module, MoE_FFN) or getattr(module, "_centroid_hook_attached", False):
                     for expert_idx, expert in enumerate(module.experts):
                         expert_params = []
                         for subname, submod in expert.named_modules():
@@ -377,9 +377,9 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     seen_param_ids.add(id(p))
                                     expert_params.append((subname, p))
                         for pos_idx, (subname, p) in enumerate(expert_params):
-                            if "down_proj" in subname:
+                            if "down_proj" in subname or subname == "w2":
                                 steer_role = "hidden"
-                            elif "gate_proj" in subname or "up_proj" in subname:
+                            elif "gate_proj" in subname or "up_proj" in subname or subname in ("w1", "w3"):
                                 steer_role = "input"
                             elif (
                                 hasattr(module, "dim")
@@ -407,7 +407,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
 
             # 2. Populate remaining 2D parameters
             for name, param in model.named_parameters():
-                if param.requires_grad and param.dim() >= 2 and id(param) not in seen_param_ids:
+                if param.requires_grad and param.dim() == 2 and id(param) not in seen_param_ids:
                     seen_param_ids.add(id(param))
                     if self.use_muon and id(param) not in router_param_ids and id(param) not in embedding_param_ids:
                         # Hidden 2D linear weight (Attention GLA, Shared Expert, Exit Heads) -> Muon
@@ -2770,3 +2770,101 @@ def profile_rank_sensitivity(
         "overall_compression_ratio": round(total_uncompressed_bytes / max(1, total_low_rank_bytes), 2),
         "layers": layer_profiles,
     }
+
+
+def attach_centroid_hooks(
+    model: torch.nn.Module,
+    *,
+    num_dirs: int = 4,
+    ema_decay: float = 0.9,
+) -> list[Any]:
+    """Attach lightweight forward pre-hooks to any stock PyTorch / Hugging Face MoE model
+    (e.g. MixtralForCausalLM, OlmoeForCausalLM, Qwen2MoeForCausalLM) so ``CentroidSteerOptimizer``
+    can read routed expert activation centroids with zero custom model code.
+    """
+    k_c = max(1, int(num_dirs))
+    decay = float(ema_decay)
+    handles: list[Any] = []
+
+    for module in model.modules():
+        if isinstance(module, MoE_FFN):
+            continue
+        experts = getattr(module, "experts", None)
+        if not isinstance(experts, torch.nn.ModuleList) or len(experts) == 0:
+            continue
+        if getattr(module, "_centroid_hook_attached", False):
+            continue
+
+        num_experts = len(experts)
+        subspaces: dict[str, dict[int, torch.Tensor]] = {"input": {}, "hidden": {}}
+
+        def _make_pre_hook(role: str, e_idx: int, store: dict[str, dict[int, torch.Tensor]]):
+            @torch.no_grad()
+            def _hook(_mod: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
+                if not _mod.training or not inputs or not isinstance(inputs[0], torch.Tensor):
+                    return
+                x = inputs[0]
+                if x.numel() == 0:
+                    return
+                x2d = x.detach().reshape(-1, x.shape[-1]).float()
+                if x2d.size(0) == 0:
+                    return
+                d_in = int(x2d.size(-1))
+                k_eff = min(k_c, d_in)
+                prev = store[role].get(e_idx)
+                if prev is None or prev.shape != (d_in, k_eff) or prev.device != x2d.device:
+                    gen = torch.Generator(device="cpu").manual_seed(1337 + e_idx * 31 + d_in)
+                    q0, _ = torch.linalg.qr(torch.randn(d_in, k_eff, generator=gen, dtype=torch.float32), mode="reduced")
+                    prev = q0.to(device=x2d.device)
+                # 1-step online Block-Oja subspace update: Y = X^T (X Q) / N
+                proj = x2d @ prev  # [N, k_eff]
+                cov_q = (x2d.t() @ proj) / float(max(1, x2d.size(0)))
+                cand = decay * prev + (1.0 - decay) * cov_q
+                q_new, _ = torch.linalg.qr(cand, mode="reduced")
+                dots = (prev * q_new).sum(dim=0, keepdim=True)
+                q_new = q_new * torch.where(dots < 0.0, -1.0, 1.0)
+                store[role][e_idx] = q_new
+
+            return _hook
+
+        for e_idx, expert in enumerate(experts):
+            input_hooked = False
+            hidden_hooked = False
+            for subname, submod in expert.named_modules():
+                if not isinstance(submod, torch.nn.Linear):
+                    continue
+                if not input_hooked and (subname in ("w1", "gate_proj", "up_proj") or "gate_proj" in subname):
+                    handles.append(submod.register_forward_pre_hook(_make_pre_hook("input", e_idx, subspaces)))
+                    input_hooked = True
+                elif not hidden_hooked and (subname in ("w2", "down_proj") or "down_proj" in subname):
+                    handles.append(submod.register_forward_pre_hook(_make_pre_hook("hidden", e_idx, subspaces)))
+                    hidden_hooked = True
+
+        def _make_getter(n_exp: int, store: dict[str, dict[int, torch.Tensor]]):
+            def _get_batch_steering_subspaces(
+                steer_role: str = "input",
+                num_dirs: int = 4,
+                device: torch.device | None = None,
+                dtype: torch.dtype = torch.float32,
+            ) -> tuple[torch.Tensor, list[bool]] | None:
+                role_map = store.get(steer_role, {})
+                if not role_map:
+                    return None
+                sample = next(iter(role_map.values()))
+                d_in = int(sample.size(0))
+                k_req = min(int(num_dirs), int(sample.size(1)))
+                dev = device if device is not None else sample.device
+                out = torch.zeros(n_exp, d_in, k_req, device=dev, dtype=dtype)
+                valid = [False] * n_exp
+                for e_i, mat in role_map.items():
+                    if 0 <= e_i < n_exp:
+                        out[e_i].copy_(mat[:, :k_req].to(device=dev, dtype=dtype))
+                        valid[e_i] = True
+                return out, valid
+
+            return _get_batch_steering_subspaces
+
+        module._centroid_hook_attached = True  # type: ignore[attr-defined]
+        module.get_batch_steering_subspaces = _make_getter(num_experts, subspaces)  # type: ignore[attr-defined]
+
+    return handles
