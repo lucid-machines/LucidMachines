@@ -65,17 +65,20 @@ class _SimpleLoRALinear(nn.Module):
         return self.base(x) + (x @ self.lora_a.t() @ self.lora_b.t()) * self.scale
 
 
-def _apply_lora_to_model(model: nn.Module, rank: int = 16) -> int:
+def _apply_lora_to_model(model: nn.Module, rank: int = 16) -> tuple[int, int]:
     for p in model.parameters():
         p.requires_grad_(False)
     replaced = 0
+    expert_replaced = 0
     targets = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
-    for mod in list(model.modules()):
+    for mod_name, mod in list(model.named_modules()):
         for child_name, child in list(mod.named_children()):
             if isinstance(child, nn.Linear) and child_name in targets:
                 setattr(mod, child_name, _SimpleLoRALinear(child, rank=rank))
                 replaced += 1
-    return replaced
+                if ".experts." in f"{mod_name}.{child_name}":
+                    expert_replaced += 1
+    return replaced, expert_replaced
 
 
 def _extract_gsm8k_num(text: str) -> str:
@@ -88,20 +91,34 @@ def _extract_gsm8k_num(text: str) -> str:
 
 def _load_model_and_tokenizer(args: argparse.Namespace, device: torch.device) -> tuple[nn.Module, Any]:
     if args.tiny_smoke:
-        from transformers import MixtralConfig, MixtralForCausalLM
+        from benchmark_optimizer_lr_sweep import VanillaMixtralMoE
 
-        cfg = MixtralConfig(
+        class _CausalWrapper(nn.Module):
+            def __init__(self, inner: nn.Module) -> None:
+                super().__init__()
+                self.inner = inner
+
+            def forward(self, input_ids: torch.Tensor, labels: torch.Tensor | None = None):
+                logits = self.inner(input_ids)
+                loss = None
+                if labels is not None:
+                    loss = torch.nn.functional.cross_entropy(
+                        logits[:, :-1, :].float().reshape(-1, logits.size(-1)),
+                        labels[:, 1:].reshape(-1),
+                        ignore_index=-100,
+                    )
+                return type("_Out", (), {"logits": logits, "loss": loss})()
+
+        inner = VanillaMixtralMoE(
             vocab_size=256,
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-            num_local_experts=4,
-            num_experts_per_tok=2,
-            max_position_embeddings=256,
+            hidden_dim=64,
+            num_layers=2,
+            num_heads=2,
+            head_dim=32,
+            num_experts=4,
+            top_k=2,
         )
-        return MixtralForCausalLM(cfg).to(device=device), None
+        return _CausalWrapper(inner).to(device=device), None
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -241,25 +258,37 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(device)
 
+        model: nn.Module | None = None
+        opt: Any = None
         try:
             torch.manual_seed(args.seed)
             model, _ = _load_model_and_tokenizer(args, device)
             lr = float(args.lr)
 
             if method == "adamw":
-                opt: Any = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+                opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
             elif method == "adamw_8bit":
                 cls = _get_bnb_adamw8bit()
                 if cls is None or device.type != "cuda":
                     report["results"][method] = {"status": "skipped_no_bnb"}
-                    del model
                     continue
                 opt = cls(model.parameters(), lr=lr, weight_decay=0.01)
             elif method == "lora_r16":
-                _apply_lora_to_model(model, rank=args.rank)
+                total_lora, expert_lora = _apply_lora_to_model(model, rank=args.rank)
+                if expert_lora == 0:
+                    raise RuntimeError(
+                        f"lora_r16 wrapped {total_lora} layers but 0 MoE expert nn.Linear layers! "
+                        "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE LoRA comparison."
+                    )
                 opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr * 2.0, weight_decay=0.01)
             elif method == "apollo_r16":
                 opt = ApolloExpertOptimizer(model, lr=lr, rank=args.rank, update_proj_gap=200, weight_decay=0.01)
+                apollo_exp = sum(len(g["params"]) for g in opt.param_groups if g.get("apollo"))
+                if apollo_exp == 0:
+                    raise RuntimeError(
+                        "apollo_r16 found 0 2D MoE expert parameters! "
+                        "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE comparison."
+                    )
             elif method == "aksa":
                 opt = Aksa(
                     model,
@@ -270,6 +299,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     use_muon=False,
                     use_8bit_base=(device.type == "cuda"),
                     auto_attach_hooks=True,
+                    require_experts=True,
                 )
             else:
                 raise ValueError(f"Unknown method: {method!r}")
@@ -311,10 +341,17 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 f"vram={peak_vram_mb:.0f}MB tok/s={tok_s:.0f} gsm8k={gsm_acc}",
                 flush=True,
             )
-            del opt, model
         except torch.cuda.OutOfMemoryError as exc:
             report["results"][method] = {"status": "oom", "error": str(exc)[:200]}
             print(f"[OLMoE-7B {method:12s}] OOM on single GPU (expected for full-rank FP32 AdamW)", flush=True)
+        finally:
+            if opt is not None:
+                del opt
+            if model is not None:
+                del model
+            gc.collect()
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
         atomic_json(args.output_json, report)
 
     print(f"Saved OLMoE-7B benchmark -> {args.output_json}", flush=True)

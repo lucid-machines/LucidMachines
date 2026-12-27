@@ -2896,12 +2896,15 @@ class Aksa(CentroidSteerOptimizer):
         use_muon: bool = False,
         use_8bit_base: bool = False,
         auto_attach_hooks: bool = True,
+        require_experts: bool = False,
         **kwargs: Any,
     ) -> None:
         if auto_attach_hooks and isinstance(model, torch.nn.Module):
             self._hook_handles = attach_centroid_hooks(model, num_dirs=num_steer_dirs)
         else:
             self._hook_handles = []
+        kwargs.setdefault("expert_betas", betas)
+        kwargs.setdefault("expert_wd", weight_decay)
         kwargs.setdefault("use_triangular_core", True)
         kwargs.setdefault("transport_drift_clip", 1.0)
         kwargs.setdefault("surprise_orth_blend", True)
@@ -2917,3 +2920,11 @@ class Aksa(CentroidSteerOptimizer):
             use_8bit_base=use_8bit_base,
             **kwargs,
         )
+        if require_experts:
+            steered = [g for g in self.layer_groups if g.get("module") is not None]
+            if not steered:
+                raise RuntimeError(
+                    "Aksa(require_experts=True) found 0 steered MoE expert parameters. "
+                    "If using Hugging Face transformers>=5.0 (fused 3D expert tensors), "
+                    "use transformers<5.0 (nn.ModuleList experts) or a 2D-expert MoE block."
+                )

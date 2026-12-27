@@ -145,7 +145,16 @@ def _eval_model(
 def _build_opt(opt_name: str, model: nn.Module, lr: float, rank: int, device: torch.device) -> Any:
     key = opt_name.strip().lower()
     if key == "aksa":
-        return Aksa(model, lr=lr, rank=rank, num_steer_dirs=4, tail_scale=0.5, use_muon=False, use_8bit_base=False)
+        return Aksa(
+            model,
+            lr=lr,
+            rank=rank,
+            num_steer_dirs=4,
+            tail_scale=0.5,
+            use_muon=False,
+            use_8bit_base=False,
+            require_experts=True,
+        )
     if key == "aksa_3t":
         return Aksa(
             model,
@@ -156,22 +165,9 @@ def _build_opt(opt_name: str, model: nn.Module, lr: float, rank: int, device: to
             use_muon=True,
             muon_lr=lr * 20.0,
             use_8bit_base=(device.type == "cuda"),
+            require_experts=True,
         )
     return make_optimizer(key, model, lr=lr, rank=rank, weight_precision="fp32_master", device=device)
-
-
-def _sample_batch(
-    sampler: _DomainBalancedShardSampler | None,
-    batch_size: int,
-    seq_len: int,
-    vocab_size: int,
-    rng: random.Random,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if sampler is not None:
-        return sampler.sample_batch(batch_size, seq_len)
-    gen = torch.Generator().manual_seed(rng.randint(0, 2**31 - 1))
-    toks = torch.randint(0, vocab_size, (batch_size, seq_len + 1), generator=gen, dtype=torch.long)
-    return toks[:, :-1], toks[:, 1:]
 
 
 def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
@@ -190,23 +186,20 @@ def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
     tok = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
     vocab_size = int(tok.get_vocab_size()) if (tok is not None and hasattr(tok, "get_vocab_size")) else 32000
 
-    sampler: _DomainBalancedShardSampler | None = None
-    if not args.allow_synthetic_fallback:
-        entries: list[tuple[Path, float]] = []
-        for item in args.shard_dirs.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            path_s, weight_s = item.rsplit(":", 1)
-            entries.append((Path(path_s), float(weight_s)))
-        sampler = _DomainBalancedShardSampler(entries, seed=args.seed)
-
-    # Fixed held-out validation batches shared across every optimizer
-    val_rng = random.Random(args.seed + 99991)
-    val_batches = [
-        _sample_batch(sampler, args.batch_size, args.seq_len, vocab_size, val_rng)
-        for _ in range(args.val_batches)
-    ]
+    val_sampler = _DomainBalancedShardSampler(
+        args.shard_dirs,
+        seq_len=args.seq_len,
+        vocab_size=vocab_size,
+        seed=args.seed,
+        allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
+    )
+    # Fixed held-out tail-window validation batches shared across every optimizer
+    val_batches = val_sampler.sample_val_batches(
+        args.val_batches,
+        args.batch_size,
+        torch.device("cpu"),
+        seed=args.seed + 99991,
+    )
 
     tokens_per_step = int(args.batch_size) * int(args.seq_len)
     total_steps = max(1, int(math.ceil(float(args.target_tokens) / float(tokens_per_step))))
@@ -245,15 +238,12 @@ def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
         peak_lr = float(TABLE1_WINNING_LRS.get(opt_name, 1e-3))
         torch.manual_seed(args.seed)
         random.seed(args.seed)
-        train_rng = random.Random(args.seed + 17)
-        train_sampler = (
-            _DomainBalancedShardSampler(sampler.domain_weights if hasattr(sampler, "domain_weights") else [
-                (Path(item.strip().rsplit(":", 1)[0]), float(item.strip().rsplit(":", 1)[1]))
-                for item in args.shard_dirs.split(",")
-                if item.strip()
-            ], seed=args.seed + 17)
-            if sampler is not None
-            else None
+        train_sampler = _DomainBalancedShardSampler(
+            args.shard_dirs,
+            seq_len=args.seq_len,
+            vocab_size=vocab_size,
+            seed=args.seed + 17,
+            allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         )
 
         model = build_moe_workload(scale=args.scale, vocab_size=vocab_size).to(device=device, dtype=torch.float32)
@@ -275,9 +265,7 @@ def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
         for step_idx in range(1, total_steps + 1):
             cur_lr = _cosine_lr(step_idx, total_steps, peak_lr, warmup_frac=0.05, min_ratio=0.10)
             _apply_lr(opt, cur_lr)
-            xb, yb = _sample_batch(train_sampler, args.batch_size, args.seq_len, vocab_size, train_rng)
-            xb = xb.to(device, non_blocking=True)
-            yb = yb.to(device, non_blocking=True)
+            xb, yb = train_sampler.sample_batch(args.batch_size, device)
 
             opt.zero_grad(set_to_none=True)
             with amp_ctx():
