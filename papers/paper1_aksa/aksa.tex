@@ -151,6 +151,28 @@ Figure~\ref{fig:sensitivity} evaluates standalone Aksa (\texttt{expert\_wd=0.01}
     \label{fig:sensitivity}
 \end{figure}
 
+\subsection{Generalization Control: Matched Dense Llama Transformer}
+To test whether Aksa transfers beyond Sparse MoEs---and to quantify how much of its activation-guided advantage stems specifically from MoE routing sparsity---we evaluate standalone Aksa (\texttt{wd=0.01}, \texttt{betas=(0.9, 0.999)}, zero Muon, zero 8-bit) on an active-FLOP-matched 71.8M Dense Llama-style Transformer (8 layers, $d=384$, 6 heads, $d_{\text{ff}}=4608$ dense SwiGLU FFN comprising $59.2\%$ of total parameters) across 3 seeds ($42, 1337, 2026$) with the same 5-point LR grid (\texttt{benchmarks/paper1\_dense\_llama\_control\_3seed.json}).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Dense Transformer Control} ($71.8\text{M}$ active-FLOP-matched Llama-style Dense SwiGLU Transformer, $59.2\%$ FFN parameters, 3 seeds $\times$ 6.14M tokens, \texttt{wd=0.01}). Standalone \textbf{Aksa} outperforms full FP32 AdamW, APOLLO, and Aksa-Random even without MoE routing, while its activation-guided gain over random subspaces is $43\%$ larger on Sparse MoE.}
+\label{tab:dense}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{FFN B/p} & \textbf{Tot.\ B/p} \\
+\midrule
+AdamW (FP32) & $2\times 10^{-3}$ & $4.6629 \pm 0.0102$ & $8.000$ & $8.000$ \\
+Aksa-Random (control) & $2\times 10^{-3}$ & $4.6239 \pm 0.0133$ & $0.340$ & $2.942$ \\
+APOLLO ($r=16$) & $2\times 10^{-3}$ & $4.6141 \pm 0.0185$ & $0.347$ & $3.472$ \\
+\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{4.5822 \pm 0.0153}$ & $\mathbf{0.340}$ & $\mathbf{2.942}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent Table~\ref{tab:dense} establishes two complementary findings: (i) standalone Aksa generalizes cleanly to standard Dense Transformers, beating full FP32 AdamW by $-0.0807\text{ nats}$ ($>5\sigma$) at $23.5\times$ smaller FFN optimizer state and outperforming APOLLO ($-0.0319\text{ nats}$) at lower memory; and (ii) Aksa's activation-guided margin over \texttt{Aksa-Random} grows by $43\%$ from Dense FFNs ($-0.0417\text{ nats}$) to Sparse MoEs ($-0.0596\text{ nats}$), directly confirming that routed MoE experts occupy tighter, lower-dimensional activation manifolds.
+
 \subsection{Table 2: Chinchilla-Scale 500M-Token Scaling \& Router Geometry (Pending A100 Run)}
 \emph{Scheduled on A100 via \texttt{scripts/benchmark\_aksa\_chinchilla.py} comparing AdamW, Muon+8-bit AdamW, APOLLO, and Aksa on single-epoch 500M tokens with router entropy and load-balance telemetry.}
 
