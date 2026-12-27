@@ -2868,3 +2868,52 @@ def attach_centroid_hooks(
         module.get_batch_steering_subspaces = _make_getter(num_experts, subspaces)  # type: ignore[attr-defined]
 
     return handles
+
+
+class Aksa(CentroidSteerOptimizer):
+    """Aksa: Activation-Guided Sub-Byte Optimizer for Sparse Mixture-of-Experts.
+
+    Drop-in 1-line replacement for ``torch.optim.AdamW`` on both Lucid Machines and
+    stock Hugging Face MoEs (Mixtral, OLMoE, Qwen-MoE, DeepSeek-MoE)::
+
+        from lucid_machines.optim import Aksa
+        opt = Aksa(model, lr=2e-3)
+
+    Defaults to the standalone zero-crutch configuration (``use_muon=False``,
+    ``use_8bit_base=False``, ``rank=16``, ``num_steer_dirs=4``, ``tail_scale=0.5``)
+    and automatically attaches lightweight forward pre-hooks on stock HF MoE blocks.
+    """
+
+    def __init__(
+        self,
+        model=None,
+        lr: float = 2e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        weight_decay: float = 0.01,
+        rank: int = 16,
+        num_steer_dirs: int = 4,
+        tail_scale: float = 0.5,
+        use_muon: bool = False,
+        use_8bit_base: bool = False,
+        auto_attach_hooks: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        if auto_attach_hooks and isinstance(model, torch.nn.Module):
+            self._hook_handles = attach_centroid_hooks(model, num_dirs=num_steer_dirs)
+        else:
+            self._hook_handles = []
+        kwargs.setdefault("use_triangular_core", True)
+        kwargs.setdefault("transport_drift_clip", 1.0)
+        kwargs.setdefault("surprise_orth_blend", True)
+        super().__init__(
+            model=model,
+            lr=lr,
+            betas=betas,
+            weight_decay=weight_decay,
+            rank=rank,
+            num_steer_dirs=num_steer_dirs,
+            tail_scale=tail_scale,
+            use_muon=use_muon,
+            use_8bit_base=use_8bit_base,
+            **kwargs,
+        )
