@@ -1,33 +1,61 @@
 #!/usr/bin/env python3
-"""Generate publication-grade vector figures for the Aksa ICML/NeurIPS paper."""
+"""Generate publication-grade vector figures for the Aksa ICML/NeurIPS paper directly from benchmark JSON."""
 
 from __future__ import annotations
 
+import argparse
+import json
 from pathlib import Path
+from typing import Any
 
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
 
-OUT_DIR = Path(__file__).resolve().parents[1] / "papers" / "paper1_aksa"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = REPO_ROOT / "papers" / "paper1_aksa"
 
-# Exact measured Table 1 results (VanillaMixtralMoE 199.5M, 85.3% routed experts,
-# 6.14M tokens x 3 seeds, A100-SXM4-40GB, paper1_vanilla_mixtral_neurips_3seed.json)
-TABLE1_POINTS = [
-    {"name": "Aksa + Muon/8-bit", "exp_bp": 0.3298, "tot_bp": 0.6274, "val": 5.4045, "std": 0.0107, "tok_s": 17598.5, "color": "#0F766E", "marker": "*", "size": 260, "dx": 0.04, "dy": -0.012},
-    {"name": "Aksa (Pure)", "exp_bp": 0.3446, "tot_bp": 1.2807, "val": 5.4572, "std": 0.0140, "tok_s": 18881.5, "color": "#2563EB", "marker": "D", "size": 120, "dx": 0.04, "dy": -0.018},
-    {"name": "Aksa-Random", "exp_bp": 0.3446, "tot_bp": 1.2807, "val": 5.5002, "std": 0.0067, "tok_s": 19109.8, "color": "#64748B", "marker": "s", "size": 75, "dx": 0.04, "dy": -0.005},
-    {"name": "APOLLO (r=16)", "exp_bp": 0.3755, "tot_bp": 1.4961, "val": 5.5092, "std": 0.0267, "tok_s": 16698.1, "color": "#D97706", "marker": "^", "size": 85, "dx": 0.05, "dy": 0.006},
-    {"name": "Fira (r=16)", "exp_bp": 0.3755, "tot_bp": 1.4961, "val": 5.5647, "std": 0.0340, "tok_s": 8742.4, "color": "#DC2626", "marker": "v", "size": 85, "dx": 0.05, "dy": 0.004},
-    {"name": "GaLore (r=16)", "exp_bp": 0.3755, "tot_bp": 1.4961, "val": 5.8104, "std": 0.0184, "tok_s": 9889.7, "color": "#9333EA", "marker": "P", "size": 85, "dx": 0.05, "dy": -0.006},
-    {"name": "Muon + 8-bit AdamW", "exp_bp": 2.0425, "tot_bp": 2.0883, "val": 5.5132, "std": 0.0210, "tok_s": 20191.8, "color": "#475569", "marker": "o", "size": 80, "dx": 0.18, "dy": 0.006},
-    {"name": "AdamW (FP32)", "exp_bp": 8.0000, "tot_bp": 8.0000, "val": 5.4936, "std": 0.0176, "tok_s": 23772.7, "color": "#111827", "marker": "o", "size": 85, "dx": -3.1, "dy": -0.024},
-]
+STYLE_MAP: dict[str, dict[str, Any]] = {
+    "centroid_steer_tail": {"name": "Aksa + Muon/8-bit", "color": "#0F766E", "marker": "*", "size": 260, "dx": 0.04, "dy": -0.012},
+    "centroid_pure": {"name": "Aksa (Pure)", "color": "#2563EB", "marker": "D", "size": 120, "dx": 0.04, "dy": -0.018},
+    "centroid_pure_random": {"name": "Aksa-Random", "color": "#64748B", "marker": "s", "size": 75, "dx": 0.04, "dy": -0.005},
+    "apollo_r16": {"name": "APOLLO (r=16)", "color": "#D97706", "marker": "^", "size": 85, "dx": 0.05, "dy": 0.006},
+    "fira_r16": {"name": "Fira (r=16)", "color": "#DC2626", "marker": "v", "size": 85, "dx": 0.05, "dy": 0.004},
+    "galore_r16": {"name": "GaLore (r=16)", "color": "#9333EA", "marker": "P", "size": 85, "dx": 0.05, "dy": -0.006},
+    "muon_adamw_8bit": {"name": "Muon + 8-bit AdamW", "color": "#475569", "marker": "o", "size": 80, "dx": 0.18, "dy": 0.006},
+    "adamw": {"name": "AdamW (FP32)", "color": "#111827", "marker": "o", "size": 85, "dx": -3.1, "dy": -0.024},
+}
 
 
-def plot_fig1_pareto() -> None:
+def load_points_from_json(base_json: Path, override_json: Path | None = None) -> list[dict[str, Any]]:
+    data = json.loads(base_json.read_text(encoding="utf-8"))
+    ms = dict(data.get("multi_seed", {}))
+    if override_json is not None and override_json.is_file():
+        ov = json.loads(override_json.read_text(encoding="utf-8"))
+        ms.update(ov.get("multi_seed", {}))
+    points: list[dict[str, Any]] = []
+    for key, style in STYLE_MAP.items():
+        if key not in ms:
+            continue
+        row = ms[key]
+        mem = row.get("memory", {})
+        points.append(
+            {
+                **style,
+                "exp_bp": float(mem.get("expert_bytes_per_param", 0.0)),
+                "tot_bp": float(mem.get("total_bytes_per_param", 0.0)),
+                "val": float(row["val_loss_mean"]),
+                "std": float(row["val_loss_std"]),
+                "tok_s": float(row["tok_per_s_mean"]),
+            }
+        )
+    if not points:
+        raise ValueError(f"No recognized multi_seed entries found in {base_json}")
+    return points
+
+
+def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update(
         {
@@ -44,7 +72,7 @@ def plot_fig1_pareto() -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.1), dpi=240)
 
     # Panel A: Val Loss vs Expert Optimizer State (log x-axis)
-    for pt in TABLE1_POINTS:
+    for pt in points:
         ax1.errorbar(
             pt["exp_bp"],
             pt["val"],
@@ -93,7 +121,7 @@ def plot_fig1_pareto() -> None:
     )
 
     # Panel B: Val Loss vs A100 Throughput (tok/s)
-    for pt in TABLE1_POINTS:
+    for pt in points:
         ax2.errorbar(
             pt["tok_s"] / 1000.0,
             pt["val"],
@@ -145,8 +173,21 @@ def plot_fig1_pareto() -> None:
     fig.savefig(OUT_DIR / "fig1_pareto.pdf", bbox_inches="tight")
     fig.savefig(OUT_DIR / "fig1_pareto.png", bbox_inches="tight", dpi=240)
     plt.close(fig)
-    print(f"Saved {OUT_DIR / 'fig1_pareto.pdf'} and fig1_pareto.png (n={len(np.arange(len(TABLE1_POINTS)))})")
+    print(f"Saved {OUT_DIR / 'fig1_pareto.pdf'} and fig1_pareto.png ({len(points)} optimizers)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate Aksa paper figures from benchmark JSON.")
+    parser.add_argument(
+        "--table1_json",
+        type=Path,
+        default=REPO_ROOT / "benchmarks" / "paper1_vanilla_mixtral_neurips_3seed.json",
+    )
+    parser.add_argument("--aksa_override_json", type=Path, default=None)
+    args = parser.parse_args()
+    pts = load_points_from_json(args.table1_json, args.aksa_override_json)
+    plot_fig1_pareto(pts)
 
 
 if __name__ == "__main__":
-    plot_fig1_pareto()
+    main()

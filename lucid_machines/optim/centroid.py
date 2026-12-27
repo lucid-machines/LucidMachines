@@ -2920,11 +2920,14 @@ class Aksa(CentroidSteerOptimizer):
             use_8bit_base=use_8bit_base,
             **kwargs,
         )
-        if require_experts:
+        if require_experts or (
+            isinstance(model, torch.nn.Module)
+            and any(".experts." in n or n.endswith(".experts") for n, _ in model.named_parameters())
+        ):
             steered = [g for g in self.layer_groups if g.get("module") is not None]
             if not steered:
                 raise RuntimeError(
-                    "Aksa(require_experts=True) found 0 steered MoE expert parameters. "
+                    "Aksa found 0 steered MoE expert parameters on a model containing `.experts.` weights. "
                     "If using Hugging Face transformers>=5.0 (fused 3D expert tensors), "
                     "use transformers<5.0 (nn.ModuleList experts) or a 2D-expert MoE block."
                 )
