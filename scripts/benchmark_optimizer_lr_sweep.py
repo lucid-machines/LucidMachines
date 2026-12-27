@@ -965,6 +965,17 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
             num_experts=8,
             top_k=2,
         )
+    if key == "dense_llama100m":
+        dense_model = VanillaDenseTransformer(
+            vocab_size=int(vocab_size),
+            hidden_dim=384,
+            num_layers=8,
+            num_heads=6,
+            head_dim=64,
+            ffn_hidden_dim=4608,
+        )
+        attach_centroid_hooks(dense_model, num_dirs=4)
+        return dense_model
     if key in ("hf_mixtral_tiny", "hf_mixtral_200m"):
         from transformers import MixtralConfig, MixtralForCausalLM
 
@@ -997,7 +1008,7 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
         return hf_model
     raise ValueError(
         f"Unsupported scale {scale!r}; expected 'tiny', 'moe75m', 'moe200m', "
-        "'mixtral_tiny', 'mixtral_moe100m', 'hf_mixtral_tiny', or 'hf_mixtral_200m'"
+        "'mixtral_tiny', 'mixtral_moe100m', 'dense_llama100m', 'hf_mixtral_tiny', or 'hf_mixtral_200m'"
     )
 
 
@@ -1069,6 +1080,78 @@ class VanillaMixtralMoE(nn.Module):
         self.layers = nn.ModuleList(
             [
                 VanillaMixtralBlock(hidden_dim, num_heads, head_dim, num_experts, top_k=top_k)
+                for _ in range(num_layers)
+            ]
+        )
+        self.final_norm = RMSNorm(hidden_dim)
+        self.final_head = nn.Linear(hidden_dim, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        h = self.token_embed(input_ids)
+        for layer in self.layers:
+            h = layer(h)
+        return self.final_head(self.final_norm(h))
+
+
+class _DenseSwiGLULayer(nn.Module):
+    """Standard Llama-style dense SwiGLU FFN (100% of tokens pass through)."""
+
+    def __init__(self, hidden_dim: int, ffn_hidden_dim: int) -> None:
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden_dim, ffn_hidden_dim, bias=False)
+        self.up_proj = nn.Linear(hidden_dim, ffn_hidden_dim, bias=False)
+        self.down_proj = nn.Linear(ffn_hidden_dim, hidden_dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class VanillaDenseFFN(nn.Module):
+    """Dense SwiGLU wrapper exposing `experts = ModuleList([ffn])` for uniform optimizer partition."""
+
+    def __init__(self, hidden_dim: int, ffn_hidden_dim: int) -> None:
+        super().__init__()
+        self.experts = nn.ModuleList([_DenseSwiGLULayer(hidden_dim, ffn_hidden_dim)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.experts[0](x)
+
+
+class VanillaDenseBlock(nn.Module):
+    """Standard Llama-style Dense Transformer block matched to VanillaMixtralBlock active FLOPs."""
+
+    def __init__(self, hidden_dim: int, num_heads: int, head_dim: int, ffn_hidden_dim: int) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(hidden_dim)
+        self.attn = VanillaCausalAttention(hidden_dim, num_heads, head_dim)
+        self.norm2 = RMSNorm(hidden_dim)
+        self.ffn = VanillaDenseFFN(hidden_dim, ffn_hidden_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x))
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class VanillaDenseTransformer(nn.Module):
+    """Matched Dense Llama-style Transformer control for Dense-vs-MoE ablation in Paper 1."""
+
+    def __init__(
+        self,
+        vocab_size: int,
+        hidden_dim: int = 384,
+        num_layers: int = 8,
+        num_heads: int = 6,
+        head_dim: int = 64,
+        ffn_hidden_dim: int = 4608,
+    ) -> None:
+        super().__init__()
+        self.vocab_size = int(vocab_size)
+        self.hidden_dim = int(hidden_dim)
+        self.token_embed = nn.Embedding(vocab_size, hidden_dim)
+        self.layers = nn.ModuleList(
+            [
+                VanillaDenseBlock(hidden_dim, num_heads, head_dim, ffn_hidden_dim)
                 for _ in range(num_layers)
             ]
         )
@@ -1656,7 +1739,7 @@ def main() -> dict[str, Any]:
     parser.add_argument(
         "--scale",
         type=str,
-        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m", "hf_mixtral_tiny", "hf_mixtral_200m"],
+        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m", "dense_llama100m", "hf_mixtral_tiny", "hf_mixtral_200m"],
         default="moe75m",
     )
     parser.add_argument(
