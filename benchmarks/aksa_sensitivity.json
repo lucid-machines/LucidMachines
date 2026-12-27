@@ -1,0 +1,119 @@
+{
+  "model": {
+    "arch": "VanillaMixtralMoE",
+    "hidden_dim": 256,
+    "num_layers": 6,
+    "num_heads": 4,
+    "num_experts": 8,
+    "top_k": 2
+  },
+  "steps": 500,
+  "tokens": 1024000,
+  "lr": 0.002,
+  "seed": 42,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "rank_sweep": [
+    {
+      "rank": 8,
+      "tail_scale": 0.5,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.37197,
+      "elapsed_s": 95.83,
+      "tok_per_s": 10685.8,
+      "peak_vram_mb": 1716.8,
+      "exp_B_per_p": 0.3374,
+      "tot_B_per_p": 2.0113
+    },
+    {
+      "rank": 16,
+      "tail_scale": 0.5,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.36823,
+      "elapsed_s": 106.13,
+      "tok_per_s": 9648.9,
+      "peak_vram_mb": 1724.8,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "rank": 32,
+      "tail_scale": 0.5,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.3753,
+      "elapsed_s": 98.18,
+      "tok_per_s": 10429.6,
+      "peak_vram_mb": 1757.9,
+      "exp_B_per_p": 0.8899,
+      "tot_B_per_p": 2.4309
+    },
+    {
+      "rank": 64,
+      "tail_scale": 0.5,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.35103,
+      "elapsed_s": 100.32,
+      "tok_per_s": 10206.9,
+      "peak_vram_mb": 1852.9,
+      "exp_B_per_p": 1.6689,
+      "tot_B_per_p": 3.0227
+    }
+  ],
+  "tail_scale_sweep": [
+    {
+      "rank": 16,
+      "tail_scale": 0.0,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.88643,
+      "elapsed_s": 90.24,
+      "tok_per_s": 11346.9,
+      "peak_vram_mb": 1727.7,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "rank": 16,
+      "tail_scale": 0.25,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.44416,
+      "elapsed_s": 95.55,
+      "tok_per_s": 10716.8,
+      "peak_vram_mb": 1725.3,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "rank": 16,
+      "tail_scale": 0.5,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.36823,
+      "elapsed_s": 106.13,
+      "tok_per_s": 9648.9,
+      "peak_vram_mb": 1724.8,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "rank": 16,
+      "tail_scale": 0.75,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.36975,
+      "elapsed_s": 102.61,
+      "tok_per_s": 9979.4,
+      "peak_vram_mb": 1728.9,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "rank": 16,
+      "tail_scale": 1.0,
+      "init_val_loss": 10.53731,
+      "final_val_loss": 5.40887,
+      "elapsed_s": 97.8,
+      "tok_per_s": 10470.8,
+      "peak_vram_mb": 1728.0,
+      "exp_B_per_p": 0.5185,
+      "tot_B_per_p": 2.1489
+    }
+  ]
+}

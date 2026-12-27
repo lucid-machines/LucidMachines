@@ -176,6 +176,62 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
     print(f"Saved {OUT_DIR / 'fig1_pareto.pdf'} and fig1_pareto.png ({len(points)} optimizers)")
 
 
+def plot_fig2_sensitivity(sens_json: Path) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    data = json.loads(sens_json.read_text(encoding="utf-8"))
+    rank_rows = data["rank_sweep"]
+    tail_rows = data["tail_scale_sweep"]
+
+    plt.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.size": 10,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.grid": True,
+            "grid.alpha": 0.25,
+            "grid.linestyle": "--",
+        }
+    )
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.2, 3.8), dpi=240)
+
+    # Panel A: Rank r sensitivity (loss + expert B/p twin axis)
+    ranks = [r["rank"] for r in rank_rows]
+    r_vals = [r["final_val_loss"] for r in rank_rows]
+    r_bp = [r["exp_B_per_p"] for r in rank_rows]
+    ax1.plot(ranks, r_vals, marker="D", lw=2.0, markersize=7, color="#2563EB", label="Val Loss")
+    for x, y, bp in zip(ranks, r_vals, r_bp):
+        ax1.annotate(f"{y:.3f}\n({bp:.2f} B/p)", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8, color="#1E3A8A")
+    ax1.set_xscale("log", base=2)
+    ax1.set_xticks(ranks)
+    ax1.set_xticklabels([str(r) for r in ranks])
+    ax1.set_ylim(5.32, 5.42)
+    ax1.set_xlabel("Two-Sided Triangular Core Rank $r$ ($\\lambda_{\\mathrm{tail}} = 0.5$)")
+    ax1.set_ylabel("Validation Loss (lower is better)")
+    ax1.set_title("(a) Core Rank Sensitivity (Stable Across $8\\times$ Rank Range)")
+
+    # Panel B: Zero-byte tail_scale U-curve
+    tails = [t["tail_scale"] for t in tail_rows]
+    t_vals = [t["final_val_loss"] for t in tail_rows]
+    ax2.plot(tails, t_vals, marker="o", lw=2.0, markersize=7, color="#0F766E")
+    best_idx = int(min(range(len(t_vals)), key=lambda i: t_vals[i]))
+    ax2.scatter([tails[best_idx]], [t_vals[best_idx]], s=180, marker="*", color="#DC2626", zorder=5, label=f"Optimum ($\\lambda_{{tail}}={tails[best_idx]}$)")
+    for x, y in zip(tails, t_vals):
+        ax2.annotate(f"{y:.3f}", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8, color="#134E4A")
+    ax2.set_ylim(5.30, 5.98)
+    ax2.set_xlabel("Zero-Byte Residual Tail Scale $\\lambda_{\\mathrm{tail}}$ ($r = 16$, $0.519$ B/p constant)")
+    ax2.set_ylabel("Validation Loss (lower is better)")
+    ax2.set_title("(b) Zero-Byte Orthogonal Residual Tail Ablation")
+    ax2.legend(frameon=False, fontsize=8.5, loc="upper right")
+
+    fig.tight_layout()
+    fig.savefig(OUT_DIR / "fig2_sensitivity.pdf", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "fig2_sensitivity.png", bbox_inches="tight", dpi=240)
+    plt.close(fig)
+    print(f"Saved {OUT_DIR / 'fig2_sensitivity.pdf'} and fig2_sensitivity.png")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Aksa paper figures from benchmark JSON.")
     parser.add_argument(
@@ -184,9 +240,17 @@ def main() -> None:
         default=REPO_ROOT / "benchmarks" / "paper1_vanilla_mixtral_neurips_3seed.json",
     )
     parser.add_argument("--aksa_override_json", type=Path, default=None)
+    parser.add_argument(
+        "--sensitivity_json",
+        type=Path,
+        default=REPO_ROOT / "benchmarks" / "aksa_sensitivity.json",
+    )
     args = parser.parse_args()
-    pts = load_points_from_json(args.table1_json, args.aksa_override_json)
-    plot_fig1_pareto(pts)
+    if args.table1_json.is_file():
+        pts = load_points_from_json(args.table1_json, args.aksa_override_json)
+        plot_fig1_pareto(pts)
+    if args.sensitivity_json.is_file():
+        plot_fig2_sensitivity(args.sensitivity_json)
 
 
 if __name__ == "__main__":
