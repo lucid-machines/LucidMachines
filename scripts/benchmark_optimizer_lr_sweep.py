@@ -1202,13 +1202,17 @@ def make_optimizer(
         use_muon = name not in ("centroid_no_muon", "centroid_no_muon_tail", "centroid_pure", "centroid_pure_random")
         is_v2 = name == "centroid_steer_v2"
         eff_rank = int(cs_hp.get("rank_override", rank))
+        betas_t = tuple(cs_hp.get("betas", (0.9, 0.999)))
+        wd_val = float(cs_hp.get("weight_decay", 0.01))
         return CentroidSteerOptimizer(
             model,
             lr=lr,
             expert_lr=float(lr) * float(cs_hp.get("expert_lr_ratio", 1.0)),
-            betas=tuple(cs_hp.get("betas", (0.9, 0.999))),
+            betas=betas_t,
+            expert_betas=betas_t,
             rank=eff_rank,
-            weight_decay=float(cs_hp.get("weight_decay", 0.01)),
+            weight_decay=wd_val,
+            expert_wd=wd_val,
             steer_mode=steer_mode,
             steer_scale=steer_scale,
             use_muon=use_muon,
