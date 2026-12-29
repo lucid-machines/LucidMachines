@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import json
 import math
 import re
 import sys
@@ -262,6 +263,12 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     amp_ctx = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
 
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    existing_results: dict[str, Any] = {}
+    if getattr(args, "resume", False) and args.output_json.exists():
+        try:
+            existing_results = dict(json.loads(args.output_json.read_text(encoding="utf-8")).get("results", {}))
+        except Exception:
+            existing_results = {}
     report: dict[str, Any] = {
         "model_id": "tiny_smoke_mixtral" if args.tiny_smoke else args.model_id,
         "steps": int(args.steps),
@@ -270,7 +277,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         "rank": int(args.rank),
         "device": str(device),
         "gpu_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
-        "results": {},
+        "results": existing_results,
     }
 
     for method in methods:
@@ -405,6 +412,7 @@ def main() -> None:
     parser.add_argument("--eval_samples", type=int, default=100)
     parser.add_argument("--eval_generate", action="store_true")
     parser.add_argument("--grad_checkpoint", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--tiny_smoke", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto")

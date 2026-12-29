@@ -1699,11 +1699,11 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             if MAX_BUCKET_ELEMS is None:
                 total_gb = torch.cuda.get_device_properties(device).total_memory / (1024**3)
                 if total_gb >= 70.0:
-                    MAX_BUCKET_ELEMS = 192_000_000
+                    MAX_BUCKET_ELEMS = 64_000_000
                 elif total_gb >= 35.0:
-                    MAX_BUCKET_ELEMS = 96_000_000
-                else:
                     MAX_BUCKET_ELEMS = 32_000_000
+                else:
+                    MAX_BUCKET_ELEMS = 16_000_000
                 vram_cache[dev_idx] = MAX_BUCKET_ELEMS
         else:
             MAX_BUCKET_ELEMS = 32_000_000
@@ -1730,7 +1730,11 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             self._record_qr_diagnostics(diag)
             return Q
 
-        bucket_cache = []
+        from lucid_machines.kernels.fast_triangular import fast_triangular_adamw
+
+        beta_wd = 1.0 - expert_lr * expert_wd if expert_wd != 0 else 1.0
+        alpha_upd = -expert_lr
+        eff_steer = float(self._effective_steer_scale())
         step_list = [0.0] * N
         mod_sub_cache: dict[tuple[int, str, int], tuple[torch.Tensor, list[bool]] | None] = {}
 
@@ -2229,28 +2233,26 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                 tail_upd = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale).to(dtype=dtype)
                 del g_proj, g_tail, rms_t
 
-            bucket_cache.append(
-                (m, n, r, start, end, g_list, QL_act, QR_act, QL_stack, QR_stack, active_s_idx, C_act, U_c_s_cache, tail_upd)
-            )
             del G_raw, G_f32, G_stack, S_bmm
             if "G_perp_f32" in locals():
                 del G_perp_f32
 
-        first_sub = step_list[0]
-        if all(s == first_sub for s in step_list):
-            step_vals.fill_(first_sub)
-        else:
-            step_vals.copy_(torch.tensor(step_list, device=device, dtype=torch.float32).view(N, 1, 1))
+            # 4. Run triangular AdamW & apply update per chunk so transient tail_upd/Delta_W
+            #    are freed immediately instead of accumulating across all MoE layers.
+            chunk_steps = step_list[start:end]
+            if all(s == chunk_steps[0] for s in chunk_steps):
+                step_vals[start:end].fill_(chunk_steps[0])
+            else:
+                step_vals[start:end].copy_(
+                    torch.tensor(chunk_steps, device=device, dtype=torch.float32).view(K, 1, 1)
+                )
 
-        from lucid_machines.kernels.fast_triangular import fast_triangular_adamw
-
-        if all(b[2] == self.rank for b in bucket_cache):
             fast_triangular_adamw(
-                R_batch,
-                batch_mom,
-                batch_var,
-                batch_delta_R,
-                step_vals,
+                R_batch[start:end, :r, :r],
+                batch_mom[start:end, :r, :r],
+                batch_var[start:end, :r, :r],
+                batch_delta_R[start:end, :r, :r],
+                step_vals[start:end],
                 beta1=expert_beta1,
                 beta2=expert_beta2,
                 eps=1e-8,
@@ -2258,42 +2260,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                 steer_step_vals=None,
                 rms_reg=0.0,
             )
-        else:
-            for _, _, r_b, b_start, b_end, *_ in bucket_cache:
-                fast_triangular_adamw(
-                    R_batch[b_start:b_end, :r_b, :r_b],
-                    batch_mom[b_start:b_end, :r_b, :r_b],
-                    batch_var[b_start:b_end, :r_b, :r_b],
-                    batch_delta_R[b_start:b_end, :r_b, :r_b],
-                    step_vals[b_start:b_end],
-                    beta1=expert_beta1,
-                    beta2=expert_beta2,
-                    eps=1e-8,
-                    mask_mode=self.core_mask_mode,
-                    steer_step_vals=None,
-                    rms_reg=0.0,
-                )
 
-        # 5. Reconstruct Orthogonal Direct-Sum Step: Delta_W = Delta_W_perp + eff_steer * Delta_W_parallel
-        beta_wd = 1.0 - expert_lr * expert_wd if expert_wd != 0 else 1.0
-        alpha_upd = -expert_lr
-        eff_steer = float(self._effective_steer_scale())
-        for (
-            m,
-            n,
-            r,
-            start,
-            end,
-            g_list,
-            QL_act,
-            QR_act,
-            QL_stack,
-            QR_stack,
-            active_s_idx,
-            C_act,
-            U_c_s_cache,
-            tail_upd,
-        ) in bucket_cache:
+            # 5. Reconstruct Orthogonal Direct-Sum Step: Delta_W = Delta_W_perp + eff_steer * Delta_W_parallel
             perp_scale = min(4.0, math.sqrt(float(min(m, n)) / float(max(1, r)))) if self.perp_rms_match else 1.0
             if dtype == torch.bfloat16 and device.type == "cuda":
                 delta_stack_bf = batch_delta_R[start:end, :r, :r].to(dtype=dtype)
@@ -2375,6 +2343,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     g["projection"] = g["Q_L"][:, :r]
                     g["state"]["momentum"] = batch_mom[idx].clone()
                     g["state"]["variance"] = batch_var[idx].clone()
+
+            del tail_upd, C_act, U_c_s_cache
 
         if is_global_step_end:
             self.step_count += 1
