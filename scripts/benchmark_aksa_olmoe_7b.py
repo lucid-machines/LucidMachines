@@ -203,6 +203,9 @@ def _eval_gsm8k_accuracy(
     if tok is None or not val_rows:
         return None
     was_train = model.training
+    prev_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    if hasattr(model, "config"):
+        model.config.use_cache = True
     model.eval()
     correct = 0
     try:
@@ -213,12 +216,15 @@ def _eval_gsm8k_accuracy(
                 **enc,
                 max_new_tokens=max_new_tokens,
                 do_sample=False,
+                use_cache=True,
                 pad_token_id=tok.pad_token_id,
             )
             pred_txt = tok.decode(gen[0][enc["input_ids"].shape[1] :], skip_special_tokens=True)
             if _extract_gsm8k_num(pred_txt) == _extract_gsm8k_num(row["answer"]):
                 correct += 1
     finally:
+        if prev_cache is not None and hasattr(model, "config"):
+            model.config.use_cache = prev_cache
         model.train(was_train)
     return round(100.0 * float(correct) / float(len(val_rows)), 2)
 
@@ -326,6 +332,12 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 opt.step()
                 if step_idx == 1:
                     mem_stats = measure_optimizer_state_bytes(opt, model)
+                if step_idx % 50 == 0 or step_idx == 1:
+                    print(
+                        f"  [{method}] step {step_idx}/{len(train_batches)} "
+                        f"elapsed={time.perf_counter() - t0:.1f}s",
+                        flush=True,
+                    )
 
             elapsed = time.perf_counter() - t0
             final_val = _eval_loss(model, val_batches, device, amp_ctx)
