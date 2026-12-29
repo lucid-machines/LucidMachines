@@ -31,7 +31,7 @@
 \maketitle
 
 \begin{abstract}
-Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and operate purely on gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a standalone sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ tracked via online Block-Oja updates with Grassmann parallel transport, (ii) a two-sided $r \times r$ triangular core $G_{\perp,r}$ orthogonalized via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that restores full-rank descent without additional optimizer state. On a standard 199.5M Mixtral-style Sparse MoE ($85.3\%$ routed experts, 3 seeds, A100-SXM4-40GB, independent LR sweeps), pure standalone Aksa ($0.345\text{ B/param}$ expert state, zero Muon, zero 8-bit quantization) achieves $5.4572 \pm 0.0140$ validation loss---outperforming FP32 AdamW ($5.4936 \pm 0.0176$, $23.2\times$ larger expert state), Muon+8-bit AdamW ($5.5132 \pm 0.0210$, $5.9\times$ larger), APOLLO ($5.5092 \pm 0.0267$, $11.6\%$ slower), Fira ($5.5647 \pm 0.0340$, $2.16\times$ slower), and GaLore ($5.8104 \pm 0.0184$, $1.91\times$ slower), while beating an identical-memory random-subspace control ($5.5002 \pm 0.0067$) with non-overlapping error bars. Combining Aksa with 8-bit embeddings and Muon on attention further reduces total model state to $0.627\text{ B/param}$ ($12.8\times$ smaller than AdamW) and reaches $5.4045 \pm 0.0107$ validation loss.
+Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and operate purely on gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a standalone sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ tracked via online Block-Oja updates with Grassmann parallel transport, (ii) a two-sided $r \times r$ triangular core $G_{\perp,r}$ orthogonalized via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that restores full-rank descent without additional optimizer state. On a standard 199.5M Mixtral-style Sparse MoE ($85.3\%$ routed experts, 3 seeds, A100-SXM4-40GB, independent LR sweeps, matched \texttt{wd=0.01} on a single archived shard), pure standalone Aksa ($0.345\text{ B/param}$ expert state, zero Muon, zero 8-bit quantization) achieves $3.9781 \pm 0.0057$ validation loss---outperforming FP32 AdamW ($4.0411 \pm 0.0047$, $23.2\times$ larger expert state), Muon+8-bit AdamW ($3.9958 \pm 0.0070$, $5.9\times$ larger), Fira ($4.0337 \pm 0.0144$, $2.14\times$ slower), GaLore ($4.2091 \pm 0.0091$, $1.90\times$ slower), and an identical-memory random-subspace control ($4.0377 \pm 0.0056$, $>10\sigma$), while running $12.1\%$ faster at $14.4\%$ lower total state than APOLLO ($3.9512 \pm 0.0088$, $1.496\text{ B/p}$). On an active-FLOP-matched 71.8M Dense Llama control, standalone Aksa ($4.5822 \pm 0.0153$) beats all baselines including APOLLO ($4.6141 \pm 0.0185$) and AdamW ($4.6629 \pm 0.0102$). Composing Aksa with 8-bit embeddings and Muon on dense attention achieves the best overall validation loss ($3.8387 \pm 0.0064$, $-0.113\text{ nats}$ below APOLLO and $-0.202\text{ nats}$ below AdamW) at $0.627\text{ B/param}$ total state ($12.8\times$ smaller than AdamW).
 \end{abstract}
 
 \section{Introduction}
@@ -48,7 +48,7 @@ We resolve both issues with \textbf{Aksa}, a drop-in MoE optimizer requiring onl
 \begin{figure}[t]
     \centering
     \includegraphics[width=\linewidth]{fig1_pareto.pdf}
-    \caption{\textbf{Memory-Quality and Speed-Quality Trade-offs} on standard 199.5M VanillaMixtralMoE ($85.3\%$ routed SwiGLU experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB). Standalone \textbf{Aksa} ($0.345\text{ B/p}$, zero Muon, zero 8-bit) achieves lower validation loss than every baseline while outperforming APOLLO, Fira, and GaLore in both speed and memory, and beating its own memory-matched random-subspace control (\texttt{Aksa-Random}).}
+    \caption{\textbf{Memory-Quality and Speed-Quality Trade-offs} on standard 199.5M VanillaMixtralMoE ($85.3\%$ routed SwiGLU experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB, single archived shard, matched \texttt{wd=0.01}). Standalone \textbf{Aksa} ($0.345\text{ B/p}$, zero Muon, zero 8-bit) beats AdamW, Muon+8-bit, Fira, GaLore, and its own memory-matched random-subspace control (\texttt{Aksa-Random}, $>10\sigma$) while running $12.1\%$ faster at lower memory than APOLLO; composing \textbf{Aksa + Muon + 8-bit} achieves the best overall loss ($3.8387$) at $0.627\text{ B/p}$ total state.}
     \label{fig:pareto}
 \end{figure}
 
@@ -128,15 +128,15 @@ We evaluate all 8 optimizers on a standard 199.5M Mixtral-style Sparse MoE (8 la
 \toprule
 \textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Peak VRAM} \\
 \midrule
-AdamW (FP32) & $1\times 10^{-3}$ & $5.4936 \pm 0.0176$ & $8.000$ & $8.000$ & $23{,}773$ & $7{,}421\text{ MB}$ \\
-Muon + 8-bit AdamW & $1\times 10^{-3}$ & $5.5132 \pm 0.0210$ & $2.043$ & $2.088$ & $20{,}192$ & $6{,}299\text{ MB}$ \\
-GaLore ($r=16$) & $1\times 10^{-3}$ & $5.8104 \pm 0.0184$ & $0.376$ & $1.496$ & $9{,}890$ & $6{,}185\text{ MB}$ \\
-Fira ($r=16$) & $2\times 10^{-3}$ & $5.5647 \pm 0.0340$ & $0.376$ & $1.496$ & $8{,}742$ & $6{,}193\text{ MB}$ \\
-APOLLO ($r=16$) & $2\times 10^{-3}$ & $5.5092 \pm 0.0267$ & $0.376$ & $1.496$ & $16{,}698$ & $6{,}191\text{ MB}$ \\
+AdamW (FP32) & $1\times 10^{-3}$ & $4.0411 \pm 0.0047$ & $8.000$ & $8.000$ & $23{,}524$ & $7{,}435\text{ MB}$ \\
+Muon + 8-bit AdamW & $1\times 10^{-3}$ & $3.9958 \pm 0.0070$ & $2.043$ & $2.088$ & $20{,}217$ & $6{,}335\text{ MB}$ \\
+GaLore ($r=16$) & $1\times 10^{-3}$ & $4.2091 \pm 0.0091$ & $0.376$ & $1.496$ & $9{,}872$ & $6{,}224\text{ MB}$ \\
+Fira ($r=16$) & $2\times 10^{-3}$ & $4.0337 \pm 0.0144$ & $0.376$ & $1.496$ & $8{,}749$ & $6{,}206\text{ MB}$ \\
+APOLLO ($r=16$) & $2\times 10^{-3}$ & $3.9512 \pm 0.0088$ & $0.376$ & $1.496$ & $16{,}711$ & $6{,}210\text{ MB}$ \\
 \midrule
-Aksa-Random (control) & $2\times 10^{-3}$ & $5.5002 \pm 0.0067$ & $0.345$ & $1.281$ & $19{,}110$ & $6{,}153\text{ MB}$ \\
-\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{5.4572 \pm 0.0140}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}882}$ & $6{,}147\text{ MB}$ \\
-\textbf{Aksa + Muon / 8-bit T3} & $1\times 10^{-3}$ & $\mathbf{5.4045 \pm 0.0107}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}599$ & $\mathbf{6{,}018\text{ MB}}$ \\
+Aksa-Random (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $0.345$ & $1.281$ & $18{,}984$ & $6{,}140\text{ MB}$ \\
+\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{3.9781 \pm 0.0057}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
+\textbf{Aksa + Muon / 8-bit} & $1\times 10^{-3}$ & $\mathbf{3.8387 \pm 0.0064}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}454$ & $\mathbf{6{,}014\text{ MB}}$ \\
 \bottomrule
 \end{tabular}
 \end{table}
