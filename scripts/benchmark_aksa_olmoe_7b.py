@@ -234,8 +234,15 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     if device.type == "cuda":
         set_turbo_mode(True)
 
-    # Load tokenizer & batches once
-    _, tok = _load_model_and_tokenizer(args, torch.device("cpu"))
+    # Load tokenizer & batches once (never load full 7B weights on CPU just for tokenizer)
+    if args.tiny_smoke:
+        tok = None
+    else:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(args.model_id)
+        if tok.pad_token is None:
+            tok.pad_token = tok.eos_token
     train_batches, val_batches, val_rows = _load_gsm8k_batches(args, tok)
     amp_ctx = build_precision_context(use_fp4=False, device=device) if device.type == "cuda" else contextlib.nullcontext
 
@@ -260,6 +267,8 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 
         model: nn.Module | None = None
         opt: Any = None
+        out: Any = None
+        oom_err: str | None = None
         try:
             torch.manual_seed(args.seed)
             model, _ = _load_model_and_tokenizer(args, device)
@@ -312,6 +321,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 with amp_ctx():
                     out = model(input_ids=ids.to(device), labels=labels.to(device))
                 out.loss.backward()
+                out = None
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 if step_idx == 1:
@@ -342,16 +352,20 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
         except torch.cuda.OutOfMemoryError as exc:
-            report["results"][method] = {"status": "oom", "error": str(exc)[:200]}
-            print(f"[OLMoE-7B {method:12s}] OOM on single GPU (expected for full-rank FP32 AdamW)", flush=True)
-        finally:
-            if opt is not None:
-                del opt
-            if model is not None:
-                del model
-            gc.collect()
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
+            oom_err = str(exc)[:200]
+            exc.__traceback__ = None
+        # Free ALL CUDA tensors AFTER exiting try/except so traceback frames cannot pin OOM VRAM
+        out = None
+        opt = None
+        model = None
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        if oom_err is not None:
+            report["results"][method] = {"status": "oom", "error": oom_err}
+            print(f"[OLMoE-7B {method:12s}] OOM on single GPU: {oom_err}", flush=True)
         atomic_json(args.output_json, report)
 
     print(f"Saved OLMoE-7B benchmark -> {args.output_json}", flush=True)
