@@ -1,0 +1,110 @@
+{
+  "model_id": "allenai/OLMoE-1B-7B-0924",
+  "steps": 200,
+  "batch_size": 2,
+  "seq_len": 512,
+  "rank": 16,
+  "device": "cuda",
+  "gpu_name": "NVIDIA A100-SXM4-40GB",
+  "results": {
+    "lora_r16": {
+      "status": "ok",
+      "init_val_loss": 1.78464,
+      "final_val_loss": 2.86003,
+      "gsm8k_acc_pct": 0.0,
+      "peak_vram_mb": 18205.4,
+      "elapsed_s": 509.2,
+      "tok_per_s": 402.2,
+      "memory": {
+        "total_params": 155189248,
+        "expert_params": 150994944,
+        "weight_bytes": 310378496,
+        "weight_mb": 296.0,
+        "weight_bytes_per_param": 2.0,
+        "weight_bytes_by_dtype": {
+          "bfloat16": 310378496
+        },
+        "total_state_bytes": 620782080,
+        "total_state_mb": 592.024,
+        "total_bytes_per_param": 4.0002,
+        "state_bytes_by_dtype": {
+          "float32": 25088,
+          "bfloat16": 620756992
+        },
+        "total_weight_plus_state_bytes_per_param": 6.0002,
+        "expert_state_bytes": 604004352,
+        "expert_state_mb": 576.023,
+        "expert_bytes_per_param": 4.0002
+      }
+    },
+    "aksa": {
+      "status": "ok",
+      "init_val_loss": 1.78464,
+      "final_val_loss": 2.19616,
+      "gsm8k_acc_pct": 3.12,
+      "peak_vram_mb": 27854.2,
+      "elapsed_s": 395.54,
+      "tok_per_s": 517.8,
+      "memory": {
+        "total_params": 6919161856,
+        "expert_params": 6442450944,
+        "weight_bytes": 13838323712,
+        "weight_mb": 13197.254,
+        "weight_bytes_per_param": 2.0,
+        "weight_bytes_by_dtype": {
+          "bfloat16": 13838323712
+        },
+        "total_state_bytes": 864913408,
+        "total_state_mb": 824.846,
+        "total_bytes_per_param": 0.125,
+        "state_bytes_by_dtype": {
+          "uint8": 416284672,
+          "float32": 13993984,
+          "bfloat16": 434634752
+        },
+        "total_weight_plus_state_bytes_per_param": 2.125,
+        "expert_state_bytes": 441057280,
+        "expert_state_mb": 420.625,
+        "expert_bytes_per_param": 0.0685
+      }
+    },
+    "apollo_r16": {
+      "status": "ok",
+      "init_val_loss": 1.78464,
+      "final_val_loss": 1.70268,
+      "gsm8k_acc_pct": 1.56,
+      "peak_vram_mb": 32492.1,
+      "elapsed_s": 473.98,
+      "tok_per_s": 432.1,
+      "memory": {
+        "total_params": 6919161856,
+        "expert_params": 6442450944,
+        "weight_bytes": 13838323712,
+        "weight_mb": 13197.254,
+        "weight_bytes_per_param": 2.0,
+        "weight_bytes_by_dtype": {
+          "bfloat16": 13838323712
+        },
+        "total_state_bytes": 4719656960,
+        "total_state_mb": 4501.016,
+        "total_bytes_per_param": 0.6821,
+        "state_bytes_by_dtype": {
+          "bfloat16": 100663296,
+          "float32": 4618993664
+        },
+        "total_weight_plus_state_bytes_per_param": 2.6821,
+        "expert_state_bytes": 905969664,
+        "expert_state_mb": 864.0,
+        "expert_bytes_per_param": 0.1406
+      }
+    },
+    "adamw_8bit": {
+      "status": "oom",
+      "error": "CUDA out of memory. Tried to allocate 100.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 29.44 MiB is free. Including non-PyTorch memory, this process has 39.45 GiB memory in use. Of the all"
+    },
+    "adamw": {
+      "status": "oom",
+      "error": "CUDA out of memory. Tried to allocate 20.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 9.44 MiB is free. Including non-PyTorch memory, this process has 39.47 GiB memory in use. Of the alloc"
+    }
+  }
+}
