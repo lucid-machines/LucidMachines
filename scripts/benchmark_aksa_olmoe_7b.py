@@ -198,20 +198,26 @@ def _eval_gsm8k_accuracy(
     tok: Any,
     val_rows: list[dict[str, str]],
     device: torch.device,
-    max_new_tokens: int = 192,
+    max_new_tokens: int = 128,
+    gen_batch_size: int = 16,
 ) -> float | None:
     if tok is None or not val_rows:
         return None
     was_train = model.training
     prev_cache = getattr(getattr(model, "config", None), "use_cache", None)
+    prev_padding_side = getattr(tok, "padding_side", "right")
     if hasattr(model, "config"):
         model.config.use_cache = True
+    tok.padding_side = "left"
     model.eval()
     correct = 0
+    total = len(val_rows)
     try:
-        for row in val_rows:
-            prompt = f"Question: {row['question']}\nAnswer:"
-            enc = tok(prompt, return_tensors="pt").to(device)
+        for start in range(0, total, gen_batch_size):
+            chunk = val_rows[start : start + gen_batch_size]
+            prompts = [f"Question: {row['question']}\nAnswer:" for row in chunk]
+            enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=384).to(device)
+            prompt_len = int(enc["input_ids"].shape[1])
             gen = model.generate(
                 **enc,
                 max_new_tokens=max_new_tokens,
@@ -219,14 +225,17 @@ def _eval_gsm8k_accuracy(
                 use_cache=True,
                 pad_token_id=tok.pad_token_id,
             )
-            pred_txt = tok.decode(gen[0][enc["input_ids"].shape[1] :], skip_special_tokens=True)
-            if _extract_gsm8k_num(pred_txt) == _extract_gsm8k_num(row["answer"]):
-                correct += 1
+            for i, row in enumerate(chunk):
+                pred_txt = tok.decode(gen[i][prompt_len:], skip_special_tokens=True)
+                if _extract_gsm8k_num(pred_txt) == _extract_gsm8k_num(row["answer"]):
+                    correct += 1
+            print(f"    [GSM8K eval] {min(start + gen_batch_size, total)}/{total} correct={correct}", flush=True)
     finally:
+        tok.padding_side = prev_padding_side
         if prev_cache is not None and hasattr(model, "config"):
             model.config.use_cache = prev_cache
         model.train(was_train)
-    return round(100.0 * float(correct) / float(len(val_rows)), 2)
+    return round(100.0 * float(correct) / float(total), 2)
 
 
 def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
