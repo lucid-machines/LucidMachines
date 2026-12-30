@@ -1,13 +1,18 @@
 \documentclass[10pt]{article}
-\usepackage[margin=1in]{geometry}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{mathpazo}
 \usepackage{amsmath,amssymb,amsthm}
 \usepackage{booktabs}
 \usepackage{graphicx}
-\usepackage{hyperref}
+\usepackage[colorlinks=true,citecolor=blue!60!black,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+\usepackage[font=small,labelfont=bf]{caption}
 \usepackage{algorithm}
 \usepackage{algorithmic}
 \usepackage{xcolor}
 \usepackage{microtype}
+\usepackage{float}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
 
 % Flip to \anonymoustrue for double-blind ICML / NeurIPS submission
 \newif\ifanonymous
@@ -116,14 +121,15 @@ whereas pure low-rank projection ($\lambda_{\text{tail}} = 0$) admits a non-vani
 \noindent Complete proofs of Proposition~\ref{prop:orth} and Theorem~\ref{thm:conv} are given in Appendix~\ref{app:proofs}.
 
 \section{Experiments}
-\subsection{Table 1: Multi-Seed Standard Mixtral-Style MoE Benchmark}
-We evaluate all 8 optimizers on a standard 199.5M Mixtral-style Sparse MoE (8 layers, $d=384$, 6 heads, RoPE, pre-RMSNorm, causal SDPA, 8 Top-2 SwiGLU experts, $85.3\%$ expert parameters, zero custom attention or early exits) trained on real FineWeb-Edu + SmolLM + FineMath shards on a single NVIDIA A100-SXM4-40GB. Every optimizer is tuned independently on an expanded 5-point LR grid $[3\times 10^{-4}, 10^{-3}, 2\times 10^{-3}, 4\times 10^{-3}, 8\times 10^{-3}]$ (zero boundary clipping across all 8 methods) and evaluated across 3 matched seeds ($42, 1337, 2026$) for 6.14M tokens with identical initial weights and batches.
+\subsection{Multi-Seed Standard Mixtral-Style MoE Benchmark}
+We evaluate all 8 optimizers on a standard 199.5M Mixtral-style Sparse MoE (8 layers, $d=384$, 6 heads, RoPE, pre-RMSNorm, causal SDPA, 8 Top-2 SwiGLU experts, $85.3\%$ expert parameters, zero custom attention or early exits) trained on real FineWeb-Edu + SmolLM + FineMath shards on a single NVIDIA A100-SXM4-40GB. Every optimizer is tuned independently on an expanded 5-point LR grid $[3\times 10^{-4}, 10^{-3}, 2\times 10^{-3}, 4\times 10^{-3}, 8\times 10^{-3}]$ (zero boundary clipping across all 8 methods) and evaluated across 3 matched seeds ($42, 1337, 2026$) for 6.14M tokens with identical initial weights and batches (Table~\ref{tab:mixtral}).
 
-\begin{table}[t]
+\begin{table}[!t]
 \centering
-\caption{\textbf{Table 1: Standard 199.5M VanillaMixtralMoE} ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB). Standalone \textbf{Aksa} uses zero Muon and zero 8-bit quantization; \texttt{Aksa-Random} uses identical memory and $G_{\text{tail}}$ with random subspaces.}
+\caption{\textbf{Standard 199.5M VanillaMixtralMoE} ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB, single archived shard, matched \texttt{wd=0.01}). Standalone \textbf{Aksa} uses zero Muon and zero 8-bit quantization; \texttt{Aksa-Random} uses identical memory and $G_{\text{tail}}$ with random subspaces.}
 \label{tab:mixtral}
 \small
+\resizebox{\linewidth}{!}{%
 \begin{tabular}{lccccccc}
 \toprule
 \textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{PPL ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Peak VRAM} \\
@@ -138,7 +144,8 @@ Aksa-Random (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $56.70$ & $0.3
 \textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{3.9781 \pm 0.0057}$ & $\mathbf{53.42}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
 \textbf{Aksa + Muon / 8-bit} & $1\times 10^{-3}$ & $\mathbf{3.8387 \pm 0.0064}$ & $\mathbf{46.47}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}454$ & $\mathbf{6{,}014\text{ MB}}$ \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \subsection{Hyperparameter Sensitivity (Figure~\ref{fig:sensitivity})}
@@ -154,11 +161,12 @@ Figure~\ref{fig:sensitivity} evaluates standalone Aksa (\texttt{expert\_wd=0.01}
 \subsection{Generalization Control: Matched Dense Llama Transformer}
 To test whether Aksa transfers beyond Sparse MoEs---and to quantify how much of its activation-guided advantage stems specifically from MoE routing sparsity---we evaluate standalone Aksa (\texttt{wd=0.01}, \texttt{betas=(0.9, 0.999)}, zero Muon, zero 8-bit) on an active-FLOP-matched 71.8M Dense Llama-style Transformer (8 layers, $d=384$, 6 heads, $d_{\text{ff}}=4608$ dense SwiGLU FFN comprising $59.2\%$ of total parameters) across 3 seeds ($42, 1337, 2026$) with the same 5-point LR grid (\texttt{benchmarks/paper1\_dense\_llama\_control\_3seed.json}).
 
-\begin{table}[t]
+\begin{table}[!t]
 \centering
 \caption{\textbf{Dense Transformer Control} ($71.8\text{M}$ active-FLOP-matched Llama-style Dense SwiGLU Transformer, $59.2\%$ FFN parameters, 3 seeds $\times$ 6.14M tokens, \texttt{wd=0.01}). Standalone \textbf{Aksa} outperforms full FP32 AdamW, APOLLO, and Aksa-Random even without MoE routing, while its activation-guided gain over random subspaces is $43\%$ larger on Sparse MoE.}
 \label{tab:dense}
 \small
+\resizebox{0.92\linewidth}{!}{%
 \begin{tabular}{lcccc}
 \toprule
 \textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{FFN B/p} & \textbf{Tot.\ B/p} \\
@@ -168,19 +176,21 @@ Aksa-Random (control) & $2\times 10^{-3}$ & $4.6239 \pm 0.0133$ & $0.340$ & $2.9
 APOLLO ($r=16$) & $2\times 10^{-3}$ & $4.6141 \pm 0.0185$ & $0.347$ & $3.472$ \\
 \textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{4.5822 \pm 0.0153}$ & $\mathbf{0.340}$ & $\mathbf{2.942}$ \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \noindent Table~\ref{tab:dense} establishes two complementary findings: (i) standalone Aksa generalizes cleanly to standard Dense Transformers, beating full FP32 AdamW by $-0.0807\text{ nats}$ ($>5\sigma$) at $23.5\times$ smaller FFN optimizer state and outperforming APOLLO ($-0.0319\text{ nats}$) at lower memory; and (ii) Aksa's activation-guided margin over \texttt{Aksa-Random} grows by $43\%$ from Dense FFNs ($-0.0417\text{ nats}$) to Sparse MoEs ($-0.0596\text{ nats}$), directly confirming that routed MoE experts occupy tighter, lower-dimensional activation manifolds.
 
-\subsection{Table 2: Chinchilla-Scale 300M-Token Single-Epoch Pretraining (Figure~\ref{fig:chinchilla})}
-To verify long-horizon stability beyond short 6M-token sweeps, we pretrain the 199.5M VanillaMixtralMoE for a full single-epoch 300M-token Chinchilla horizon ($18{,}311$ steps, $b=32$, $L=512$, \texttt{torch.compile}, cosine decay with $5\%$ warmup, \texttt{wd=0.01}) on a single NVIDIA A100-SXM4-80GB using each method's Table~1 winning LR (\texttt{benchmarks/paper1\_chinchilla\_300m.json}).
+\subsection{Chinchilla-Scale 300M-Token Single-Epoch Pretraining}
+To verify long-horizon stability beyond short 6M-token sweeps, we pretrain the 199.5M VanillaMixtralMoE for a full single-epoch 300M-token Chinchilla horizon ($18{,}311$ steps, $b=32$, $L=512$, \texttt{torch.compile}, cosine decay with $5\%$ warmup, \texttt{wd=0.01}) on a single NVIDIA A100-SXM4-80GB using each method's Table~\ref{tab:mixtral} winning LR (Table~\ref{tab:chinchilla}, Figure~\ref{fig:chinchilla}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}).
 
-\begin{table}[t]
+\begin{table}[!t]
 \centering
-\caption{\textbf{Table 2: Single-Epoch 300M-Token Chinchilla Pretraining} (199.5M VanillaMixtralMoE, $b=32$, \texttt{torch.compile}, A100-SXM4-80GB, \texttt{wd=0.01}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}). Over long horizons, pure standalone \textbf{Aksa} strictly Pareto-dominates APOLLO on loss, perplexity, memory, and speed while tracking within $0.023\text{ nats}$ of full FP32 AdamW at $23.2\times$ smaller expert state.}
+\caption{\textbf{Single-Epoch 300M-Token Chinchilla Pretraining} (199.5M VanillaMixtralMoE, $b=32$, \texttt{torch.compile}, A100-SXM4-80GB, \texttt{wd=0.01}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}). Over long horizons, pure standalone \textbf{Aksa} strictly Pareto-dominates APOLLO on loss, perplexity, memory, and speed while tracking within $0.023\text{ nats}$ of full FP32 AdamW at $23.2\times$ smaller expert state.}
 \label{tab:chinchilla}
 \small
+\resizebox{\linewidth}{!}{%
 \begin{tabular}{lcccccc}
 \toprule
 \textbf{Optimizer} & \textbf{Val Loss ($\downarrow$)} & \textbf{Val PPL ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Wall-Clock} \\
@@ -191,7 +201,8 @@ AdamW (FP32) & $3.6907$ & $40.07$ & $8.000$ & $8.000$ & $65{,}540$ & $76.3\text{
 APOLLO ($r=16$) & $3.7359$ & $41.93$ & $0.376$ & $1.496$ & $52{,}980$ & $94.4\text{ min}$ \\
 \textbf{Aksa (Pure Standalone)} & $\mathbf{3.7138}$ & $\mathbf{41.01}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{55{,}769}$ & $\mathbf{89.7\text{ min}}$ \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \begin{figure}[t]
@@ -201,14 +212,15 @@ APOLLO ($r=16$) & $3.7359$ & $41.93$ & $0.376$ & $1.496$ & $52{,}980$ & $94.4\te
     \label{fig:chinchilla}
 \end{figure}
 
-\subsection{Table 3: Stock Hugging Face OLMoE-1B-7B Single-GPU Feasibility}
+\subsection{Stock Hugging Face OLMoE-1B-7B Single-GPU Feasibility}
 To test drop-in systems scalability on an unmodified production 64-expert MoE, we run 200-step single-GPU fine-tuning of \texttt{allenai/OLMoE-1B-7B-0924} ($6.92\text{B}$ total parameters, $6.44\text{B} = 93.1\%$ routed SwiGLU experts, $b=2$, $L=512$, gradient checkpointing, BF16 weights) on a single 40\,GB A100 (\texttt{benchmarks/paper1\_olmoe\_7b.json}). Table~\ref{tab:olmoe} reports the LR-independent memory, feasibility, and throughput metrics: both FP32 AdamW and 8-bit AdamW OOM on 1$\times$ 40\,GB A100, whereas 1-line \textbf{Aksa} (with \texttt{use\_8bit\_base=True} on the $6.9\%$ non-expert embeddings/attention and unquantized Aksa on the $93.1\%$ routed experts) completes full-parameter 6.92B training at $27.85\text{ GB}$ peak VRAM using only $420.6\text{ MB}$ of expert optimizer state ($0.0685\text{ B/param}$, $0.55\text{ bits/param}$---$116.8\times$ smaller than FP32 AdamW and $2.05\times$ smaller than APOLLO's $864\text{ MB}$ expert state) while running $19.8\%$ faster than APOLLO ($518$ vs.\ $432\text{ tok/s}$) and $28.7\%$ faster than LoRA ($402\text{ tok/s}$).
 
-\begin{table}[t]
+\begin{table}[!t]
 \centering
-\caption{\textbf{Table 3: Stock Hugging Face OLMoE-1B-7B Single-GPU Systems Feasibility} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed experts, 64 experts, single 40\,GB A100, BF16 weights + grad checkpointing, \texttt{benchmarks/paper1\_olmoe\_7b.json}). Both full-parameter AdamW and 8-bit AdamW OOM; 1-line \textbf{Aksa} (\texttt{use\_8bit\_base=True} for the $6.9\%$ non-expert tier) fits with $11.6\text{ GB}$ headroom using $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) unquantized expert state.}
+\caption{\textbf{Stock Hugging Face OLMoE-1B-7B Single-GPU Systems Feasibility} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed experts, 64 experts, single 40\,GB A100, BF16 weights + grad checkpointing, \texttt{benchmarks/paper1\_olmoe\_7b.json}). Both full-parameter AdamW and 8-bit AdamW OOM; 1-line \textbf{Aksa} (\texttt{use\_8bit\_base=True} for the $6.9\%$ non-expert tier) fits with $11.6\text{ GB}$ headroom using $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) unquantized expert state.}
 \label{tab:olmoe}
 \small
+\resizebox{\linewidth}{!}{%
 \begin{tabular}{lcccccc}
 \toprule
 \textbf{Method} & \textbf{Trainable} & \textbf{Status} & \textbf{Peak VRAM ($\downarrow$)} & \textbf{Exp.\ State} & \textbf{Tot.\ State} & \textbf{Tok/s ($\uparrow$)} \\
@@ -219,7 +231,8 @@ LoRA ($r=16$) & $155\text{M}$ ($2.2\%$) & OK & $18.21\text{ GB}$ & $576\text{ MB
 APOLLO ($r=16$) & $6.92\text{B}$ (full) & OK & $32.49\text{ GB}$ & $864\text{ MB}$ & $4{,}501\text{ MB}$ & $432$ \\
 \textbf{Aksa (1-line)} & $\mathbf{6.92\text{B}}$ (full) & \textbf{OK} & $\mathbf{27.85\text{ GB}}$ & $\mathbf{421\text{ MB}}$ ($0.55\text{ b/p}$) & $\mathbf{825\text{ MB}}$ & $\mathbf{518}$ \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \section{Related Work \& Conclusion}
@@ -229,7 +242,11 @@ Prior memory-efficient LLM optimizers fall into three groups: (i) \emph{quantize
 \section{Proofs of Proposition~\ref{prop:orth} and Theorem~\ref{thm:conv}}
 \label{app:proofs}
 \begin{proof}[Proof of Proposition~\ref{prop:orth}]
-By construction $G_\parallel = G_t C_e C_e^\top$ and $G_\perp = G_t(I - C_e C_e^\top)$, so $\langle G_\parallel, G_\perp\rangle_F = \mathrm{tr}(C_e C_e^\top G_t^\top G_t (I - C_e C_e^\top)) = 0$ since $C_e^\top(I - C_e C_e^\top) = 0$. Similarly, $G_{\perp,r} = Q_L Q_L^\top G_\perp Q_R Q_R^\top$ and $G_{\text{tail}} = G_\perp - G_{\perp,r}$ satisfy $\langle G_{\perp,r}, G_{\text{tail}}\rangle_F = \mathrm{tr}(Q_R Q_R^\top G_\perp^\top Q_L Q_L^\top G_\perp) - \mathrm{tr}(Q_R Q_R^\top G_\perp^\top Q_L Q_L^\top G_\perp) = 0$ by idempotence of $Q_L Q_L^\top$ and $Q_R Q_R^\top$. Since $C_e^\top Q_R = 0$, $G_{\perp,r}$ and $G_{\text{tail}}$ both lie in the orthogonal complement of $G_\parallel$, yielding the Pythagorean identity $\|G_t\|_F^2 = \|G_\parallel\|_F^2 + \|G_{\perp,r}\|_F^2 + \|G_{\text{tail}}\|_F^2$.
+By construction $G_\parallel = G_t C_e C_e^\top$ and $G_\perp = G_t(I - C_e C_e^\top)$, so
+\[
+\langle G_\parallel, G_\perp\rangle_F = \mathrm{tr}\!\left(C_e C_e^\top G_t^\top G_t (I - C_e C_e^\top)\right) = 0
+\]
+since $C_e^\top(I - C_e C_e^\top) = 0$. Similarly, $G_{\perp,r} = Q_L Q_L^\top G_\perp Q_R Q_R^\top$ and $G_{\text{tail}} = G_\perp - G_{\perp,r}$ satisfy $\langle G_{\perp,r}, G_{\text{tail}}\rangle_F = 0$ by idempotence of $Q_L Q_L^\top$ and $Q_R Q_R^\top$. Since $C_e^\top Q_R = 0$, both $G_{\perp,r}$ and $G_{\text{tail}}$ lie in the orthogonal complement of $G_\parallel$, yielding the Pythagorean identity $\|G_t\|_F^2 = \|G_\parallel\|_F^2 + \|G_{\perp,r}\|_F^2 + \|G_{\text{tail}}\|_F^2$.
 \end{proof}
 
 \begin{proof}[Proof Sketch of Theorem~\ref{thm:conv}]

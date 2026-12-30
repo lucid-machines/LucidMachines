@@ -71,6 +71,18 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 4.1), dpi=240)
 
+    # Hand-tuned non-overlapping label offsets (points) for Panel A (Memory-Quality)
+    panel_a_pos: dict[str, tuple[tuple[int, int], str, bool]] = {
+        "GaLore (r=16)": ((10, 0), "left", False),
+        "Aksa-Random": ((26, 16), "left", True),
+        "Fira (r=16)": ((26, -12), "left", True),
+        "Aksa (Pure)": ((22, 6), "left", True),
+        "APOLLO (r=16)": ((22, -12), "left", True),
+        "Aksa + Muon/8-bit": ((12, 0), "left", False),
+        "Muon + 8-bit AdamW": ((0, -16), "center", False),
+        "AdamW (FP32)": ((-8, 12), "right", False),
+    }
+
     # Panel A: Val Loss vs Expert Optimizer State (log x-axis)
     for pt in points:
         ax1.errorbar(
@@ -94,33 +106,52 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
             linewidths=0.7,
             zorder=4,
         )
-        x_txt = pt["exp_bp"] * (1.14 if pt["dx"] >= 0 else 0.42)
-        ax1.text(
-            x_txt,
-            pt["val"] + pt["dy"],
+        xytext, ha, use_arrow = panel_a_pos.get(pt["name"], ((10, 0), "left", False))
+        ax1.annotate(
             pt["name"],
-            fontsize=8.5,
+            xy=(pt["exp_bp"], pt["val"]),
+            xytext=xytext,
+            textcoords="offset points",
+            fontsize=8.3,
             fontweight="bold" if "Aksa" in pt["name"] and "Random" not in pt["name"] else "normal",
             color=pt["color"],
+            ha=ha,
             va="center",
+            bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82),
+            arrowprops=dict(arrowstyle="-", color=pt["color"], lw=0.7, alpha=0.65) if use_arrow else None,
+            zorder=5,
         )
 
     ymin = min(p["val"] for p in points) - 0.045
-    ymax = max(p["val"] for p in points) + 0.045
+    ymax = max(p["val"] for p in points) + 0.055
     ax1.set_xscale("log")
-    ax1.set_xlim(0.24, 12.0)
+    ax1.set_xlim(0.24, 13.0)
     ax1.set_ylim(ymin, ymax)
     ax1.set_xlabel("Tier-2 Expert Optimizer State (Bytes / Param, log scale)")
     ax1.set_ylabel("Validation Loss (lower is better)")
     ax1.set_title("(a) Memory-Quality Pareto Frontier (200M Mixtral MoE)")
     ax1.annotate(
-        "Better\n(lower loss,\nless memory)",
-        xy=(0.28, ymin + 0.03),
-        xytext=(0.55, ymin + 0.015),
+        "Better (lower loss,\nless memory)",
+        xy=(1.5, ymin + 0.03),
+        xytext=(3.8, ymin + 0.065),
         fontsize=8,
         color="#0F766E",
+        ha="center",
+        bbox=dict(boxstyle="round,pad=0.22", fc="#F0FDFA", ec="#99F6E4", lw=0.8),
         arrowprops=dict(arrowstyle="->", color="#0F766E", lw=1.2),
     )
+
+    # Hand-tuned non-overlapping label offsets (points) for Panel B (Speed-Quality)
+    panel_b_pos: dict[str, tuple[tuple[int, int], str, bool]] = {
+        "GaLore (r=16)": ((10, 0), "left", False),
+        "Fira (r=16)": ((10, 0), "left", False),
+        "Aksa-Random": ((-6, 15), "right", True),
+        "AdamW (FP32)": ((-6, 14), "right", False),
+        "Muon + 8-bit AdamW": ((10, -8), "left", True),
+        "Aksa (Pure)": ((0, -24), "center", True),
+        "APOLLO (r=16)": ((-10, 0), "right", False),
+        "Aksa + Muon/8-bit": ((12, 0), "left", False),
+    }
 
     # Panel B: Val Loss vs A100 Throughput (tok/s)
     for pt in points:
@@ -145,27 +176,23 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
             linewidths=0.7,
             zorder=4,
         )
-        dx_k = 0.35 if pt["tok_s"] < 21000 else -4.6
-        dy_k = pt["dy"]
-        if pt["name"] == "Aksa-Random":
-            dy_k = 0.015
-        elif pt["name"] == "APOLLO (r=16)":
-            dx_k = -4.2
-            dy_k = 0.014
-        elif pt["name"] == "Muon + 8-bit AdamW":
-            dx_k = -0.2
-            dy_k = 0.022
-        ax2.text(
-            pt["tok_s"] / 1000.0 + dx_k,
-            pt["val"] + dy_k,
+        xytext, ha, use_arrow = panel_b_pos.get(pt["name"], ((10, 0), "left", False))
+        ax2.annotate(
             pt["name"],
-            fontsize=8.5,
+            xy=(pt["tok_s"] / 1000.0, pt["val"]),
+            xytext=xytext,
+            textcoords="offset points",
+            fontsize=8.3,
             fontweight="bold" if "Aksa" in pt["name"] and "Random" not in pt["name"] else "normal",
             color=pt["color"],
+            ha=ha,
             va="center",
+            bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.82),
+            arrowprops=dict(arrowstyle="-", color=pt["color"], lw=0.7, alpha=0.65) if use_arrow else None,
+            zorder=5,
         )
 
-    ax2.set_xlim(7.5, 25.5)
+    ax2.set_xlim(7.2, 26.2)
     ax2.set_ylim(ymin, ymax)
     ax2.set_xlabel("Measured A100-SXM4-40GB Throughput (k tok/s)")
     ax2.set_ylabel("Validation Loss (lower is better)")
@@ -208,7 +235,8 @@ def plot_fig2_sensitivity(sens_json: Path) -> None:
     ax1.set_xscale("log", base=2)
     ax1.set_xticks(ranks)
     ax1.set_xticklabels([str(r) for r in ranks])
-    ax1.set_ylim(5.32, 5.42)
+    ax1.set_xlim(5.8, 92.0)
+    ax1.set_ylim(5.32, 5.415)
     ax1.set_xlabel("Two-Sided Triangular Core Rank $r$ ($\\lambda_{\\mathrm{tail}} = 0.5$)")
     ax1.set_ylabel("Validation Loss (lower is better)")
     ax1.set_title("(a) Core Rank Sensitivity (Stable Across $8\\times$ Rank Range)")
@@ -220,8 +248,10 @@ def plot_fig2_sensitivity(sens_json: Path) -> None:
     best_idx = int(min(range(len(t_vals)), key=lambda i: t_vals[i]))
     ax2.scatter([tails[best_idx]], [t_vals[best_idx]], s=180, marker="*", color="#DC2626", zorder=5, label=f"Optimum ($\\lambda_{{tail}}={tails[best_idx]}$)")
     for x, y in zip(tails, t_vals):
-        ax2.annotate(f"{y:.3f}", (x, y), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8, color="#134E4A")
-    ax2.set_ylim(5.30, 5.98)
+        ox, oy = (18, 6) if abs(x - 0.25) < 1e-6 else (0, 10)
+        ax2.annotate(f"{y:.3f}", (x, y), textcoords="offset points", xytext=(ox, oy), ha="center", fontsize=8.3, color="#134E4A")
+    ax2.set_xlim(-0.08, 1.08)
+    ax2.set_ylim(5.30, 5.99)
     ax2.set_xlabel("Zero-Byte Residual Tail Scale $\\lambda_{\\mathrm{tail}}$ ($r = 16$, $0.519$ B/p constant)")
     ax2.set_ylabel("Validation Loss (lower is better)")
     ax2.set_title("(b) Zero-Byte Orthogonal Residual Tail Ablation")
