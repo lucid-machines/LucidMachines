@@ -71,7 +71,7 @@ const researchPapers = [
     pdfHref: "/papers/aksa.pdf",
     sourceHref: "https://github.com/lucid-machines/aksa",
     contact: "founder@lucidmachines.co",
-    bibtex: `@article{bhardwaj2026aksa,\n  title={Aksa: Activation-Guided Sub-Byte Optimization for Sparse Mixture-of-Experts},\n  author={Bhardwaj, Yash},\n  journal={Preprint},\n  year={2026},\n  url={https://github.com/lucid-machines/aksa}\n}`,
+    bibtex: `@article{bharadwaj2026aksa,\n  title={Aksa: Activation-Guided Sub-Byte Optimization for Sparse Mixture-of-Experts},\n  author={Bharadwaj, Yash},\n  journal={Preprint},\n  year={2026},\n  url={https://github.com/lucid-machines/aksa}\n}`,
   },
   {
     id: "triune",
@@ -83,7 +83,7 @@ const researchPapers = [
     pdfHref: "/papers/triune_architecture.pdf",
     sourceHref: `${repository}/tree/main/papers/paper2_triune_systems`,
     contact: "founder@lucidmachines.co",
-    bibtex: `@misc{bhardwaj2026triune,\n  title={Triune: A Memory-Virtualizing and Constant-State Transformer Architecture for Long-Context Autoregressive Models},\n  author={Bhardwaj, Yash},\n  note={Lucid Machines Preprint (CC BY 4.0)},\n  year={2026}\n}`,
+    bibtex: `@misc{bharadwaj2026triune,\n  title={Triune: A Memory-Virtualizing and Constant-State Transformer Architecture for Long-Context Autoregressive Models},\n  author={Bharadwaj, Yash},\n  note={Lucid Machines Preprint (CC BY 4.0)},\n  year={2026}\n}`,
   },
 ];
 
