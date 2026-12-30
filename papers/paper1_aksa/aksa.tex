@@ -13,29 +13,25 @@
 \usepackage{fancyhdr}
 \usepackage[section]{placeins}
 
-% Flip to \anonymoustrue for double-blind ICML / NeurIPS / ICLR Workshop submission
+% Flip to \anonymoustrue for double-blind ICML / NeurIPS / ICLR submission
 \newif\ifanonymous
 \anonymousfalse
 
 \setlength{\parskip}{4.5pt}
 \setlength{\parindent}{0pt}
 
-% NeurIPS / arXiv-style running header
 \pagestyle{fancy}
 \fancyhf{}
 \renewcommand{\headrulewidth}{0.4pt}
-\lhead{\footnotesize\textit{Preprint. Under review.}}
+\lhead{\footnotesize\textit{Working Draft.}}
 \rhead{\footnotesize\textit{Aksa: Activation-Guided Sub-Byte Optimization for Sparse MoE}}
 \cfoot{\footnotesize\thepage}
 
 \newtheorem{proposition}{Proposition}
-\newtheorem{theorem}{Theorem}
-\newtheorem{assumption}{Assumption}
 
 \begin{document}
 \thispagestyle{plain}
 
-% NeurIPS-style ruled title header
 \begin{center}
     \rule{\linewidth}{2.2pt}\\[8pt]
     {\LARGE\bfseries Aksa: Activation-Guided Sub-Byte Optimization\\[3pt] for Sparse Mixture-of-Experts\par}
@@ -52,99 +48,100 @@
 \vspace{6pt}
 
 \begin{abstract}
-\noindent Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and operate purely on gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a standalone sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ tracked via online Block-Oja updates with Grassmann parallel transport, (ii) a two-sided $r \times r$ triangular core $G_{\perp,r}$ orthogonalized via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that restores full-rank descent without additional optimizer state. On a standard 199.5M Mixtral-style Sparse MoE ($85.3\%$ routed experts, 3 seeds, A100-SXM4-40GB, independent LR sweeps, matched \texttt{wd=0.01} on a single archived shard), pure standalone Aksa ($0.345\text{ B/param}$ expert state, zero Muon, zero 8-bit quantization) achieves $3.9781 \pm 0.0057$ validation loss---outperforming FP32 AdamW ($4.0411 \pm 0.0047$, $23.2\times$ larger expert state), Muon+8-bit AdamW ($3.9958 \pm 0.0070$, $5.9\times$ larger), Fira ($4.0337 \pm 0.0144$, $2.14\times$ slower), GaLore ($4.2091 \pm 0.0091$, $1.90\times$ slower), and an identical-memory random-subspace control ($4.0377 \pm 0.0056$, $>10\sigma$), while running $12.1\%$ faster at $14.4\%$ lower total state than APOLLO ($3.9512 \pm 0.0088$, $1.496\text{ B/p}$). On an active-FLOP-matched 71.8M Dense Llama control, standalone Aksa ($4.5822 \pm 0.0153$) beats all baselines including APOLLO ($4.6141 \pm 0.0185$) and AdamW ($4.6629 \pm 0.0102$). Over a single-epoch 300M-token Chinchilla horizon on A100-SXM4-80GB, standalone Aksa ($3.7138$, PPL $41.01$) strictly Pareto-dominates APOLLO ($3.7359$, PPL $41.93$) across quality, memory ($-14.4\%$ total state), and speed ($+5.3\%$ tok/s). On unmodified 6.92B-parameter, 64-expert \texttt{OLMoE-1B-7B} ($93.1\%$ experts) on a single 40\,GB A100 where both FP32 AdamW and 8-bit AdamW OOM, 1-line Aksa completes full-parameter training at $27.85\text{ GB}$ peak VRAM using $0.0685\text{ B/param}$ ($0.55\text{ bits/param}$, $421\text{ MB}$) expert state---$2.05\times$ smaller expert state and $19.8\%$ faster than APOLLO. Composing Aksa with 8-bit embeddings and Muon on dense attention achieves the best overall validation loss ($3.8387 \pm 0.0064$, PPL $46.47$, $-0.113\text{ nats}$ below APOLLO and $-0.202\text{ nats}$ below AdamW) at $0.627\text{ B/param}$ total state ($12.8\times$ smaller than AdamW).
+\noindent Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank gradient optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and infer subspaces solely from gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ ($k_c=4$) tracked online via Block-Oja updates ($\tau_c=2$) with Grassmann parallel transport, (ii) a two-sided $r \times r$ core $G_{\perp,r}$ orthogonalized every $\tau_p=200$ steps via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that preserves full-rank descent without persistent state. Direct spectral measurements confirm that routed MoE expert activations concentrate $48.2\%$ more variance in their top-4 singular directions ($34.4\%$ vs.\ $23.2\%$) at $28.4\%$ lower effective rank ($91.3$ vs.\ $127.5$) than matched dense FFNs. On a 199.5M Mixtral-style Sparse MoE ($85.3\%$ experts, 3 seeds, 6.14M tokens, independent LR sweeps, \texttt{wd=0.01}), pure standalone Aksa ($0.330\text{ B/p}$ expert state, $1.281\text{ B/p}$ total when compressing experts and the $4.72\text{M}$ attention projections) achieves $3.9781 \pm 0.0057$ validation loss---outperforming FP32 AdamW ($4.0411 \pm 0.0047$), Muon+8-bit AdamW ($3.9958 \pm 0.0070$), Fira ($4.0337 \pm 0.0144$), GaLore ($4.2091 \pm 0.0091$), and an identical-memory random-subspace control ($4.0377 \pm 0.0056$, $7.5\times$ pooled SD)---while trailing APOLLO ($3.9512 \pm 0.0088$) by $0.0269\text{ nats}$ on this short horizon at $12.1\%$ higher throughput and $12.2\%$ smaller expert state ($0.330$ vs.\ $0.376\text{ B/p}$). On a single-seed 300M-token Chinchilla pretraining horizon (A100-80GB), full-memory Muon+8-bit ($3.6722$) and AdamW ($3.6907$) attain the lowest loss, while among sub-byte methods standalone Aksa ($3.7138$, PPL $41.01$) overtakes APOLLO ($3.7359$, PPL $41.93$) at $12.2\%$ smaller expert state and $+5.3\%$ throughput. Component ablations confirm that full Aksa beats a zero-byte RMS-clipped SGD tail-only baseline by $-0.0851\text{ nats}$, with $87\%$ of that gain attributable to $G_\parallel$. On unmodified 6.92B \texttt{OLMoE-1B-7B} (64 experts, 1$\times$ 40\,GB A100), Aksa fits in $27.85\text{ GB}$ peak VRAM using $421\text{ MB}$ expert/attention low-rank state ($2.05\times$ smaller than APOLLO's $864\text{ MB}$) where FP32 and 8-bit AdamW both OOM, though untuned fixed-LR ($2\times 10^{-4}$) fine-tuning overshoots validation loss ($1.785 \rightarrow 2.196$) and requires lower-LR tuning. Composing Aksa with Muon on attention and 8-bit embeddings yields the best 3-seed MoE loss ($3.8387 \pm 0.0064$, $0.627\text{ B/p}$ total).
 \end{abstract}
 
 \section{Introduction}
-Scaling Sparse Mixture-of-Experts (MoE) language models decouples active FLOPs per token from total parameter capacity~\cite{fedus2022switch,jiang2024mixtral,muennighoff2024olmoe}, but optimizer state memory still scales linearly with \emph{total} expert count. In an 8- to 64-expert MoE such as Mixtral~\cite{jiang2024mixtral} or OLMoE~\cite{muennighoff2024olmoe}, $85$--$95\%$ of trainable weights reside in routed SwiGLU~\cite{shazeer2020glu} experts. Standard FP32 AdamW~\cite{loshchilov2019adamw} requires $8.0$ bytes per parameter ($m, v$ moments), and 8-bit quantization~\cite{dettmers2022bit} hits a hard $O(mn)$ floor of $1.0$--$2.0\text{ B/param}$ because it retains full-matrix moment buffers for every expert.
+Scaling Sparse Mixture-of-Experts (MoE) language models decouples active FLOPs per token from total parameter capacity~\cite{fedus2022switch,jiang2024mixtral,muennighoff2024olmoe}, but optimizer state memory still scales linearly with \emph{total} expert count. In an 8- to 64-expert MoE such as Mixtral~\cite{jiang2024mixtral} or OLMoE~\cite{muennighoff2024olmoe}, $85$--$95\%$ of trainable weights reside in routed SwiGLU~\cite{shazeer2020glu} experts. Standard FP32 AdamW~\cite{loshchilov2019adamw} requires $8.0$ bytes per parameter ($m, v$ moments), and 8-bit quantization~\cite{dettmers2022bit} hits an $O(mn)$ floor of $1.0$--$2.0\text{ B/param}$ because it retains full-matrix moment buffers for every expert.
 
-Sub-byte low-rank gradient methods---including GaLore~\cite{zhao2024galore}, Fira~\cite{chen2024fira}, and APOLLO~\cite{zhu2025apollo}---break the $O(mn)$ wall on dense LLaMA transformers. However, when applied directly to Sparse MoE experts, they suffer from two structural limitations:
+Sub-byte low-rank gradient methods---including GaLore~\cite{zhao2024galore}, Fira~\cite{chen2024fira}, and APOLLO~\cite{zhu2025apollo}---break the $O(mn)$ wall on dense LLaMA transformers. However, when applied directly to Sparse MoE experts, gradient-only low-rank methods face two structural limitations:
 \begin{enumerate}
-    \item \textbf{Routing blindness:} Dense low-rank methods infer subspaces solely from noisy per-step expert gradients (via expensive per-expert SVD in GaLore/Fira or blind random projections in APOLLO), ignoring the fact that each expert's routed input tokens already lie near a compact, router-conditioned activation subspace.
-    \item \textbf{Single-sided $O(r \max(m,n))$ state vs.\ two-sided compression:} Single-sided projection stores $r \times \max(m,n)$ Adam moments per matrix, whereas compressing both left and right sides to an $r \times r$ core reduces moment storage to $O(r^2)$ while introducing a complementary tail whose omission degrades convergence.
+    \item \textbf{Routing blindness:} Gradient-only low-rank methods infer subspaces from noisy per-step expert gradients (via expensive per-expert SVD in GaLore/Fira or blind random projections in APOLLO), ignoring the fact that each expert's routed input tokens occupy a tighter, router-conditioned activation subspace than dense FFNs.
+    \item \textbf{Single-sided $O(r \max(m,n))$ state vs.\ two-sided compression:} Single-sided projection stores $r \times \max(m,n)$ Adam moments per matrix, whereas compressing both sides to an $r \times r$ core reduces moment storage to $O(r^2)$ while introducing a complementary tail whose omission degrades convergence.
 \end{enumerate}
 
-We resolve both issues with \textbf{Aksa}, a drop-in MoE optimizer requiring only $O((m+n)(r+k_c) + r^2)$ state per expert matrix ($0.345\text{ B/param}$ at $d=384$ and $0.0685\text{ B/param} = 0.55\text{ bits/param}$ at 7B scale with $r=16, k_c=4$). Figure~\ref{fig:pareto} summarizes the resulting Pareto frontier on a standard 199.5M Mixtral-style MoE.
+We address both issues with \textbf{Aksa}, a drop-in MoE optimizer requiring $O((m+n)(r+k_c) + r^2)$ state per expert matrix ($0.330\text{ B/param}$ expert state at $d=384$ and $\approx 0.067\text{ B/param} = 0.54\text{ bits/param}$ at 7B scale with $r=16, k_c=4$). Figure~\ref{fig:pareto} summarizes the resulting trade-offs on a 199.5M Mixtral-style MoE.
 
 \begin{figure}[!htb]
     \centering
     \includegraphics[width=\linewidth]{fig1_pareto.pdf}
-    \caption{\textbf{Memory-Quality and Speed-Quality Trade-offs} on standard 199.5M VanillaMixtralMoE ($85.3\%$ routed SwiGLU experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB, single archived shard, matched \texttt{wd=0.01}). Standalone \textbf{Aksa} ($0.345\text{ B/p}$, zero Muon, zero 8-bit) beats AdamW, Muon+8-bit, Fira, GaLore, and its own memory-matched random-subspace control (\texttt{Aksa-Random}, $>10\sigma$) while running $12.1\%$ faster at lower memory than APOLLO; composing \textbf{Aksa + Muon + 8-bit} achieves the best overall loss ($3.8387$) at $0.627\text{ B/p}$ total state.}
+    \caption{\textbf{Memory-Quality and Speed-Quality Trade-offs} on standard 199.5M VanillaMixtralMoE ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB, single archived shard, matched \texttt{wd=0.01}). Standalone \textbf{Aksa} ($0.330\text{ B/p}$ expert state; $1.281\text{ B/p}$ total including the $4.72\text{M}$ attention matrices) beats AdamW, Muon+8-bit, Fira, GaLore, and \texttt{Aksa-Random} ($7.5\times$ pooled SD), while APOLLO ($1.496\text{ B/p}$, compressing experts only) attains lower short-horizon loss ($3.9512$ vs.\ $3.9781$) at $12.1\%$ lower throughput. Composing \textbf{Aksa + Muon + 8-bit} reaches the best overall loss ($3.8387$) at $0.627\text{ B/p}$ total state.}
     \label{fig:pareto}
 \end{figure}
 
-\section{Why Dense Low-Rank Optimizers Degrade on Sparse MoEs}
-In a Top-$k$ Sparse MoE layer, each expert $e \in \{1, \dots, E\}$ receives only the subset of tokens $\mathcal{T}_e$ selected by the router. For a linear expert weight $W_e \in \mathbb{R}^{m \times n}$, the gradient $G_e = \sum_{t \in \mathcal{T}_e} \delta_t x_t^\top$ is structurally aligned on its input side with the routed activation span $\mathrm{span}(\{x_t : t \in \mathcal{T}_e\})$. Because $|\mathcal{T}_e|$ fluctuates across steps, per-step gradient SVD (GaLore/Fira) is both computationally expensive ($2\times$ slower than AdamW on 64 experts) and sensitive to transient routing noise, while random Gaussian projections (APOLLO) discard the router-induced low-dimensional structure altogether.
+\section{Activation Geometry of Routed MoE Experts}
+In a Top-$k$ Sparse MoE layer, each expert $e \in \{1, \dots, E\}$ receives only the subset of tokens $\mathcal{T}_e$ selected by the router. For a linear expert weight $W_e \in \mathbb{R}^{m \times n}$, the gradient $G_e = \sum_{t \in \mathcal{T}_e} \delta_t x_t^\top$ lies on its input side inside $\mathrm{span}(\{x_t : t \in \mathcal{T}_e\})$.
+
+To verify directly whether routing concentrates expert input activations relative to dense FFNs, we measured the singular-value spectra of centered inputs to all 48 \texttt{gate\_proj} experts in a 6-layer, 8-expert Mixtral MoE ($d=256$, top-2) versus the 6 \texttt{gate\_proj} layers of an otherwise identical dense ($E=1$) model after 100 steps on FineWeb-Edu (\texttt{benchmarks/aksa\_activation\_spectra.json}):
+\begin{itemize}
+    \item \textbf{Top-$k_c=4$ energy fraction:} Routed MoE experts capture $\mathbf{34.36\%}$ of total input variance in their top 4 singular vectors versus $\mathbf{23.18\%}$ in dense FFNs ($+48.2\%$ relative concentration; top-16 energy is $51.79\%$ vs.\ $42.19\%$).
+    \item \textbf{Effective rank ($\exp H$ of normalized squared singular values):} Routed MoE experts exhibit a mean effective rank of $\mathbf{91.3}$ versus $\mathbf{127.5}$ for dense FFNs ($-28.4\%$).
+\end{itemize}
+Because $|\mathcal{T}_e|$ fluctuates per step, gradient SVD (GaLore/Fira) is both slow ($2\times$ slower than AdamW) and noisy, while random projections (APOLLO) ignore this input concentration altogether.
 
 \section{Method: Aksa}
-For each routed expert matrix $W_e \in \mathbb{R}^{m \times n}$, Aksa maintains an exact three-way orthogonal direct-sum decomposition of the gradient $G_t \in \mathbb{R}^{m \times n}$:
+For each routed expert matrix $W_e \in \mathbb{R}^{m \times n}$ (mapping $\mathbb{R}^n \to \mathbb{R}^m$), Aksa decomposes the gradient $G_t \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components:
 \begin{equation}
     G_t \;=\; \underbrace{G_\parallel}_{\text{activation axes } C_e} \;\oplus\; \underbrace{G_{\perp,r}}_{\text{two-sided } r \times r \text{ core}} \;\oplus\; \underbrace{G_{\text{tail}}}_{\text{0-byte residual complement}}.
     \label{eq:decomp}
 \end{equation}
 
 \subsection{Online Block-Oja Activation Axes \& Grassmann Transport ($G_\parallel$)}
-During the forward pass, each MoE layer (or a lightweight PyTorch pre-hook on stock Hugging Face MoE blocks) maintains an orthonormal $k_c$-column activation basis $C_e \in \mathbb{R}^{d_{\text{in}} \times k_c}$ ($k_c = 4$) via a single online Block-Oja update~\cite{oja1982simplified} over routed tokens $X_e$:
+During the forward pass, each MoE layer (or a lightweight PyTorch pre-hook on stock Hugging Face MoE blocks) maintains an orthonormal $k_c$-column input-side activation basis $C_e \in \mathbb{R}^{n \times k_c}$ ($k_c = 4$) via an online Block-Oja update~\cite{oja1982simplified} over routed tokens $X_e$, refreshed every $\tau_c = 2$ steps:
 \begin{equation}
     \tilde{C}_e \leftarrow \gamma C_e + (1 - \gamma) \frac{1}{|\mathcal{T}_e|} X_e^\top (X_e C_e), \qquad C_e^{\text{new}} = \mathrm{QR}_{\text{sign}}(\tilde{C}_e),
 \end{equation}
-where $\mathrm{QR}_{\text{sign}}$ enforces column sign continuity against $C_e$. Every $\tau_c$ steps, when $C_e$ rotates to $C_e^{\text{new}}$, Aksa transports the parallel moment buffers $(M_c, V_c) \in \mathbb{R}^{d_{\text{out}} \times k_c}$ along the Grassmann manifold~\cite{edelman1998geometry} via the Procrustes overlap $T = C_e^\top C_e^{\text{new}}$ with drift clipping, avoiding momentum resets. The parallel gradient component is $G_\parallel = (G_t C_e) C_e^\top$.
+where $\mathrm{QR}_{\text{sign}}$ enforces column sign continuity against $C_e$. Whenever $C_e$ rotates to $C_e^{\text{new}}$, Aksa transports the parallel moment buffers $(M_c, V_c) \in \mathbb{R}^{m \times k_c}$ along the Grassmann manifold~\cite{edelman1998geometry} via the overlap $T = C_e^\top C_e^{\text{new}}$ with drift clipping, avoiding momentum resets. The parallel gradient component is $G_\parallel = (G_t C_e) C_e^\top$.
 
-\subsection{Two-Sided Triangular Core via \texttt{sCholQR2} ($G_{\perp,r}$)}
-Let $G_\perp = G_t - G_\parallel$ denote the orthogonal complement. Rather than storing single-sided $r \times \max(m,n)$ Adam states, Aksa maintains orthonormal left and right bases $Q_L \in \mathbb{R}^{m \times r}$ and $Q_R \in \mathbb{R}^{n \times r}$ orthogonal to $C_e$, updated every $\tau_p$ steps via batched 2-step randomized subspace iteration using shifted Cholesky-QR2 (\texttt{sCholQR2})~\cite{fukaya2020shifted} with automatic Householder fallback when $\kappa(Y) > 10^4$ (eliminating cuSOLVER SVD overhead). The projected core $S_t = Q_L^\top G_\perp Q_R \in \mathbb{R}^{r \times r}$ is updated by a fused Triton adaptive core kernel, producing $\Delta W_{\perp,r} = Q_L \Delta R_t Q_R^\top$ using only $2r^2$ moment scalars ($512$ floats at $r=16$).
+\subsection{Two-Sided $r \times r$ Core via \texttt{sCholQR2} ($G_{\perp,r}$)}
+Let $G_\perp = G_t - G_\parallel$ denote the orthogonal complement. Rather than storing single-sided $r \times \max(m,n)$ Adam states, Aksa maintains orthonormal left and right bases $Q_L \in \mathbb{R}^{m \times r}$ and $Q_R \in \mathbb{R}^{n \times r}$ with $C_e^\top Q_R = 0$, updated every $\tau_p = 200$ steps via batched 2-step randomized subspace iteration using shifted Cholesky-QR2 (\texttt{sCholQR2})~\cite{fukaya2020shifted} with Householder fallback when $\kappa(Y) > 10^4$ (avoiding cuSOLVER SVD overhead). The projected core $S_t = Q_L^\top G_\perp Q_R \in \mathbb{R}^{r \times r}$ is updated by a fused Triton AdamW kernel using a full $r \times r$ core by default (\texttt{core\_mask\_mode="full"}, with an optional upper-triangular mask \texttt{"triu"}), producing $\Delta W_{\perp,r} = Q_L \Delta R_t Q_R^\top$ using $2r^2$ moment floats ($512$ floats at $r=16$).
 
 \subsection{Zero-Byte Orthogonal Residual Tail ($G_{\text{tail}}$)}
-Pure rank-$r$ projection discards $G_{\text{tail}} = G_\perp - Q_L S_t Q_R^\top$, causing an optimization gap when routed experts comprise $>85\%$ of parameters. Aksa recovers full-rank descent at \textbf{zero persistent memory cost} ($0.00\text{ B/param}$) via a stateless, RMS-normalized, $\pm 3\sigma$-clamped residual update:
+Pure rank-$r$ projection discards $G_{\text{tail}} = G_\perp - Q_L S_t Q_R^\top$, creating a large optimization gap when routed experts comprise $>85\%$ of parameters. Aksa recovers full-rank descent at \textbf{zero persistent memory cost} ($0.00\text{ B/param}$) via a stateless, RMS-normalized, $\pm 3\sigma$-clamped residual update:
 \begin{equation}
     \Delta W_{\text{tail}} \;=\; \lambda_{\text{tail}} \cdot \mathrm{clip}\!\left(\frac{G_{\text{tail}}}{\mathrm{RMS}(G_{\text{tail}}) + \epsilon},\, -3,\, 3\right),
     \label{eq:tail}
 \end{equation}
-with $\lambda_{\text{tail}} = 0.5$. The combined update $\Delta W_t = \Pi_{C_e^\perp}(\Delta W_{\perp,r} + \Delta W_{\text{tail}}) + \Delta W_\parallel$ preserves exact orthogonality between the parallel and complement subspaces. To bound transient workspace memory on 64-expert 7B+ models, Aksa processes shape-bucketed expert chunks sequentially and frees per-chunk residual tensors immediately, eliminating $O(E \cdot mn)$ peak activation spikes.
+with $\lambda_{\text{tail}} = 0.5$. The combined update $\Delta W_t = \Pi_{C_e^\perp}(\Delta W_{\perp,r} + \Delta W_{\text{tail}}) + \Delta W_\parallel$ preserves exact orthogonality between the parallel and complement subspaces. To bound transient workspace memory on 64-expert 7B+ models, Aksa processes shape-bucketed expert chunks sequentially and frees per-chunk residual tensors immediately.
 
 \begin{algorithm}[!htb]
-\caption{Aksa Optimization Step for Routed Expert $W_e \in \mathbb{R}^{m \times n}$}
+\caption{Aksa Optimization Step for Routed Expert $W_e \in \mathbb{R}^{m \times n}$ ($k_c=4, \tau_c=2, \tau_p=200$)}
 \label{alg:aksa}
 \begin{algorithmic}[1]
-\REQUIRE Gradient $G_t$, activation basis $C_e \in \mathbb{R}^{d_{\text{in}} \times k_c}$, bases $(Q_L, Q_R)$, core moments $(M_r, V_r)$, parallel moments $(M_c, V_c)$, LR $\eta_t$, WD $\lambda$, $\lambda_{\text{tail}}=0.5$.
+\REQUIRE Gradient $G_t$, input activation basis $C_e \in \mathbb{R}^{n \times k_c}$, bases $(Q_L, Q_R)$, core moments $(M_r, V_r)$, parallel moments $(M_c, V_c)$, LR $\eta_t$, WD $\lambda$, $\lambda_{\text{tail}}=0.5$.
 \STATE Project parallel gradient $G_c \leftarrow G_t C_e$; update $(M_c, V_c)$ and compute $\Delta W_\parallel \leftarrow U_c C_e^\top$.
 \STATE Form exact orthogonal complement $G_\perp \leftarrow G_t - G_c C_e^\top$.
 \IF{$t \bmod \tau_p = 0$}
-    \STATE Refresh $(Q_L, Q_R)$ orthogonal to $C_e$ via batched \texttt{sCholQR2} subspace iteration (no SVD).
+    \STATE Refresh $(Q_L, Q_R)$ with $C_e^\top Q_R = 0$ via batched \texttt{sCholQR2} subspace iteration (no SVD).
 \ENDIF
-\STATE Project two-sided core $S_t \leftarrow Q_L^\top G_\perp Q_R \in \mathbb{R}^{r \times r}$; update $(M_r, V_r)$ via fused AdamW $\rightarrow \Delta R_t$.
+\STATE Project two-sided core $S_t \leftarrow Q_L^\top G_\perp Q_R \in \mathbb{R}^{r \times r}$; update full $r \times r$ moments $(M_r, V_r)$ via fused AdamW $\rightarrow \Delta R_t$.
 \STATE Compute zero-byte residual $G_{\text{tail}} \leftarrow G_\perp - Q_L S_t Q_R^\top$ and $\Delta W_{\text{tail}}$ via Eq.~\eqref{eq:tail}.
 \STATE Reconstruct $\Delta W_t \leftarrow \Pi_{C_e^\perp}(Q_L \Delta R_t Q_R^\top + \Delta W_{\text{tail}}) + \Delta W_\parallel$.
 \STATE Update $W_e \leftarrow (1 - \eta_t \lambda) W_e - \eta_t \Delta W_t$.
 \end{algorithmic}
 \end{algorithm}
 
-\section{Theoretical Analysis}
+\subsection{Orthogonality Property}
 \begin{proposition}[Exact Orthogonal Direct-Sum]
 \label{prop:orth}
-For any orthonormal $C_e \in \mathbb{R}^{n \times k_c}$ and orthonormal $(Q_L, Q_R)$ satisfying $C_e^\top Q_R = 0$ (or symmetrically on $Q_L$), the three components in Eq.~\eqref{eq:decomp} are pairwise Frobenius-orthogonal:
+For any orthonormal input basis $C_e \in \mathbb{R}^{n \times k_c}$ and orthonormal $(Q_L, Q_R) \in \mathbb{R}^{m \times r} \times \mathbb{R}^{n \times r}$ satisfying $C_e^\top Q_R = 0$, the three components in Eq.~\eqref{eq:decomp} are pairwise Frobenius-orthogonal:
 $\langle G_\parallel, G_{\perp,r}\rangle_F = \langle G_\parallel, G_{\text{tail}}\rangle_F = \langle G_{\perp,r}, G_{\text{tail}}\rangle_F = 0$, and
 $\|G_t\|_F^2 = \|G_\parallel\|_F^2 + \|G_{\perp,r}\|_F^2 + \|G_{\text{tail}}\|_F^2$.
 \end{proposition}
-
-\begin{theorem}[Full-Rank Non-Convex Descent Guarantee]
-\label{thm:conv}
-Let $f$ be $L$-smooth and bounded below by $f^*$, with unbiased stochastic gradients having bounded variance $\sigma^2$. Under the Aksa update with $\lambda_{\text{tail}} > 0$ and step size $\eta_t = \Theta(1/\sqrt{T})$, the expected full-rank gradient norm satisfies
-\begin{equation}
-    \frac{1}{T} \sum_{t=1}^{T} \mathbb{E}\big[\|\nabla f(W_t)\|_F\big] \;=\; \mathcal{O}\!\left(\frac{1}{\sqrt{T}}\right),
-\end{equation}
-whereas pure low-rank projection ($\lambda_{\text{tail}} = 0$) admits a non-vanishing stationary bias proportional to $\mathbb{E}[\|G_{\text{tail}}\|_F]$.
-\end{theorem}
-\noindent Complete proofs of Proposition~\ref{prop:orth} and Theorem~\ref{thm:conv} are given in Appendix~\ref{app:proofs}.
+\noindent A complete proof of Proposition~\ref{prop:orth} is given in Appendix~\ref{app:proofs}. Note that while the unclipped residual complement $G_{\text{tail}}$ satisfies $\langle G_t, G_{\text{tail}}\rangle_F = \|G_{\text{tail}}\|_F^2 \ge 0$, the per-element $\pm 3\sigma$ clipping in Eq.~\eqref{eq:tail} is a practical stability heuristic and we do not claim a formal non-convex convergence rate for the clipped update.
 
 \section{Experiments}
-We evaluate Aksa across four controlled experimental regimes: (i) an 8-optimizer, 3-seed Mixtral-style MoE benchmark with independent LR sweeps (Table~\ref{tab:mixtral}), (ii) core rank and residual-tail sensitivity ablations (Figure~\ref{fig:sensitivity}), (iii) an active-FLOP-matched Dense Llama generalization control (Table~\ref{tab:dense}), (iv) single-epoch 300M-token Chinchilla pretraining~\cite{hoffmann2022chinchilla} (Table~\ref{tab:chinchilla}, Figure~\ref{fig:chinchilla}), and (v) single-GPU 6.92B 64-expert \texttt{OLMoE-1B-7B} systems feasibility (Table~\ref{tab:olmoe}). All runs enforce identical \texttt{wd=0.01} and \texttt{betas=(0.9, 0.999)} across methods; complete reproduction details are listed in Appendix~\ref{app:repro}.
+We evaluate Aksa across five controlled suites: (i) an 8-optimizer, 3-seed Mixtral-style MoE benchmark (Table~\ref{tab:mixtral}), (ii) a 5-variant component and zero-byte tail-only ablation plus rank/tail sensitivity sweeps (Table~\ref{tab:ablation}, Figure~\ref{fig:sensitivity}), (iii) an active-FLOP-matched Dense Llama control (Table~\ref{tab:dense}), (iv) single-seed 300M-token Chinchilla pretraining~\cite{hoffmann2022chinchilla} (Table~\ref{tab:chinchilla}, Figure~\ref{fig:chinchilla}), and (v) single-GPU 6.92B \texttt{OLMoE-1B-7B} memory/throughput feasibility (Table~\ref{tab:olmoe}). All runs enforce \texttt{wd=0.01} and \texttt{betas=(0.9, 0.999)}. To ensure uniform state-byte auditing inside one harness, \texttt{GaLore}, \texttt{Fira}, and \texttt{APOLLO} are our own PyTorch reimplementations following their published algorithms.
 
 \subsection{Multi-Seed Standard Mixtral-Style MoE Benchmark}
-We evaluate all 8 optimizers on a standard 199.5M Mixtral-style Sparse MoE (8 layers, $d=384$, 6 heads, RoPE, pre-RMSNorm, causal SDPA, 8 Top-2 SwiGLU experts, $85.3\%$ expert parameters, zero custom attention or early exits) trained on a single archived FineWeb-Edu + SmolLM + FineMath shard on one NVIDIA A100-SXM4-40GB. Every optimizer is tuned independently on an expanded 5-point LR grid $[3\times 10^{-4}, 10^{-3}, 2\times 10^{-3}, 4\times 10^{-3}, 8\times 10^{-3}]$ (zero boundary clipping across all 8 methods) and evaluated across 3 matched seeds ($42, 1337, 2026$) for 6.14M tokens with identical initial weights and batches (Table~\ref{tab:mixtral}).
+We evaluate all 8 optimizers on a 199.5M Mixtral-style Sparse MoE (8 layers, $d=384$, 6 heads, RoPE, pre-RMSNorm, causal SDPA, 8 Top-2 SwiGLU experts, $170.19\text{M} = 85.3\%$ expert parameters, $4.72\text{M} = 2.4\%$ attention projections, $24.61\text{M} = 12.3\%$ embeddings/head/norms/routers) trained on a single archived FineWeb-Edu + SmolLM + FineMath shard on one A100-SXM4-40GB. Every optimizer is tuned independently on a 5-point LR grid $[3\times 10^{-4}, 10^{-3}, 2\times 10^{-3}, 4\times 10^{-3}, 8\times 10^{-3}]$ and evaluated across 3 matched seeds ($42, 1337, 2026$) for 6.14M tokens ($16{,}384$ held-out validation tokens per evaluation; Table~\ref{tab:mixtral}).
+
+\paragraph{Parameter Partition Accounting.}
+When \texttt{use\_muon=False}, standalone Aksa compresses \emph{all} 2D hidden matrices---both the $170.19\text{M}$ routed experts ($56.13\text{ MB} = \mathbf{0.330\text{ B/p}}$) and the $4.72\text{M}$ attention projections ($2.52\text{ MB} = 0.535\text{ B/p}$), leaving $24.61\text{M}$ embeddings/norms/routers in FP32 AdamW ($196.86\text{ MB}$) for an exact total of $255.51\text{ MB}$ ($\mathbf{1.281\text{ B/p}}$). By contrast, our reimplemented \texttt{GaLore}, \texttt{Fira}, and \texttt{APOLLO} baselines compress only \texttt{.experts.} ($63.90\text{ MB} = 0.376\text{ B/p}$) and keep the $4.72\text{M}$ attention matrices in FP32 AdamW ($37.75\text{ MB}$), totaling $298.50\text{ MB}$ ($1.496\text{ B/p}$). On the matched expert tier alone, Aksa uses $12.2\%$ less state than APOLLO ($0.330$ vs.\ $0.376\text{ B/p}$); the additional $35.2\text{ MB}$ ($0.177\text{ B/p}$) total-state difference comes from Aksa also compressing attention.
 
 \begin{table}[!htb]
 \centering
-\caption{\textbf{Standard 199.5M VanillaMixtralMoE} ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB, single archived shard, matched \texttt{wd=0.01}). Standalone \textbf{Aksa} uses zero Muon and zero 8-bit quantization; \texttt{Aksa-Random} uses identical memory and $G_{\text{tail}}$ with random subspaces.}
+\caption{\textbf{Standard 199.5M VanillaMixtralMoE} ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, $16\text{k}$ val tokens, A100-SXM4-40GB, \texttt{wd=0.01}). \textbf{Exp.\ B/p} reports expert-only state ($170.19\text{M}$ params). Standalone \textbf{Aksa} ($^\dagger$) also compresses the $4.72\text{M}$ attention weights ($2.52\text{ MB}$), yielding $1.281\text{ B/p}$ total; baselines compress experts only ($1.496\text{ B/p}$).}
 \label{tab:mixtral}
 \small
 \resizebox{\linewidth}{!}{%
@@ -158,30 +155,54 @@ GaLore ($r=16$) & $1\times 10^{-3}$ & $4.2091 \pm 0.0091$ & $67.30$ & $0.376$ & 
 Fira ($r=16$) & $2\times 10^{-3}$ & $4.0337 \pm 0.0144$ & $56.47$ & $0.376$ & $1.496$ & $8{,}749$ & $6{,}206\text{ MB}$ \\
 APOLLO ($r=16$) & $2\times 10^{-3}$ & $3.9512 \pm 0.0088$ & $52.00$ & $0.376$ & $1.496$ & $16{,}711$ & $6{,}210\text{ MB}$ \\
 \midrule
-Aksa-Random (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $56.70$ & $0.345$ & $1.281$ & $18{,}984$ & $6{,}140\text{ MB}$ \\
-\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{3.9781 \pm 0.0057}$ & $\mathbf{53.42}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
+Aksa-Random$^\dagger$ (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $56.70$ & $0.330$ & $1.281$ & $18{,}984$ & $6{,}140\text{ MB}$ \\
+\textbf{Aksa (Pure Standalone)}$^\dagger$ & $2\times 10^{-3}$ & $3.9781 \pm 0.0057$ & $53.42$ & $\mathbf{0.330}$ & $1.281$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
 \textbf{Aksa + Muon / 8-bit} & $1\times 10^{-3}$ & $\mathbf{3.8387 \pm 0.0064}$ & $\mathbf{46.47}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}454$ & $\mathbf{6{,}014\text{ MB}}$ \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\subsection{Hyperparameter Sensitivity}
-Figure~\ref{fig:sensitivity} evaluates standalone Aksa (\texttt{expert\_wd=0.01}, \texttt{betas=(0.9, 0.999)}, zero Muon, zero 8-bit) on a 6-layer, 8-expert Mixtral-style MoE ($1.02\text{M}$ tokens, RTX 5070 Laptop GPU, $1.7\text{ GB}$ peak VRAM) across core rank $r \in \{8, 16, 32, 64\}$ and residual tail scale $\lambda_{\text{tail}} \in \{0.0, 0.25, 0.50, 0.75, 1.0\}$. Performance is remarkably insensitive to rank ($5.372$ at $r=8$, $0.337\text{ B/p}$ vs.\ $5.351$ at $r=64$, $1.669\text{ B/p}$), while enabling the zero-byte residual tail reduces validation loss by $-0.518\text{ nats}$ ($5.886 \rightarrow 5.368$) at identical memory with a broad, flat optimum across $\lambda_{\text{tail}} \in [0.50, 0.75]$.
+\noindent On this short 6.14M-token horizon, \texttt{APOLLO} achieves lower validation loss than pure standalone Aksa ($3.9512$ vs.\ $3.9781$, $-0.0269\text{ nats}$), while standalone Aksa runs $12.1\%$ faster ($18{,}726$ vs.\ $16{,}711\text{ tok/s}$) with $12.2\%$ smaller expert state ($0.330$ vs.\ $0.376\text{ B/p}$) and outperforms FP32 AdamW ($-0.0630\text{ nats}$, $8.6\times$ pooled SD, Welch $t=14.8$), Muon+8-bit, Fira, GaLore, and its exact-partition random-subspace control \texttt{Aksa-Random} ($-0.0596\text{ nats}$, $7.5\times$ pooled SD, Welch $t=12.9$). Composing Aksa with Muon on attention and 8-bit embeddings achieves the best overall loss ($3.8387 \pm 0.0064$, $-0.1125\text{ nats}$ below APOLLO) at $0.627\text{ B/p}$ total state.
+
+\subsection{Component Ablation, Zero-Byte Tail Baseline, and Sensitivity}
+Because the zero-byte tail $G_{\text{tail}}$ provides a large gain over pure low-rank projection, we directly test whether Aksa's learned subspaces ($G_\parallel$ and $G_{\perp,r}$) outperform a stateless \textbf{Tail-Only} baseline (RMS-normalized $\pm 3\sigma$-clipped SGD at $0.000\text{ B/p}$ on all 2D hidden weights, with identical $\lambda_{\text{tail}}=0.5$, \texttt{wd=0.01}, and FP32 AdamW on embeddings/norms/routers). Table~\ref{tab:ablation} evaluates all five variants on a 6-layer, 8-expert Mixtral MoE ($d=256$, $1.02\text{M}$ tokens, RTX 5070 Laptop GPU).
+
+\begin{table}[!htb]
+\centering
+\caption{\textbf{Component \& Zero-Byte Tail-Only Ablation} (6L/8E VanillaMixtralMoE, $d=256$, 500 steps $= 1.02\text{M}$ tokens, \texttt{lr=2e-3}, \texttt{wd=0.01}, \texttt{benchmarks/aksa\_component\_ablation.json}). Full Aksa beats zero-byte RMS-clipped SGD (\texttt{Tail-Only}) by $-0.0851\text{ nats}$, with $87\%$ of the improvement coming from Block-Oja activation axes $G_\parallel$.}
+\label{tab:ablation}
+\small
+\resizebox{0.94\linewidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Variant} & \textbf{Active Components} & \textbf{Val Loss ($\downarrow$)} & \textbf{$\Delta$ vs.\ Full} & \textbf{Exp.\ B/p} & \textbf{Tok/s} \\
+\midrule
+\textbf{Full Aksa} & $G_\parallel + G_{\perp,r} + G_{\text{tail}}$ & $\mathbf{5.2278}$ & --- & $0.496$ & $10{,}088$ \\
+No Core & $G_\parallel + G_{\text{tail}}$ & $5.2338$ & $+0.0061$ & $0.496$ & $10{,}380$ \\
+No Activation Axes & $G_{\perp,r} + G_{\text{tail}}$ & $5.3018$ & $+0.0740$ & $0.378$ & $13{,}871$ \\
+Tail-Only ($0\text{ B/p}$ SGD) & $G_{\text{tail}}$ only & $5.3129$ & $+0.0851$ & $\mathbf{0.000}$ & $11{,}042$ \\
+No Tail & $G_\parallel + G_{\perp,r}$ & $5.7990$ & $+0.5712$ & $0.496$ & $10{,}529$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\noindent Table~\ref{tab:ablation} isolates every component's contribution: (i) removing $G_{\text{tail}}$ degrades loss by $+0.5712\text{ nats}$, confirming full-rank residual descent is essential; (ii) \textbf{Full Aksa beats Tail-Only ($0\text{ B/p}$) by $-0.0851\text{ nats}$}; and (iii) removing $G_\parallel$ alone forfeits $+0.0740\text{ nats}$ ($87\%$ of the gain over Tail-Only), whereas removing the $r \times r$ core costs $+0.0061\text{ nats}$---confirming that Block-Oja activation-axis tracking is the primary driver of Aksa's adaptive advantage. Figure~\ref{fig:sensitivity} further shows that loss varies by $<0.02\text{ nats}$ across $r \in [8, 64]$ with a flat optimum across $\lambda_{\text{tail}} \in [0.50, 0.75]$.
 
 \begin{figure}[!htb]
     \centering
     \includegraphics[width=\linewidth]{fig2_sensitivity.pdf}
-    \caption{\textbf{Hyperparameter Sensitivity of Standalone Aksa} (\texttt{benchmarks/aksa\_sensitivity.json}, \texttt{wd=0.01}). (a) Loss remains stable within $0.02\text{ nats}$ across an $8\times$ rank range ($r=8$ to $64$). (b) The zero-byte residual tail ($\lambda_{\text{tail}}$) yields a $-0.518\text{ nat}$ gain over pure low-rank projection ($\lambda_{\text{tail}}=0$) with a clean optimum at $\lambda_{\text{tail}} = 0.50$.}
+    \caption{\textbf{Hyperparameter Sensitivity of Standalone Aksa} (\texttt{benchmarks/aksa\_sensitivity.json}, \texttt{wd=0.01}). (a) Loss stays within $0.02\text{ nats}$ across an $8\times$ rank range ($r=8$ to $64$). (b) Enabling $\lambda_{\text{tail}}=0.50$ yields a $-0.518\text{ nat}$ gain over pure low-rank projection ($\lambda_{\text{tail}}=0$).}
     \label{fig:sensitivity}
 \end{figure}
 
 \subsection{Generalization Control: Matched Dense Llama Transformer}
-To test whether Aksa transfers beyond Sparse MoEs---and to quantify how much of its activation-guided advantage stems specifically from MoE routing sparsity---we evaluate standalone Aksa (\texttt{wd=0.01}, \texttt{betas=(0.9, 0.999)}, zero Muon, zero 8-bit) on an active-FLOP-matched 71.8M Dense Llama-style Transformer (8 layers, $d=384$, 6 heads, $d_{\text{ff}}=4608$ dense SwiGLU FFN comprising $59.2\%$ of total parameters) across 3 seeds ($42, 1337, 2026$) with the same 5-point LR grid (Table~\ref{tab:dense}).
+To test whether Aksa transfers beyond Sparse MoEs, we evaluate standalone Aksa on an active-FLOP-matched 71.8M Dense Llama-style Transformer (8 layers, $d=384$, 6 heads, $42.47\text{M} = 59.2\%$ dense SwiGLU FFN, $4.72\text{M} = 6.6\%$ attention, $24.58\text{M}$ embeddings/norms) across 3 seeds ($16\text{k}$ val tokens; Table~\ref{tab:dense}).
 
 \begin{table}[!htb]
 \centering
-\caption{\textbf{Dense Transformer Control} ($71.8\text{M}$ active-FLOP-matched Llama-style Dense SwiGLU Transformer, $59.2\%$ FFN parameters, 3 seeds $\times$ 6.14M tokens, \texttt{wd=0.01}). Standalone \textbf{Aksa} outperforms full FP32 AdamW, APOLLO, and Aksa-Random even without MoE routing, while its activation-guided gain over random subspaces is $43\%$ larger on Sparse MoE.}
+\caption{\textbf{Dense Transformer Control} ($71.8\text{M}$ Llama-style Dense SwiGLU Transformer, $59.2\%$ FFN, 3 seeds $\times$ 6.14M tokens, \texttt{wd=0.01}). \textbf{FFN B/p} reports FFN-only state; standalone Aksa ($^\dagger$) also compresses the $4.72\text{M}$ attention matrices ($2.52\text{ MB}$), explaining the $2.942$ vs.\ $3.472\text{ B/p}$ total difference.}
 \label{tab:dense}
 \small
 \resizebox{0.92\linewidth}{!}{%
@@ -190,22 +211,22 @@ To test whether Aksa transfers beyond Sparse MoEs---and to quantify how much of 
 \textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{FFN B/p} & \textbf{Tot.\ B/p} \\
 \midrule
 AdamW (FP32) & $2\times 10^{-3}$ & $4.6629 \pm 0.0102$ & $8.000$ & $8.000$ \\
-Aksa-Random (control) & $2\times 10^{-3}$ & $4.6239 \pm 0.0133$ & $0.340$ & $2.942$ \\
+Aksa-Random$^\dagger$ (control) & $2\times 10^{-3}$ & $4.6239 \pm 0.0133$ & $0.281$ & $2.942$ \\
 APOLLO ($r=16$) & $2\times 10^{-3}$ & $4.6141 \pm 0.0185$ & $0.347$ & $3.472$ \\
-\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{4.5822 \pm 0.0153}$ & $\mathbf{0.340}$ & $\mathbf{2.942}$ \\
+\textbf{Aksa (Pure Standalone)}$^\dagger$ & $2\times 10^{-3}$ & $\mathbf{4.5822 \pm 0.0153}$ & $\mathbf{0.281}$ & $2.942$ \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\noindent Table~\ref{tab:dense} establishes two complementary findings: (i) standalone Aksa generalizes cleanly to standard Dense Transformers, beating full FP32 AdamW by $-0.0807\text{ nats}$ ($>5\sigma$) at $23.5\times$ smaller FFN optimizer state and outperforming APOLLO ($-0.0319\text{ nats}$) at lower memory; and (ii) Aksa's activation-guided margin over \texttt{Aksa-Random} grows by $43\%$ from Dense FFNs ($-0.0417\text{ nats}$) to Sparse MoEs ($-0.0596\text{ nats}$), directly confirming that routed MoE experts occupy tighter, lower-dimensional activation manifolds.
+\noindent Standalone Aksa beats full FP32 AdamW by $-0.0807\text{ nats}$ ($4.4\times$ pooled SD, Welch $t=7.6$) at $0.281\text{ B/p}$ FFN-only state, beats \texttt{Aksa-Random} by $-0.0417\text{ nats}$ ($2.1\times$ pooled SD, $t=3.6$), and shows a modest edge over APOLLO ($-0.0319\text{ nats}$, $1.3\times$ pooled SD, $t=2.3$). Consistent with our spectral measurements in Section~2, the activation-guided margin over \texttt{Aksa-Random} is larger on Sparse MoE ($-0.0596\text{ nats}$) than on Dense FFN ($-0.0417\text{ nats}$).
 
-\subsection{Chinchilla-Scale 300M-Token Single-Epoch Pretraining}
-To verify long-horizon stability beyond short 6M-token sweeps, we pretrain the 199.5M VanillaMixtralMoE for a full single-epoch 300M-token Chinchilla horizon ($18{,}311$ steps, $b=32$, $L=512$, \texttt{torch.compile}, cosine decay with $5\%$ warmup, \texttt{wd=0.01}) on a single NVIDIA A100-SXM4-80GB using each method's Table~\ref{tab:mixtral} winning LR (Table~\ref{tab:chinchilla}, Figure~\ref{fig:chinchilla}). While random-projection APOLLO edged standalone Aksa on the 6M-token horizon, over 300M single-epoch tokens standalone Aksa pulls decisively ahead across the entire trajectory, strictly Pareto-dominating APOLLO on validation loss ($-0.0221\text{ nats}$), perplexity ($-0.92\text{ PPL}$), memory ($-14.4\%$ total state), and throughput ($+5.3\%$).
+\subsection{Single-Seed 300M-Token Chinchilla Pretraining}
+To probe long-horizon behavior beyond 6M-token sweeps, we pretrain the 199.5M VanillaMixtralMoE for a single-epoch, single-seed 300M-token Chinchilla horizon ($18{,}311$ steps, $b=32$, $L=512$, \texttt{torch.compile}, cosine decay with $5\%$ warmup, \texttt{wd=0.01}) on one A100-SXM4-80GB using each method's Table~\ref{tab:mixtral} LR (Table~\ref{tab:chinchilla}, Figure~\ref{fig:chinchilla}). Full-memory \texttt{Muon + 8-bit AdamW} ($3.6722$) and \texttt{FP32 AdamW} ($3.6907$) achieve the lowest absolute validation loss. Among sub-byte methods, whereas APOLLO led on the 6M-token horizon, standalone Aksa ($3.7138$, PPL $41.01$) overtakes APOLLO ($3.7359$, PPL $41.93$) across the 150M--300M trajectory at $12.2\%$ smaller expert state ($0.330$ vs.\ $0.376\text{ B/p}$) and $+5.3\%$ higher throughput.
 
 \begin{table}[!htb]
 \centering
-\caption{\textbf{Single-Epoch 300M-Token Chinchilla Pretraining} (199.5M VanillaMixtralMoE, $b=32$, \texttt{torch.compile}, A100-SXM4-80GB, \texttt{wd=0.01}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}). Over long horizons, pure standalone \textbf{Aksa} strictly Pareto-dominates APOLLO on loss, perplexity, memory, and speed while tracking within $0.023\text{ nats}$ of full FP32 AdamW at $23.2\times$ smaller expert state.}
+\caption{\textbf{Single-Epoch 300M-Token Chinchilla Pretraining (1 Seed)} (199.5M VanillaMixtralMoE, $b=32$, \texttt{torch.compile}, A100-SXM4-80GB, \texttt{wd=0.01}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}). Full-memory AdamW and Muon+8-bit achieve lower absolute loss; among sub-byte methods, standalone \textbf{Aksa} ($^\dagger$also compressing $4.72\text{M}$ attention weights) outperforms APOLLO on loss, expert memory, and throughput.}
 \label{tab:chinchilla}
 \small
 \resizebox{\linewidth}{!}{%
@@ -213,11 +234,11 @@ To verify long-horizon stability beyond short 6M-token sweeps, we pretrain the 1
 \toprule
 \textbf{Optimizer} & \textbf{Val Loss ($\downarrow$)} & \textbf{Val PPL ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Wall-Clock} \\
 \midrule
-Muon + 8-bit AdamW & $3.6722$ & $39.34$ & $2.043$ & $2.088$ & $57{,}716$ & $86.6\text{ min}$ \\
-AdamW (FP32) & $3.6907$ & $40.07$ & $8.000$ & $8.000$ & $65{,}540$ & $76.3\text{ min}$ \\
+Muon + 8-bit AdamW & $\mathbf{3.6722}$ & $\mathbf{39.34}$ & $2.043$ & $2.088$ & $57{,}716$ & $86.6\text{ min}$ \\
+AdamW (FP32) & $3.6907$ & $40.07$ & $8.000$ & $8.000$ & $\mathbf{65{,}540}$ & $76.3\text{ min}$ \\
 \midrule
 APOLLO ($r=16$) & $3.7359$ & $41.93$ & $0.376$ & $1.496$ & $52{,}980$ & $94.4\text{ min}$ \\
-\textbf{Aksa (Pure Standalone)} & $\mathbf{3.7138}$ & $\mathbf{41.01}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{55{,}769}$ & $\mathbf{89.7\text{ min}}$ \\
+\textbf{Aksa (Pure Standalone)}$^\dagger$ & $3.7138$ & $41.01$ & $\mathbf{0.330}$ & $1.281$ & $55{,}769$ & $89.7\text{ min}$ \\
 \bottomrule
 \end{tabular}%
 }
@@ -226,72 +247,87 @@ APOLLO ($r=16$) & $3.7359$ & $41.93$ & $0.376$ & $1.496$ & $52{,}980$ & $94.4\te
 \begin{figure}[!htb]
     \centering
     \includegraphics[width=\linewidth]{fig3_chinchilla.pdf}
-    \caption{\textbf{300M-Token Chinchilla Scaling Curves} (\texttt{benchmarks/paper1\_chinchilla\_300m.json}, A100-SXM4-80GB). (a) Full single-epoch validation loss across 300M tokens. (b) Zoomed 150M--300M validation perplexity: pure standalone \textbf{Aksa} ($41.01$) outperforms random-projection APOLLO ($41.93$) across the entire long-horizon trajectory while running $5.3\%$ faster at $14.4\%$ lower total state.}
+    \caption{\textbf{300M-Token Chinchilla Scaling Curves (1 Seed)} (\texttt{benchmarks/paper1\_chinchilla\_300m.json}, A100-SXM4-80GB). (a) Full validation loss across 300M tokens. (b) Zoomed 150M--300M perplexity: among sub-byte optimizers, standalone \textbf{Aksa} ($41.01$) overtakes APOLLO ($41.93$) at $+5.3\%$ throughput and $12.2\%$ smaller expert state, while full-memory Muon+8-bit and AdamW remain lower.}
     \label{fig:chinchilla}
 \end{figure}
 
-\subsection{Stock Hugging Face OLMoE-1B-7B Single-GPU Feasibility}
-To test drop-in systems scalability on an unmodified production 64-expert MoE, we run 200-step single-GPU fine-tuning of \texttt{allenai/OLMoE-1B-7B-0924}~\cite{muennighoff2024olmoe} ($6.92\text{B}$ total parameters, $6.44\text{B} = 93.1\%$ routed SwiGLU experts, $b=2$, $L=512$, gradient checkpointing, BF16 weights) on a single 40\,GB A100 (Table~\ref{tab:olmoe}). Both FP32 AdamW and 8-bit AdamW OOM on 1$\times$ 40\,GB A100, whereas 1-line \textbf{Aksa} (with \texttt{use\_8bit\_base=True} on the $6.9\%$ non-expert embeddings/attention and unquantized Aksa on the $93.1\%$ routed experts) completes full-parameter 6.92B training at $27.85\text{ GB}$ peak VRAM using only $420.6\text{ MB}$ of expert optimizer state ($0.0685\text{ B/param}$, $0.55\text{ bits/param}$---$116.8\times$ smaller than FP32 AdamW and $2.05\times$ smaller than APOLLO's $864\text{ MB}$ expert state) while running $19.8\%$ faster than APOLLO ($518$ vs.\ $432\text{ tok/s}$) and $28.7\%$ faster than LoRA~\cite{hu2022lora} ($402\text{ tok/s}$).
+\subsection{Stock Hugging Face OLMoE-1B-7B Single-GPU Memory Feasibility}
+To test drop-in systems scalability on a production 64-expert MoE, we ran a 200-step single-GPU probe on unmodified \texttt{allenai/OLMoE-1B-7B-0924}~\cite{muennighoff2024olmoe} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed SwiGLU experts, BF16 weights, $b=2$, $L=512$, gradient checkpointing, fixed untuned \texttt{lr=2e-4} for Aksa/APOLLO and \texttt{4e-4} for LoRA, no LR decay) on one 40\,GB A100 (Table~\ref{tab:olmoe}).
 
 \begin{table}[!htb]
 \centering
-\caption{\textbf{Stock Hugging Face OLMoE-1B-7B Single-GPU Systems Feasibility} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed experts, 64 experts, single 40\,GB A100, BF16 weights + grad checkpointing, \texttt{benchmarks/paper1\_olmoe\_7b.json}). Both full-parameter AdamW and 8-bit AdamW OOM; 1-line \textbf{Aksa} (\texttt{use\_8bit\_base=True} for the $6.9\%$ non-expert tier) fits with $11.6\text{ GB}$ headroom using $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) unquantized expert state.}
+\caption{\textbf{Stock OLMoE-1B-7B Single-GPU Systems Probe (Untuned Fixed LR)} ($6.92\text{B}$ total, 64 experts, 1$\times$ 40\,GB A100, 200 steps on GSM8K, BF16 + grad ckpt, \texttt{benchmarks/paper1\_olmoe\_7b.json}). This fixed-LR probe measures memory feasibility and throughput, \emph{not} tuned fine-tuning quality: at untuned constant $2\times 10^{-4}$ without decay, Aksa and LoRA overshoot validation loss while APOLLO improves.}
 \label{tab:olmoe}
 \small
 \resizebox{\linewidth}{!}{%
-\begin{tabular}{lcccccc}
+\begin{tabular}{lccccccc}
 \toprule
-\textbf{Method} & \textbf{Trainable} & \textbf{Status} & \textbf{Peak VRAM ($\downarrow$)} & \textbf{Exp.\ State} & \textbf{Tot.\ State} & \textbf{Tok/s ($\uparrow$)} \\
+\textbf{Method} & \textbf{Trainable} & \textbf{Status} & \textbf{Val Loss (Start$\to$End)} & \textbf{Peak VRAM} & \textbf{Exp.\ State} & \textbf{Tot.\ State} & \textbf{Tok/s} \\
 \midrule
-AdamW (FP32) & $6.92\text{B}$ (full) & OOM & $>40.0\text{ GB}$ & --- & --- & --- \\
-8-bit AdamW & $6.92\text{B}$ (full) & OOM & $>40.0\text{ GB}$ & --- & --- & --- \\
-LoRA ($r=16$) & $155\text{M}$ ($2.2\%$) & OK & $18.21\text{ GB}$ & $576\text{ MB}$ & $592\text{ MB}$ & $402$ \\
-APOLLO ($r=16$) & $6.92\text{B}$ (full) & OK & $32.49\text{ GB}$ & $864\text{ MB}$ & $4{,}501\text{ MB}$ & $432$ \\
-\textbf{Aksa (1-line)} & $\mathbf{6.92\text{B}}$ (full) & \textbf{OK} & $\mathbf{27.85\text{ GB}}$ & $\mathbf{421\text{ MB}}$ ($0.55\text{ b/p}$) & $\mathbf{825\text{ MB}}$ & $\mathbf{518}$ \\
+AdamW (FP32) & $6.92\text{B}$ & OOM & --- & $>40.0\text{ GB}$ & --- & --- & --- \\
+8-bit AdamW & $6.92\text{B}$ & OOM & --- & $>40.0\text{ GB}$ & --- & --- & --- \\
+LoRA ($r=16$) & $155\text{M}$ & OK & $1.785 \to 2.860$ & $18.21\text{ GB}$ & $576\text{ MB}$ & $592\text{ MB}$ & $402$ \\
+APOLLO ($r=16$, FP32 base) & $6.92\text{B}$ & OK & $\mathbf{1.785 \to 1.703}$ & $32.49\text{ GB}$ & $864\text{ MB}$ & $4{,}501\text{ MB}$ & $432$ \\
+\textbf{Aksa (8-bit base)} & $6.92\text{B}$ & OK & $1.785 \to 2.196$ & $\mathbf{27.85\text{ GB}}$ & $\mathbf{421\text{ MB}}^\ddagger$ & $\mathbf{825\text{ MB}}$ & $\mathbf{518}$ \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\section{Related Work}
-\paragraph{Quantized and Factored Full-Rank Optimizers.}
-Standard adaptive methods such as AdamW~\cite{loshchilov2019adamw} store two FP32 moments per weight ($8\text{ B/p}$). Block-wise 8-bit AdamW~\cite{dettmers2022bit} reduces state to $2\text{ B/p}$, Lion~\cite{chen2023lion} removes the second moment ($4\text{ B/p}$ in FP32), Adafactor~\cite{shazeer2018adafactor} factors second moments via row/column averages, and Adam-mini~\cite{zhang2024adammini} shares scalar learning rates per block. While effective on dense models, quantized and single-moment methods remain $O(mn)$ per expert and still OOM on single-40GB 7B MoE training (Table~\ref{tab:olmoe}).
+\noindent Two important caveats must be read directly from Table~\ref{tab:olmoe}:
+\begin{enumerate}
+    \item \textbf{Memory decomposition:} Both FP32 AdamW and 8-bit AdamW OOM ($>40\text{ GB}$). On the unconfounded expert tier ($6.44\text{B}$ params), Aksa uses $\mathbf{421\text{ MB}}$ ($^\ddagger$including $8.1\text{ MB}$ for $268\text{M}$ attention weights; $\approx 413\text{ MB} = 0.067\text{ B/p} = 0.54\text{ bits/p}$ on experts alone)---$\mathbf{2.05\times}$ smaller than APOLLO's $864\text{ MB}$ ($0.141\text{ B/p}$). However, of the $4.53\text{ GiB}$ ($4.64\text{ GB}$) total peak VRAM gap ($27.85$ vs.\ $32.49\text{ GB}$), $\mathbf{3.16\text{ GiB}}$ ($3{,}233\text{ MB}$) stems from Aksa using \texttt{use\_8bit\_base=True} ($404\text{ MB}$) on the non-expert embeddings/routers while APOLLO used FP32 AdamW ($3{,}637\text{ MB}$); the remaining $\approx 1.37\text{ GiB}$ reflects Aksa's smaller expert state and chunked step.
+    \item \textbf{Convergence caveat:} At untuned constant \texttt{lr=2e-4} without cosine decay, Aksa ($1.785 \to 2.196$) and LoRA ($1.785 \to 2.860$) overshoot the pretrained checkpoint because the stateless RMS-normalized tail step ($\lambda_{\text{tail}}=0.5$) is too aggressive for pretrained 7B weights, whereas APOLLO improves ($1.785 \to 1.703$). Consequently, Table~\ref{tab:olmoe} establishes \emph{single-GPU memory and throughput feasibility only}; LR-tuned 7B fine-tuning with cosine decay and matched 8-bit base on APOLLO remains future work.
+\end{enumerate}
 
-\paragraph{Low-Rank Gradient Projection Methods.}
-GaLore~\cite{zhao2024galore} projects gradients into a single-sided $r$-dimensional SVD subspace; Fira~\cite{chen2024fira} adds a norm-limited full-rank complement; and APOLLO~\cite{zhu2025apollo} replaces expensive SVDs with periodic random Gaussian projections and channel-wise scaling. Parameter-efficient fine-tuning methods such as LoRA~\cite{hu2022lora} freeze base weights entirely. Unlike GaLore, Fira, and APOLLO, Aksa exploits \emph{forward-pass routed activations} via online Block-Oja updates with Grassmann parallel transport, compresses both sides to an $r \times r$ core via SVD-free \texttt{sCholQR2} ($2.05\times$ smaller expert state than APOLLO at 7B), and restores full-rank descent with a zero-byte orthogonal residual tail.
+\section{Related Work}
+\paragraph{Quantized and Factored Optimizers.}
+AdamW~\cite{loshchilov2019adamw} requires $8\text{ B/p}$; 8-bit AdamW~\cite{dettmers2022bit} reduces this to $2\text{ B/p}$, Lion~\cite{chen2023lion} removes the second moment, Adafactor~\cite{shazeer2018adafactor} factors second moments, and Adam-mini~\cite{zhang2024adammini} shares block-wise learning rates. These methods still scale as $O(mn)$ per expert and OOM on 1$\times$ 40\,GB 7B MoE training.
+
+\paragraph{Low-Rank Gradient and Activation Subspace Methods.}
+GaLore~\cite{zhao2024galore} projects gradients into a single-sided $r$-dimensional SVD subspace; Fira~\cite{chen2024fira} adds a norm-limited full-rank complement; and APOLLO~\cite{zhu2025apollo} replaces SVDs with random Gaussian projections and channel-wise scaling. Most closely related to Aksa's activation-axis tracking, \textbf{OASIS}~\cite{oasis2026} learns online activation subspaces for dense LLMs to jointly compress saved forward activations, gradients, and optimizer states with projection-aware state transport. Aksa differs in three ways: (i) it targets \emph{router-conditioned Sparse MoE experts} without altering forward/backward activation storage or custom autograd; (ii) it decomposes each expert gradient into a three-way orthogonal direct sum combining $k_c$-column Block-Oja activation axes ($G_\parallel$) with a two-sided $r \times r$ \texttt{sCholQR2} core ($G_{\perp,r}$); and (iii) it restores full-rank descent via a zero-byte RMS-normalized residual tail ($G_{\text{tail}}$).
 
 \paragraph{Matrix-Preconditioned Optimizers.}
-Second-order and spectral orthogonalization methods such as SOAP~\cite{vyas2024soap} and Muon / Moonlight~\cite{jordan2024muon,liu2025moonlight} accelerate dense attention layers by preconditioning 2D gradients, but store full-matrix momentum buffers ($2$--$8\text{ B/p}$) that scale poorly across 64+ MoE experts. Table~\ref{tab:mixtral} demonstrates that Aksa composes naturally with Muon on dense attention and 8-bit embeddings, combining the best of both geometries at $0.627\text{ B/p}$ total state.
+SOAP~\cite{vyas2024soap} and Muon / Moonlight~\cite{jordan2024muon,liu2025moonlight} accelerate dense attention via matrix preconditioning but store $O(mn)$ momentum per expert. Table~\ref{tab:mixtral} shows that Aksa composes cleanly with Muon on dense attention and 8-bit embeddings ($0.627\text{ B/p}$ total).
 
 \section{Limitations \& Conclusion}
 \paragraph{Limitations.}
-(i) Our 300M-token Chinchilla pretraining run (Table~\ref{tab:chinchilla}) uses a single seed due to single-GPU compute constraints, though multi-seed variance is tightly characterized in Table~\ref{tab:mixtral} and Table~\ref{tab:dense} ($\sigma \le 0.015\text{ nats}$). (ii) Like GaLore, Fira, and APOLLO, Aksa retains standard AdamW (or 8-bit AdamW) for non-expert embeddings, norms, and routers; extending Aksa to fused 3D expert tensors (\texttt{transformers >= 5.0}) and fusing the batched expert projection into a single Triton kernel to close the remaining throughput gap to FP32 AdamW are natural next steps.
+We highlight five explicit limitations of this working draft:
+(i) \textbf{Partition asymmetry in Tables~\ref{tab:mixtral}--\ref{tab:chinchilla}:} standalone Aksa compressed both experts and the $4.72\text{M}$ attention weights, whereas our baseline reimplementations compressed experts/FFNs only; matched-partition APOLLO (compressing attention as well) should be evaluated directly.
+(ii) \textbf{Small validation set in Tables~\ref{tab:mixtral} and \ref{tab:dense}:} the multi-seed sweep harness evaluated on $16{,}384$ held-out tokens ($4 \times 8 \times 512$); re-evaluating on $\ge 128\text{k}$ validation tokens is needed for tighter confidence intervals.
+(iii) \textbf{Single-seed Chinchilla run:} Table~\ref{tab:chinchilla} uses one seed due to compute limits.
+(iv) \textbf{Untuned OLMoE-1B-7B fine-tuning:} Table~\ref{tab:olmoe} verifies memory/speed feasibility only; Aksa overshot at untuned fixed \texttt{lr=2e-4} and used \texttt{use\_8bit\_base=True} while APOLLO used an FP32 base, so lower-LR cosine-decayed sweeps with matched 8-bit base on APOLLO are required before claiming 7B quality.
+(v) \textbf{Reimplemented baselines and no formal clipped-update convergence proof:} baselines are self-contained reimplementations, and our $\pm 3\sigma$ tail clipping lacks a formal convergence theorem.
 
 \paragraph{Conclusion.}
-We introduced \textbf{Aksa}, an activation-guided sub-byte optimizer tailored to Sparse Mixture-of-Experts. By combining online Block-Oja activation subspaces with Grassmann parallel transport, an SVD-free two-sided $r \times r$ triangular core, and a zero-byte orthogonal residual tail, Aksa achieves $0.345\text{ B/p}$ expert state at 200M scale and $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) on 6.92B 64-expert \texttt{OLMoE-1B-7B}---strictly Pareto-dominating APOLLO over a 300M-token Chinchilla horizon while unlocking single-40GB-GPU full-parameter 7B MoE training where both FP32 AdamW and 8-bit AdamW OOM.
+We introduced \textbf{Aksa}, an activation-guided sub-byte optimizer for Sparse MoE models combining online Block-Oja activation axes ($G_\parallel$), a two-sided $r \times r$ \texttt{sCholQR2} core ($G_{\perp,r}$), and a zero-byte orthogonal residual tail ($G_{\text{tail}}$). Direct spectral measurements confirm that routed MoE expert activations are substantially lower-rank than dense FFNs ($34.4\%$ vs.\ $23.2\%$ top-4 variance), component ablations show full Aksa beats zero-byte RMS-clipped SGD by $-0.0851\text{ nats}$ ($87\%$ from $G_\parallel$), and long-horizon 300M-token pretraining shows standalone Aksa overtaking APOLLO at $0.330\text{ B/p}$ expert state and $+5.3\%$ throughput while composing with Muon for the strongest overall 3-seed MoE loss ($3.8387$).
 
 \appendix
-\section{Proofs of Proposition~\ref{prop:orth} and Theorem~\ref{thm:conv}}
+\section{Proof of Proposition~\ref{prop:orth}}
 \label{app:proofs}
 \begin{proof}[Proof of Proposition~\ref{prop:orth}]
-By construction $G_\parallel = G_t C_e C_e^\top$ and $G_\perp = G_t(I - C_e C_e^\top)$, so
+By definition $G_\parallel = G_t C_e C_e^\top$ and $G_\perp = G_t(I_n - C_e C_e^\top)$, where $C_e^\top C_e = I_{k_c}$. Hence
 \[
-\langle G_\parallel, G_\perp\rangle_F = \mathrm{tr}\!\left(C_e C_e^\top G_t^\top G_t (I - C_e C_e^\top)\right) = 0
+\langle G_\parallel, G_\perp\rangle_F = \mathrm{tr}\!\left(C_e C_e^\top G_t^\top G_t (I_n - C_e C_e^\top)\right) = \mathrm{tr}\!\left(G_t^\top G_t (I_n - C_e C_e^\top) C_e C_e^\top\right) = 0,
 \]
-since $C_e^\top(I - C_e C_e^\top) = 0$. Similarly, $G_{\perp,r} = Q_L Q_L^\top G_\perp Q_R Q_R^\top$ and $G_{\text{tail}} = G_\perp - G_{\perp,r}$ satisfy $\langle G_{\perp,r}, G_{\text{tail}}\rangle_F = 0$ by idempotence of $Q_L Q_L^\top$ and $Q_R Q_R^\top$. Since $C_e^\top Q_R = 0$, both $G_{\perp,r}$ and $G_{\text{tail}}$ lie in the orthogonal complement of $G_\parallel$, yielding the Pythagorean identity $\|G_t\|_F^2 = \|G_\parallel\|_F^2 + \|G_{\perp,r}\|_F^2 + \|G_{\text{tail}}\|_F^2$.
-\end{proof}
-
-\begin{proof}[Proof Sketch of Theorem~\ref{thm:conv}]
-By $L$-smoothness, $\mathbb{E}[f(W_{t+1}) - f(W_t)] \le -\eta_t \mathbb{E}[\langle \nabla f(W_t), \Delta W_t\rangle_F] + \frac{L\eta_t^2}{2}\mathbb{E}[\|\Delta W_t\|_F^2]$. By Proposition~\ref{prop:orth}, the inner product splits into three non-interfering subspace terms. In the residual complement, the RMS-normalized update $\Delta W_{\text{tail}}$ satisfies $\langle G_{\text{tail}}, \Delta W_{\text{tail}}\rangle_F \ge c_{\text{clip}} \lambda_{\text{tail}} \|G_{\text{tail}}\|_F / \sqrt{mn}$ while $\|\Delta W_{\text{tail}}\|_F^2 \le 9 \lambda_{\text{tail}}^2 mn$ is uniformly bounded. Combining standard adaptive descent bounds on the finite-dimensional $(G_\parallel, G_{\perp,r})$ cores with bounded-norm residual descent and telescoping over $t=1,\dots,T$ with $\eta_t = \Theta(1/\sqrt{T})$ yields $\frac{1}{T}\sum_{t=1}^T \mathbb{E}[\|\nabla f(W_t)\|_F] = \mathcal{O}(1/\sqrt{T})$.
+since $(I_n - C_e C_e^\top) C_e = C_e - C_e I_{k_c} = 0$. Next, let $P_L = Q_L Q_L^\top$ and $P_R = Q_R Q_R^\top$; both are symmetric idempotent projectors ($P_L^2 = P_L$, $P_R^2 = P_R$). Because $G_{\perp,r} = P_L G_\perp P_R$ and $G_{\text{tail}} = G_\perp - P_L G_\perp P_R$, we have
+\[
+\langle G_{\perp,r}, G_{\text{tail}}\rangle_F = \mathrm{tr}\!\left(P_R G_\perp^\top P_L (G_\perp - P_L G_\perp P_R)\right) = \mathrm{tr}\!\left(P_R G_\perp^\top P_L G_\perp\right) - \mathrm{tr}\!\left(P_R^2 G_\perp^\top P_L^2 G_\perp\right) = 0.
+\]
+Finally, because $C_e^\top Q_R = 0$, we have $P_R C_e = Q_R(Q_R^\top C_e) = 0$, so
+\[
+\langle G_\parallel, G_{\perp,r}\rangle_F = \mathrm{tr}\!\left(C_e C_e^\top G_t^\top P_L G_\perp P_R\right) = \mathrm{tr}\!\left(C_e^\top G_t^\top P_L G_\perp (P_R C_e)\right) = 0.
+\]
+Since $G_{\text{tail}} = G_\perp - G_{\perp,r}$ and $\langle G_\parallel, G_\perp\rangle_F = \langle G_\parallel, G_{\perp,r}\rangle_F = 0$, it follows that $\langle G_\parallel, G_{\text{tail}}\rangle_F = 0$. Expanding $\|G_t\|_F^2 = \|G_\parallel + G_{\perp,r} + G_{\text{tail}}\|_F^2$ therefore yields $\|G_t\|_F^2 = \|G_\parallel\|_F^2 + \|G_{\perp,r}\|_F^2 + \|G_{\text{tail}}\|_F^2$.
 \end{proof}
 
 \section{Reproducibility \& Hyperparameter Summary}
 \label{app:repro}
-All raw benchmark JSONs and figure-generation scripts are committed directly in the repository. Table~\ref{tab:repro} summarizes the exact experimental configurations, hardware, and artifact paths for every table and figure in the paper.
+All raw benchmark JSONs and self-contained scripts are committed in \href{https://github.com/lucid-machines/aksa}{\texttt{github.com/lucid-machines/aksa}}. Table~\ref{tab:repro} summarizes exact hardware, budgets, and artifact files.
 
 \begin{table}[!htb]
 \centering
-\caption{\textbf{Reproducibility Summary} across all experiments (all runs enforce \texttt{wd=0.01}, \texttt{betas=(0.9, 0.999)}, grad clip $1.0$, and BF16 autocast).}
+\caption{\textbf{Reproducibility Summary} across all experiments (all runs enforce \texttt{wd=0.01}, \texttt{betas=(0.9, 0.999)}, grad clip $1.0$, BF16 autocast, $k_c=4, \tau_c=2, \tau_p=200$, \texttt{core\_mask\_mode="full"}).}
 \label{tab:repro}
 \small
 \resizebox{\linewidth}{!}{%
@@ -299,21 +335,24 @@ All raw benchmark JSONs and figure-generation scripts are committed directly in 
 \toprule
 \textbf{Experiment} & \textbf{Model} & \textbf{Hardware} & \textbf{Budget / Seeds} & \textbf{Committed Artifact} \\
 \midrule
-Table~\ref{tab:mixtral} / Fig.~\ref{fig:pareto} & VanillaMixtralMoE 199.5M & A100-SXM4-40GB & 6.14M tok $\times$ 3 seeds & \texttt{paper1\_\{aksa\_wd001,baselines\}\_3seed.json} \\
+Table~\ref{tab:mixtral} / Fig.~\ref{fig:pareto} & VanillaMixtralMoE 199.5M & A100-SXM4-40GB & 6.14M tok $\times$ 3 seeds (16k val) & \texttt{paper1\_\{aksa\_wd001,baselines\}\_3seed.json} \\
+Table~\ref{tab:ablation} & Mixtral MoE (6L, 8E) & RTX 5070 (8\,GB) & 1.02M tok, 5 variants & \texttt{aksa\_component\_ablation.json} \\
+Sec.~2 Spectra & Mixtral (6L, 8E) vs.\ Dense (6L) & RTX 5070 (8\,GB) & 100 steps, 16 eval batches & \texttt{aksa\_activation\_spectra.json} \\
 Fig.~\ref{fig:sensitivity} & Mixtral MoE (6L, 8E) & RTX 5070 (8\,GB) & 1.02M tok, 9 configs & \texttt{aksa\_sensitivity.json} \\
-Table~\ref{tab:dense} & Dense Llama 71.8M & RTX 5070 (8\,GB) & 6.14M tok $\times$ 3 seeds & \texttt{paper1\_dense\_llama\_control\_3seed.json} \\
-Table~\ref{tab:chinchilla} / Fig.~\ref{fig:chinchilla} & VanillaMixtralMoE 199.5M & A100-SXM4-80GB & 300M tok, compiled $b=32$ & \texttt{paper1\_chinchilla\_300m.json} \\
-Table~\ref{tab:olmoe} & \texttt{OLMoE-1B-7B-0924} 6.92B & A100-SXM4-40GB & 200 steps, $b=2$, grad ckpt & \texttt{paper1\_olmoe\_7b.json} \\
+Table~\ref{tab:dense} & Dense Llama 71.8M & RTX 5070 (8\,GB) & 6.14M tok $\times$ 3 seeds (16k val) & \texttt{paper1\_dense\_llama\_control\_3seed.json} \\
+Table~\ref{tab:chinchilla} / Fig.~\ref{fig:chinchilla} & VanillaMixtralMoE 199.5M & A100-SXM4-80GB & 300M tok, 1 seed, $b=32$ & \texttt{paper1\_chinchilla\_300m.json} \\
+Table~\ref{tab:olmoe} & \texttt{OLMoE-1B-7B-0924} 6.92B & A100-SXM4-40GB & 200 steps, fixed LR, $b=2$ & \texttt{paper1\_olmoe\_7b.json} \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
 
-\begin{thebibliography}{20}
+\begin{thebibliography}{21}
 \small
 \bibitem{zhao2024galore} J.\ Zhao, Z.\ Zhang, B.\ Chen, Z.\ Wang, A.\ Anandkumar, and Y.\ Tian. GaLore: Memory-Efficient LLM Training by Gradient Low-Rank Projection. \emph{ICML}, 2024.
 \bibitem{chen2024fira} X.\ Chen et al. Fira: Can We Achieve Full-Rank Training of LLMs Under Low-Rank Constraint? \emph{arXiv:2410.01623}, 2024.
 \bibitem{zhu2025apollo} H.\ Zhu, Z.\ Zhang, W.\ Cong, X.\ Liu, S.\ Park, V.\ Chandra, B.\ Long, D.\ Z.\ Pan, Z.\ Wang, and J.\ Lee. APOLLO: SGD-like Memory, AdamW-level Performance. \emph{MLSys}, 2025.
+\bibitem{oasis2026} OASIS Authors. OASIS: Online Activation Subspace Learning for Memory-Efficient Training. \emph{arXiv:2604.09406}, 2026.
 \bibitem{dettmers2022bit} T.\ Dettmers, M.\ Lewis, S.\ Shleifer, and L.\ Zettlemoyer. 8-bit Optimizers via Block-wise Quantization. \emph{ICLR}, 2022.
 \bibitem{loshchilov2019adamw} I.\ Loshchilov and F.\ Hutter. Decoupled Weight Decay Regularization. \emph{ICLR}, 2019.
 \bibitem{shazeer2018adafactor} N.\ Shazeer and M.\ Stern. Adafactor: Adaptive Learning Rates with Sublinear Memory Cost. \emph{ICML}, 2018.

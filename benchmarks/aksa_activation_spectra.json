@@ -1,0 +1,14 @@
+{
+  "moe_6L_8E": {
+    "n_modules": 48,
+    "top4_energy_mean": 0.3436,
+    "top16_energy_mean": 0.5179,
+    "effective_rank_mean": 91.3
+  },
+  "dense_6L_1E": {
+    "n_modules": 6,
+    "top4_energy_mean": 0.2318,
+    "top16_energy_mean": 0.4219,
+    "effective_rank_mean": 127.49
+  }
+}

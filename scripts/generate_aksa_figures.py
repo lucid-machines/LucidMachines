@@ -237,7 +237,7 @@ def plot_fig2_sensitivity(sens_json: Path) -> None:
     ax1.set_xticklabels([str(r) for r in ranks])
     ax1.set_xlim(5.8, 92.0)
     ax1.set_ylim(5.32, 5.415)
-    ax1.set_xlabel("Two-Sided Triangular Core Rank $r$ ($\\lambda_{\\mathrm{tail}} = 0.5$)")
+    ax1.set_xlabel("Two-Sided Core Rank $r$ ($\\lambda_{\\mathrm{tail}} = 0.5$)")
     ax1.set_ylabel("Validation Loss (lower is better)")
     ax1.set_title("(a) Core Rank Sensitivity (Stable Across $8\\times$ Rank Range)")
 
@@ -286,7 +286,7 @@ def plot_fig3_chinchilla(chinchilla_json: Path) -> None:
     styles = {
         "muon_adamw_8bit": ("Muon + 8-bit AdamW (2.09 B/p)", "#7C3AED", "--", 1.8),
         "adamw": ("AdamW FP32 (8.00 B/p)", "#4B5563", "-", 1.9),
-        "aksa": ("Aksa Pure Standalone (0.345 B/p exp)", "#0F766E", "-", 2.6),
+        "aksa": ("Aksa Pure Standalone (0.330 B/p exp)", "#0F766E", "-", 2.6),
         "apollo_r16": ("APOLLO r=16 (0.376 B/p exp)", "#EA580C", "-.", 1.9),
     }
 

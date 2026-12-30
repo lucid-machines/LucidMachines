@@ -1,0 +1,96 @@
+{
+  "model": {
+    "arch": "VanillaMixtralMoE",
+    "hidden_dim": 256,
+    "num_layers": 6,
+    "num_heads": 4,
+    "num_experts": 8,
+    "top_k": 2
+  },
+  "steps": 500,
+  "tokens": 1024000,
+  "lr": 0.002,
+  "seed": 42,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "variants": [
+    {
+      "variant": "full_aksa",
+      "config": {
+        "rank": 16,
+        "steer_scale": 1.0,
+        "core_scale": 1.0,
+        "tail_scale": 0.5
+      },
+      "init_val_loss": 10.54107,
+      "final_val_loss": 5.22775,
+      "elapsed_s": 101.51,
+      "tok_per_s": 10088.1,
+      "peak_vram_mb": 1725.0,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "no_g_parallel",
+      "config": {
+        "rank": 16,
+        "steer_scale": 0.0,
+        "core_scale": 1.0,
+        "tail_scale": 0.5
+      },
+      "init_val_loss": 10.54107,
+      "final_val_loss": 5.30177,
+      "elapsed_s": 73.82,
+      "tok_per_s": 13871.3,
+      "peak_vram_mb": 1718.4,
+      "exp_B_per_p": 0.3783,
+      "tot_B_per_p": 2.0595
+    },
+    {
+      "variant": "no_core",
+      "config": {
+        "rank": 16,
+        "steer_scale": 1.0,
+        "core_scale": 0.0,
+        "tail_scale": 0.5
+      },
+      "init_val_loss": 10.54107,
+      "final_val_loss": 5.2338,
+      "elapsed_s": 98.65,
+      "tok_per_s": 10380.1,
+      "peak_vram_mb": 1725.3,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "no_tail",
+      "config": {
+        "rank": 16,
+        "steer_scale": 1.0,
+        "core_scale": 1.0,
+        "tail_scale": 0.0
+      },
+      "init_val_loss": 10.54107,
+      "final_val_loss": 5.79898,
+      "elapsed_s": 97.25,
+      "tok_per_s": 10529.1,
+      "peak_vram_mb": 1726.5,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "tail_only_0byte",
+      "config": {
+        "tail_only": true,
+        "tail_scale": 0.5
+      },
+      "init_val_loss": 10.54107,
+      "final_val_loss": 5.31285,
+      "elapsed_s": 92.73,
+      "tok_per_s": 11042.5,
+      "peak_vram_mb": 1698.2,
+      "exp_B_per_p": 0.0,
+      "tot_B_per_p": 1.7721
+    }
+  ]
+}
