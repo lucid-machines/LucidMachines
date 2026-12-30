@@ -312,12 +312,19 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE LoRA comparison."
                     )
                 opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr * 2.0, weight_decay=0.01)
-            elif method == "apollo_r16":
-                opt = ApolloExpertOptimizer(model, lr=lr, rank=args.rank, update_proj_gap=200, weight_decay=0.01)
+            elif method in ("apollo_r16", "apollo_r16_8bit_base"):
+                opt = ApolloExpertOptimizer(
+                    model,
+                    lr=lr,
+                    rank=args.rank,
+                    update_proj_gap=200,
+                    weight_decay=0.01,
+                    use_8bit_base=(method == "apollo_r16_8bit_base" and device.type == "cuda"),
+                )
                 apollo_exp = sum(len(g["params"]) for g in opt.param_groups if g.get("apollo"))
                 if apollo_exp == 0:
                     raise RuntimeError(
-                        "apollo_r16 found 0 2D MoE expert parameters! "
+                        f"{method} found 0 2D MoE expert parameters! "
                         "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE comparison."
                     )
             elif method == "aksa":

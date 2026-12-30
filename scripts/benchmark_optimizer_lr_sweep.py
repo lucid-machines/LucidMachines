@@ -167,9 +167,16 @@ class BF16SRAdamW(torch.optim.Optimizer):
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
@@ -223,9 +230,16 @@ class LionOptimizer(torch.optim.Optimizer):
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             beta1, beta2 = group["betas"]
@@ -283,9 +297,16 @@ class AdafactorOptimizer(torch.optim.Optimizer):
     def _rms(t: torch.Tensor) -> torch.Tensor:
         return t.norm(2) / math.sqrt(max(1, t.numel()))
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             eps1, _ = group["eps"]
@@ -371,9 +392,16 @@ class GaLoreExpertOptimizer(torch.optim.Optimizer):
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
@@ -476,9 +504,16 @@ class FiraExpertOptimizer(torch.optim.Optimizer):
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
@@ -566,6 +601,7 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
         betas: tuple[float, float] = (0.9, 0.999),
         weight_decay: float = 0.01,
         use_bf16_sr: bool = False,
+        use_8bit_base: bool = False,
     ) -> None:
         expert_2d: list[nn.Parameter] = []
         other: list[nn.Parameter] = []
@@ -578,10 +614,25 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
                 expert_2d.append(p)
             else:
                 other.append(p)
-        groups = [
-            {"params": expert_2d, "apollo": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
-            {"params": other, "apollo": False, "lr": lr, "betas": betas, "weight_decay": weight_decay},
-        ]
+        self.base_optimizer: Any = None
+        if use_8bit_base and len(other) > 0 and torch.cuda.is_available():
+            try:
+                import bitsandbytes as bnb  # type: ignore[import-not-found]
+
+                self.base_optimizer = bnb.optim.AdamW8bit(
+                    other, lr=lr, betas=betas, weight_decay=weight_decay
+                )
+            except Exception:
+                self.base_optimizer = None
+        if self.base_optimizer is not None:
+            groups = [
+                {"params": expert_2d, "apollo": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+            ]
+        else:
+            groups = [
+                {"params": expert_2d, "apollo": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+                {"params": other, "apollo": False, "lr": lr, "betas": betas, "weight_decay": weight_decay},
+            ]
         super().__init__(groups, dict(lr=lr, betas=betas, weight_decay=weight_decay))
         self.rank = int(rank)
         self.update_proj_gap = max(1, int(update_proj_gap))
@@ -589,9 +640,16 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
 
+    def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
+        super().zero_grad(set_to_none=set_to_none)
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.zero_grad(set_to_none=set_to_none)
+
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
         loss = closure() if closure is not None else None
+        if getattr(self, "base_optimizer", None) is not None:
+            self.base_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
@@ -855,7 +913,9 @@ def measure_optimizer_state_bytes(
                 k: g.get(k)
                 for k in ("projection", "Q_L", "Q_R", "C_e", "proj_basis", "last_c_orth", "state")
             }
-            expert_bytes += _accumulate_tensor_bytes(g_bufs, seen_exp)
+            p_g = g.get("param")
+            if p_g is not None and id(p_g) in expert_param_ids:
+                expert_bytes += _accumulate_tensor_bytes(g_bufs, seen_exp)
             total_bytes += _accumulate_tensor_bytes(g_bufs, seen_total, state_dtypes)
     elif isinstance(opt, MuonAdamWBaseline):
         if opt.muon_optimizer is not None:
@@ -873,6 +933,12 @@ def measure_optimizer_state_bytes(
             total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
             if id(p) in expert_param_ids:
                 expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
+        base_opt = getattr(opt, "base_optimizer", None)
+        if base_opt is not None and hasattr(base_opt, "state"):
+            for p, p_state in base_opt.state.items():
+                total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
+                if id(p) in expert_param_ids:
+                    expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
     else:
         total_bytes = _accumulate_tensor_bytes(opt.state_dict(), seen_total, state_dtypes)
 

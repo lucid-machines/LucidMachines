@@ -129,6 +129,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         use_rms_steer: bool = False,
         perp_rms_match: bool = False,
         tail_scale: float = 0.0,
+        core_scale: float = 1.0,
         transport_drift_clip: float | None = None,
         surprise_orth_blend: bool = False,
         min_parallel_ratio: float = 0.25,
@@ -166,6 +167,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.use_rms_steer = bool(use_rms_steer)
         self.perp_rms_match = bool(perp_rms_match)
         self.tail_scale = max(0.0, float(tail_scale))
+        self.core_scale = max(0.0, float(core_scale))
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
@@ -2262,7 +2264,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             )
 
             # 5. Reconstruct Orthogonal Direct-Sum Step: Delta_W = Delta_W_perp + eff_steer * Delta_W_parallel
-            perp_scale = min(4.0, math.sqrt(float(min(m, n)) / float(max(1, r)))) if self.perp_rms_match else 1.0
+            perp_scale = (min(4.0, math.sqrt(float(min(m, n)) / float(max(1, r)))) if self.perp_rms_match else 1.0) * float(self.core_scale)
             if dtype == torch.bfloat16 and device.type == "cuda":
                 delta_stack_bf = batch_delta_R[start:end, :r, :r].to(dtype=dtype)
                 if m <= n:
