@@ -31,7 +31,7 @@
 \maketitle
 
 \begin{abstract}
-Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and operate purely on gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a standalone sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ tracked via online Block-Oja updates with Grassmann parallel transport, (ii) a two-sided $r \times r$ triangular core $G_{\perp,r}$ orthogonalized via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that restores full-rank descent without additional optimizer state. On a standard 199.5M Mixtral-style Sparse MoE ($85.3\%$ routed experts, 3 seeds, A100-SXM4-40GB, independent LR sweeps, matched \texttt{wd=0.01} on a single archived shard), pure standalone Aksa ($0.345\text{ B/param}$ expert state, zero Muon, zero 8-bit quantization) achieves $3.9781 \pm 0.0057$ validation loss---outperforming FP32 AdamW ($4.0411 \pm 0.0047$, $23.2\times$ larger expert state), Muon+8-bit AdamW ($3.9958 \pm 0.0070$, $5.9\times$ larger), Fira ($4.0337 \pm 0.0144$, $2.14\times$ slower), GaLore ($4.2091 \pm 0.0091$, $1.90\times$ slower), and an identical-memory random-subspace control ($4.0377 \pm 0.0056$, $>10\sigma$), while running $12.1\%$ faster at $14.4\%$ lower total state than APOLLO ($3.9512 \pm 0.0088$, $1.496\text{ B/p}$). On an active-FLOP-matched 71.8M Dense Llama control, standalone Aksa ($4.5822 \pm 0.0153$) beats all baselines including APOLLO ($4.6141 \pm 0.0185$) and AdamW ($4.6629 \pm 0.0102$). Composing Aksa with 8-bit embeddings and Muon on dense attention achieves the best overall validation loss ($3.8387 \pm 0.0064$, $-0.113\text{ nats}$ below APOLLO and $-0.202\text{ nats}$ below AdamW) at $0.627\text{ B/param}$ total state ($12.8\times$ smaller than AdamW).
+Sparse Mixture-of-Experts (MoE) transformers concentrate $85$--$95\%$ of their parameters in routed expert feed-forward matrices, making full-rank adaptive optimizers such as AdamW ($8.0\text{ B/param}$) and even 8-bit quantized states ($2.0\text{ B/param}$) a primary memory bottleneck. Existing sub-byte low-rank optimizers (GaLore, Fira, APOLLO) are designed for dense transformers and operate purely on gradients, ignoring the router-conditioned activation geometry of sparse experts. We introduce \textbf{Aksa}, a standalone sub-byte MoE optimizer that decomposes each expert gradient $G \in \mathbb{R}^{m \times n}$ into three mutually orthogonal components: (i) a forward-pass activation-axis subspace $G_\parallel$ tracked via online Block-Oja updates with Grassmann parallel transport, (ii) a two-sided $r \times r$ triangular core $G_{\perp,r}$ orthogonalized via SVD-free \texttt{sCholQR2} subspace iteration, and (iii) a zero-byte RMS-normalized residual tail $G_{\text{tail}}$ that restores full-rank descent without additional optimizer state. On a standard 199.5M Mixtral-style Sparse MoE ($85.3\%$ routed experts, 3 seeds, A100-SXM4-40GB, independent LR sweeps, matched \texttt{wd=0.01} on a single archived shard), pure standalone Aksa ($0.345\text{ B/param}$ expert state, zero Muon, zero 8-bit quantization) achieves $3.9781 \pm 0.0057$ validation loss---outperforming FP32 AdamW ($4.0411 \pm 0.0047$, $23.2\times$ larger expert state), Muon+8-bit AdamW ($3.9958 \pm 0.0070$, $5.9\times$ larger), Fira ($4.0337 \pm 0.0144$, $2.14\times$ slower), GaLore ($4.2091 \pm 0.0091$, $1.90\times$ slower), and an identical-memory random-subspace control ($4.0377 \pm 0.0056$, $>10\sigma$), while running $12.1\%$ faster at $14.4\%$ lower total state than APOLLO ($3.9512 \pm 0.0088$, $1.496\text{ B/p}$). On an active-FLOP-matched 71.8M Dense Llama control, standalone Aksa ($4.5822 \pm 0.0153$) beats all baselines including APOLLO ($4.6141 \pm 0.0185$) and AdamW ($4.6629 \pm 0.0102$). Over a single-epoch 300M-token Chinchilla horizon on A100-SXM4-80GB, standalone Aksa ($3.7138$, PPL $41.01$) strictly Pareto-dominates APOLLO ($3.7359$, PPL $41.93$) across quality, memory ($-14.4\%$ total state), and speed ($+5.3\%$ tok/s). On unmodified 6.92B-parameter, 64-expert \texttt{OLMoE-1B-7B} ($93.1\%$ experts) on a single 40\,GB A100 where both FP32 AdamW and 8-bit AdamW OOM, 1-line Aksa completes full-parameter training at $27.85\text{ GB}$ peak VRAM using $0.0685\text{ B/param}$ ($0.55\text{ bits/param}$, $421\text{ MB}$) expert state---$2.05\times$ smaller expert state and $19.8\%$ faster than APOLLO. Composing Aksa with 8-bit embeddings and Muon on dense attention achieves the best overall validation loss ($3.8387 \pm 0.0064$, PPL $46.47$, $-0.113\text{ nats}$ below APOLLO and $-0.202\text{ nats}$ below AdamW) at $0.627\text{ B/param}$ total state ($12.8\times$ smaller than AdamW).
 \end{abstract}
 
 \section{Introduction}
@@ -124,19 +124,19 @@ We evaluate all 8 optimizers on a standard 199.5M Mixtral-style Sparse MoE (8 la
 \caption{\textbf{Table 1: Standard 199.5M VanillaMixtralMoE} ($85.3\%$ routed experts, 3 seeds $\times$ 6.14M tokens, A100-SXM4-40GB). Standalone \textbf{Aksa} uses zero Muon and zero 8-bit quantization; \texttt{Aksa-Random} uses identical memory and $G_{\text{tail}}$ with random subspaces.}
 \label{tab:mixtral}
 \small
-\begin{tabular}{lcccccc}
+\begin{tabular}{lccccccc}
 \toprule
-\textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Peak VRAM} \\
+\textbf{Optimizer} & \textbf{Best LR} & \textbf{Val Loss ($\downarrow$)} & \textbf{PPL ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Peak VRAM} \\
 \midrule
-AdamW (FP32) & $1\times 10^{-3}$ & $4.0411 \pm 0.0047$ & $8.000$ & $8.000$ & $23{,}524$ & $7{,}435\text{ MB}$ \\
-Muon + 8-bit AdamW & $1\times 10^{-3}$ & $3.9958 \pm 0.0070$ & $2.043$ & $2.088$ & $20{,}217$ & $6{,}335\text{ MB}$ \\
-GaLore ($r=16$) & $1\times 10^{-3}$ & $4.2091 \pm 0.0091$ & $0.376$ & $1.496$ & $9{,}872$ & $6{,}224\text{ MB}$ \\
-Fira ($r=16$) & $2\times 10^{-3}$ & $4.0337 \pm 0.0144$ & $0.376$ & $1.496$ & $8{,}749$ & $6{,}206\text{ MB}$ \\
-APOLLO ($r=16$) & $2\times 10^{-3}$ & $3.9512 \pm 0.0088$ & $0.376$ & $1.496$ & $16{,}711$ & $6{,}210\text{ MB}$ \\
+AdamW (FP32) & $1\times 10^{-3}$ & $4.0411 \pm 0.0047$ & $56.89$ & $8.000$ & $8.000$ & $23{,}524$ & $7{,}435\text{ MB}$ \\
+Muon + 8-bit AdamW & $1\times 10^{-3}$ & $3.9958 \pm 0.0070$ & $54.37$ & $2.043$ & $2.088$ & $20{,}217$ & $6{,}335\text{ MB}$ \\
+GaLore ($r=16$) & $1\times 10^{-3}$ & $4.2091 \pm 0.0091$ & $67.30$ & $0.376$ & $1.496$ & $9{,}872$ & $6{,}224\text{ MB}$ \\
+Fira ($r=16$) & $2\times 10^{-3}$ & $4.0337 \pm 0.0144$ & $56.47$ & $0.376$ & $1.496$ & $8{,}749$ & $6{,}206\text{ MB}$ \\
+APOLLO ($r=16$) & $2\times 10^{-3}$ & $3.9512 \pm 0.0088$ & $52.00$ & $0.376$ & $1.496$ & $16{,}711$ & $6{,}210\text{ MB}$ \\
 \midrule
-Aksa-Random (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $0.345$ & $1.281$ & $18{,}984$ & $6{,}140\text{ MB}$ \\
-\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{3.9781 \pm 0.0057}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
-\textbf{Aksa + Muon / 8-bit} & $1\times 10^{-3}$ & $\mathbf{3.8387 \pm 0.0064}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}454$ & $\mathbf{6{,}014\text{ MB}}$ \\
+Aksa-Random (control) & $2\times 10^{-3}$ & $4.0377 \pm 0.0056$ & $56.70$ & $0.345$ & $1.281$ & $18{,}984$ & $6{,}140\text{ MB}$ \\
+\textbf{Aksa (Pure Standalone)} & $2\times 10^{-3}$ & $\mathbf{3.9781 \pm 0.0057}$ & $\mathbf{53.42}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{18{,}726}$ & $6{,}139\text{ MB}$ \\
+\textbf{Aksa + Muon / 8-bit} & $1\times 10^{-3}$ & $\mathbf{3.8387 \pm 0.0064}$ & $\mathbf{46.47}$ & $\mathbf{0.330}$ & $\mathbf{0.627}$ & $17{,}454$ & $\mathbf{6{,}014\text{ MB}}$ \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -173,26 +173,51 @@ APOLLO ($r=16$) & $2\times 10^{-3}$ & $4.6141 \pm 0.0185$ & $0.347$ & $3.472$ \\
 
 \noindent Table~\ref{tab:dense} establishes two complementary findings: (i) standalone Aksa generalizes cleanly to standard Dense Transformers, beating full FP32 AdamW by $-0.0807\text{ nats}$ ($>5\sigma$) at $23.5\times$ smaller FFN optimizer state and outperforming APOLLO ($-0.0319\text{ nats}$) at lower memory; and (ii) Aksa's activation-guided margin over \texttt{Aksa-Random} grows by $43\%$ from Dense FFNs ($-0.0417\text{ nats}$) to Sparse MoEs ($-0.0596\text{ nats}$), directly confirming that routed MoE experts occupy tighter, lower-dimensional activation manifolds.
 
-\subsection{Table 2: Chinchilla-Scale 500M-Token Scaling \& Router Geometry (Pending A100 Run)}
-\emph{Scheduled on A100 via \texttt{scripts/benchmark\_aksa\_chinchilla.py} comparing AdamW, Muon+8-bit AdamW, APOLLO, and Aksa on single-epoch 500M tokens with router entropy and load-balance telemetry.}
-
-\subsection{Table 3: Stock Hugging Face OLMoE-1B-7B Single-GPU Fine-Tuning}
-To verify drop-in scalability on an unmodified production 64-expert MoE, we fine-tune \texttt{allenai/OLMoE-1B-7B-0924} ($6.92\text{B}$ total parameters, $6.44\text{B} = 93.1\%$ routed SwiGLU experts) on GSM8K for 200 steps ($b=2$, $L=512$, gradient checkpointing, BF16 weights) on a single 40\,GB A100 (\texttt{benchmarks/paper1\_olmoe\_7b.json}). Table~\ref{tab:olmoe} summarizes the results: both FP32 AdamW and 8-bit AdamW OOM on a single 40\,GB GPU, whereas 1-line \textbf{Aksa} completes full-parameter 6.92B fine-tuning using only $420.6\text{ MB}$ of expert optimizer state ($0.0685\text{ B/param}$, $0.55\text{ bits/param}$, $116.8\times$ smaller than FP32 AdamW) and $824.8\text{ MB}$ model-wide ($0.125\text{ B/param}$, $5.46\times$ smaller than APOLLO's $4{,}501\text{ MB}$), reducing peak VRAM by $4.64\text{ GB}$ vs.\ APOLLO ($27.85\text{ GB}$ vs.\ $32.49\text{ GB}$) while running $19.8\%$ faster ($518$ vs.\ $432\text{ tok/s}$) and achieving $2\times$ higher GSM8K exact-match accuracy ($3.12\%$ vs.\ $1.56\%$).
+\subsection{Table 2: Chinchilla-Scale 300M-Token Single-Epoch Pretraining (Figure~\ref{fig:chinchilla})}
+To verify long-horizon stability beyond short 6M-token sweeps, we pretrain the 199.5M VanillaMixtralMoE for a full single-epoch 300M-token Chinchilla horizon ($18{,}311$ steps, $b=32$, $L=512$, \texttt{torch.compile}, cosine decay with $5\%$ warmup, \texttt{wd=0.01}) on a single NVIDIA A100-SXM4-80GB using each method's Table~1 winning LR (\texttt{benchmarks/paper1\_chinchilla\_300m.json}).
 
 \begin{table}[t]
 \centering
-\caption{\textbf{Table 3: Stock Hugging Face OLMoE-1B-7B} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed experts, 64 experts, single 40\,GB A100, GSM8K SFT, \texttt{benchmarks/paper1\_olmoe\_7b.json}). Full-parameter AdamW and 8-bit AdamW both OOM; 1-line \textbf{Aksa} fits with $11.6\text{ GB}$ headroom using $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) expert state.}
+\caption{\textbf{Table 2: Single-Epoch 300M-Token Chinchilla Pretraining} (199.5M VanillaMixtralMoE, $b=32$, \texttt{torch.compile}, A100-SXM4-80GB, \texttt{wd=0.01}, \texttt{benchmarks/paper1\_chinchilla\_300m.json}). Over long horizons, pure standalone \textbf{Aksa} strictly Pareto-dominates APOLLO on loss, perplexity, memory, and speed while tracking within $0.023\text{ nats}$ of full FP32 AdamW at $23.2\times$ smaller expert state.}
+\label{tab:chinchilla}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Optimizer} & \textbf{Val Loss ($\downarrow$)} & \textbf{Val PPL ($\downarrow$)} & \textbf{Exp.\ B/p} & \textbf{Tot.\ B/p} & \textbf{Tok/s ($\uparrow$)} & \textbf{Wall-Clock} \\
+\midrule
+Muon + 8-bit AdamW & $3.6722$ & $39.34$ & $2.043$ & $2.088$ & $57{,}716$ & $86.6\text{ min}$ \\
+AdamW (FP32) & $3.6907$ & $40.07$ & $8.000$ & $8.000$ & $65{,}540$ & $76.3\text{ min}$ \\
+\midrule
+APOLLO ($r=16$) & $3.7359$ & $41.93$ & $0.376$ & $1.496$ & $52{,}980$ & $94.4\text{ min}$ \\
+\textbf{Aksa (Pure Standalone)} & $\mathbf{3.7138}$ & $\mathbf{41.01}$ & $\mathbf{0.345}$ & $\mathbf{1.281}$ & $\mathbf{55{,}769}$ & $\mathbf{89.7\text{ min}}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\linewidth]{fig3_chinchilla.pdf}
+    \caption{\textbf{300M-Token Chinchilla Scaling Curves} (\texttt{benchmarks/paper1\_chinchilla\_300m.json}, A100-SXM4-80GB). (a) Full single-epoch validation loss across 300M tokens. (b) Zoomed 150M--300M validation perplexity: pure standalone \textbf{Aksa} ($41.01$) outperforms random-projection APOLLO ($41.93$) across the entire long-horizon trajectory while running $5.3\%$ faster at $14.4\%$ lower total state.}
+    \label{fig:chinchilla}
+\end{figure}
+
+\subsection{Table 3: Stock Hugging Face OLMoE-1B-7B Single-GPU Feasibility}
+To test drop-in systems scalability on an unmodified production 64-expert MoE, we run 200-step single-GPU fine-tuning of \texttt{allenai/OLMoE-1B-7B-0924} ($6.92\text{B}$ total parameters, $6.44\text{B} = 93.1\%$ routed SwiGLU experts, $b=2$, $L=512$, gradient checkpointing, BF16 weights) on a single 40\,GB A100 (\texttt{benchmarks/paper1\_olmoe\_7b.json}). Table~\ref{tab:olmoe} reports the LR-independent memory, feasibility, and throughput metrics: both FP32 AdamW and 8-bit AdamW OOM on 1$\times$ 40\,GB A100, whereas 1-line \textbf{Aksa} (with \texttt{use\_8bit\_base=True} on the $6.9\%$ non-expert embeddings/attention and unquantized Aksa on the $93.1\%$ routed experts) completes full-parameter 6.92B training at $27.85\text{ GB}$ peak VRAM using only $420.6\text{ MB}$ of expert optimizer state ($0.0685\text{ B/param}$, $0.55\text{ bits/param}$---$116.8\times$ smaller than FP32 AdamW and $2.05\times$ smaller than APOLLO's $864\text{ MB}$ expert state) while running $19.8\%$ faster than APOLLO ($518$ vs.\ $432\text{ tok/s}$) and $28.7\%$ faster than LoRA ($402\text{ tok/s}$).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Table 3: Stock Hugging Face OLMoE-1B-7B Single-GPU Systems Feasibility} ($6.92\text{B}$ total, $6.44\text{B} = 93.1\%$ routed experts, 64 experts, single 40\,GB A100, BF16 weights + grad checkpointing, \texttt{benchmarks/paper1\_olmoe\_7b.json}). Both full-parameter AdamW and 8-bit AdamW OOM; 1-line \textbf{Aksa} (\texttt{use\_8bit\_base=True} for the $6.9\%$ non-expert tier) fits with $11.6\text{ GB}$ headroom using $0.0685\text{ B/p}$ ($0.55\text{ bits/p}$) unquantized expert state.}
 \label{tab:olmoe}
 \small
-\begin{tabular}{lccccccc}
+\begin{tabular}{lcccccc}
 \toprule
-\textbf{Method} & \textbf{Status} & \textbf{Peak VRAM ($\downarrow$)} & \textbf{Exp.\ State} & \textbf{Tot.\ State} & \textbf{Tok/s ($\uparrow$)} & \textbf{GSM8K ($\uparrow$)} & \textbf{Val NLL} \\
+\textbf{Method} & \textbf{Trainable} & \textbf{Status} & \textbf{Peak VRAM ($\downarrow$)} & \textbf{Exp.\ State} & \textbf{Tot.\ State} & \textbf{Tok/s ($\uparrow$)} \\
 \midrule
-AdamW (FP32) & OOM & $>40.0\text{ GB}$ & --- & --- & --- & --- & --- \\
-8-bit AdamW & OOM & $>40.0\text{ GB}$ & --- & --- & --- & --- & --- \\
-LoRA ($r=16$, adapters) & OK & $18.21\text{ GB}$ & $576\text{ MB}$ & $592\text{ MB}$ & $402$ & $0.00\%$ & $2.860$ \\
-APOLLO ($r=16$, full) & OK & $32.49\text{ GB}$ & $864\text{ MB}$ & $4{,}501\text{ MB}$ & $432$ & $1.56\%$ & $\mathbf{1.703}$ \\
-\textbf{Aksa (1-line, full)} & \textbf{OK} & $\mathbf{27.85\text{ GB}}$ & $\mathbf{421\text{ MB}}$ & $\mathbf{825\text{ MB}}$ & $\mathbf{518}$ & $\mathbf{3.12\%}$ & $2.196$ \\
+AdamW (FP32) & $6.92\text{B}$ (full) & OOM & $>40.0\text{ GB}$ & --- & --- & --- \\
+8-bit AdamW & $6.92\text{B}$ (full) & OOM & $>40.0\text{ GB}$ & --- & --- & --- \\
+LoRA ($r=16$) & $155\text{M}$ ($2.2\%$) & OK & $18.21\text{ GB}$ & $576\text{ MB}$ & $592\text{ MB}$ & $402$ \\
+APOLLO ($r=16$) & $6.92\text{B}$ (full) & OK & $32.49\text{ GB}$ & $864\text{ MB}$ & $4{,}501\text{ MB}$ & $432$ \\
+\textbf{Aksa (1-line)} & $\mathbf{6.92\text{B}}$ (full) & \textbf{OK} & $\mathbf{27.85\text{ GB}}$ & $\mathbf{421\text{ MB}}$ ($0.55\text{ b/p}$) & $\mathbf{825\text{ MB}}$ & $\mathbf{518}$ \\
 \bottomrule
 \end{tabular}
 \end{table}

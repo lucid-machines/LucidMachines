@@ -105,16 +105,18 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
             va="center",
         )
 
+    ymin = min(p["val"] for p in points) - 0.045
+    ymax = max(p["val"] for p in points) + 0.045
     ax1.set_xscale("log")
     ax1.set_xlim(0.24, 12.0)
-    ax1.set_ylim(5.36, 5.86)
+    ax1.set_ylim(ymin, ymax)
     ax1.set_xlabel("Tier-2 Expert Optimizer State (Bytes / Param, log scale)")
     ax1.set_ylabel("Validation Loss (lower is better)")
     ax1.set_title("(a) Memory-Quality Pareto Frontier (200M Mixtral MoE)")
     ax1.annotate(
         "Better\n(lower loss,\nless memory)",
-        xy=(0.28, 5.39),
-        xytext=(0.55, 5.375),
+        xy=(0.28, ymin + 0.03),
+        xytext=(0.55, ymin + 0.015),
         fontsize=8,
         color="#0F766E",
         arrowprops=dict(arrowstyle="->", color="#0F766E", lw=1.2),
@@ -164,7 +166,7 @@ def plot_fig1_pareto(points: list[dict[str, Any]]) -> None:
         )
 
     ax2.set_xlim(7.5, 25.5)
-    ax2.set_ylim(5.36, 5.86)
+    ax2.set_ylim(ymin, ymax)
     ax2.set_xlabel("Measured A100-SXM4-40GB Throughput (k tok/s)")
     ax2.set_ylabel("Validation Loss (lower is better)")
     ax2.set_title("(b) Speed-Quality Trade-off (3 Seeds, 6.14M Tokens)")
@@ -232,25 +234,96 @@ def plot_fig2_sensitivity(sens_json: Path) -> None:
     print(f"Saved {OUT_DIR / 'fig2_sensitivity.pdf'} and fig2_sensitivity.png")
 
 
+def plot_fig3_chinchilla(chinchilla_json: Path) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    data = json.loads(chinchilla_json.read_text(encoding="utf-8"))
+    results = data.get("results", {})
+    if not results:
+        return
+
+    plt.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.size": 10,
+            "axes.spines.top": False,
+            "axes.spines.right": False,
+            "axes.grid": True,
+            "grid.alpha": 0.25,
+            "grid.linestyle": "--",
+        }
+    )
+
+    styles = {
+        "muon_adamw_8bit": ("Muon + 8-bit AdamW (2.09 B/p)", "#7C3AED", "--", 1.8),
+        "adamw": ("AdamW FP32 (8.00 B/p)", "#4B5563", "-", 1.9),
+        "aksa": ("Aksa Pure Standalone (0.345 B/p exp)", "#0F766E", "-", 2.6),
+        "apollo_r16": ("APOLLO r=16 (0.376 B/p exp)", "#EA580C", "-.", 1.9),
+    }
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10.5, 3.9), dpi=240)
+
+    for key in ("muon_adamw_8bit", "adamw", "aksa", "apollo_r16"):
+        if key not in results:
+            continue
+        label, color, ls, lw = styles[key]
+        curve = [pt for pt in results[key].get("curve", []) if pt.get("tokens", 0) > 0]
+        toks_m = [pt["tokens"] / 1e6 for pt in curve]
+        vals = [pt["val_loss"] for pt in curve]
+        ppls = [pt["val_ppl"] for pt in curve]
+        ax1.plot(toks_m, vals, label=label, color=color, linestyle=ls, linewidth=lw)
+
+        # Panel B: zoomed final half (150M -> 300M tokens) in Perplexity
+        z_toks = [t for t in toks_m if t >= 145.0]
+        z_ppls = [p for t, p in zip(toks_m, ppls) if t >= 145.0]
+        ax2.plot(z_toks, z_ppls, label=f"{label.split(' (')[0]} ({z_ppls[-1]:.2f})", color=color, linestyle=ls, linewidth=lw, marker="o", markersize=3.5)
+
+    ax1.set_xlabel("Single-Epoch Pretraining Tokens (Millions)")
+    ax1.set_ylabel("Validation Loss (lower is better)")
+    ax1.set_title("(a) 300M-Token Chinchilla Scaling Curve (200M Mixtral MoE)")
+    ax1.legend(frameon=False, fontsize=8.0, loc="upper right")
+
+    ax2.set_xlabel("Single-Epoch Pretraining Tokens (Millions)")
+    ax2.set_ylabel("Validation Perplexity (lower is better)")
+    ax2.set_title("(b) Long-Horizon Zoom (150M–300M Tokens, PPL)")
+    ax2.legend(frameon=False, fontsize=8.2, loc="upper right")
+
+    fig.tight_layout()
+    fig.savefig(OUT_DIR / "fig3_chinchilla.pdf", bbox_inches="tight")
+    fig.savefig(OUT_DIR / "fig3_chinchilla.png", bbox_inches="tight", dpi=240)
+    plt.close(fig)
+    print(f"Saved {OUT_DIR / 'fig3_chinchilla.pdf'} and fig3_chinchilla.png")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate Aksa paper figures from benchmark JSON.")
     parser.add_argument(
         "--table1_json",
         type=Path,
-        default=REPO_ROOT / "benchmarks" / "paper1_vanilla_mixtral_neurips_3seed.json",
+        default=REPO_ROOT / "benchmarks" / "paper1_baselines_same_shard_3seed.json",
     )
-    parser.add_argument("--aksa_override_json", type=Path, default=None)
+    parser.add_argument(
+        "--aksa_override_json",
+        type=Path,
+        default=REPO_ROOT / "benchmarks" / "paper1_aksa_wd001_verify_3seed.json",
+    )
     parser.add_argument(
         "--sensitivity_json",
         type=Path,
         default=REPO_ROOT / "benchmarks" / "aksa_sensitivity.json",
     )
+    parser.add_argument(
+        "--chinchilla_json",
+        type=Path,
+        default=REPO_ROOT / "benchmarks" / "paper1_chinchilla_300m.json",
+    )
     args = parser.parse_args()
     if args.table1_json.is_file():
-        pts = load_points_from_json(args.table1_json, args.aksa_override_json)
+        pts = load_points_from_json(args.table1_json, args.aksa_override_json if args.aksa_override_json.is_file() else None)
         plot_fig1_pareto(pts)
     if args.sensitivity_json.is_file():
         plot_fig2_sensitivity(args.sensitivity_json)
+    if args.chinchilla_json.is_file():
+        plot_fig3_chinchilla(args.chinchilla_json)
 
 
 if __name__ == "__main__":
