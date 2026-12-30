@@ -329,13 +329,14 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         f"{method} found 0 2D MoE expert parameters! "
                         "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE comparison."
                     )
-            elif method == "aksa":
+            elif method in ("aksa", "aksa_nocore"):
                 opt = Aksa(
                     model,
                     lr=lr,
                     rank=args.rank,
                     num_steer_dirs=4,
                     tail_scale=float(args.tail_scale),
+                    use_core=(method != "aksa_nocore"),
                     use_muon=False,
                     use_8bit_base=(device.type == "cuda"),
                     auto_attach_hooks=True,

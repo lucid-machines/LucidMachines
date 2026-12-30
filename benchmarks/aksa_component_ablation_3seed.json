@@ -1,0 +1,253 @@
+{
+  "model": {
+    "arch": "VanillaMixtralMoE",
+    "hidden_dim": 256,
+    "num_layers": 6,
+    "num_heads": 4,
+    "num_experts": 8,
+    "top_k": 2
+  },
+  "shard_dirs": [
+    "data/junkie_v2_shards/junkie_stage1"
+  ],
+  "seeds": [
+    42,
+    1337,
+    2026
+  ],
+  "steps": 500,
+  "tokens_per_seed": 1024000,
+  "val_tokens": 131072,
+  "lr": 0.002,
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "summary": {
+    "full_aksa_full_core": {
+      "val_loss_mean": 5.5538,
+      "val_loss_std": 0.00581,
+      "per_seed_val_loss": [
+        5.55386,
+        5.54796,
+        5.55958
+      ],
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489,
+      "tok_per_s_mean": 9056.0
+    },
+    "full_aksa_triu_core": {
+      "val_loss_mean": 5.56025,
+      "val_loss_std": 0.01607,
+      "per_seed_val_loss": [
+        5.56864,
+        5.54172,
+        5.57038
+      ],
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489,
+      "tok_per_s_mean": 8896.2
+    },
+    "aksa_lite_no_core": {
+      "val_loss_mean": 5.56226,
+      "val_loss_std": 0.01532,
+      "per_seed_val_loss": [
+        5.57376,
+        5.54487,
+        5.56816
+      ],
+      "exp_B_per_p": 0.1177,
+      "tot_B_per_p": 1.8615,
+      "tok_per_s_mean": 7901.7
+    },
+    "core_plus_tail_only": {
+      "val_loss_mean": 5.62104,
+      "val_loss_std": 0.01588,
+      "per_seed_val_loss": [
+        5.63226,
+        5.60287,
+        5.62798
+      ],
+      "exp_B_per_p": 0.3783,
+      "tot_B_per_p": 2.0595,
+      "tok_per_s_mean": 12517.7
+    },
+    "tail_only_0byte": {
+      "val_loss_mean": 5.6345,
+      "val_loss_std": 0.01283,
+      "per_seed_val_loss": [
+        5.64417,
+        5.61995,
+        5.63938
+      ],
+      "exp_B_per_p": 0.0,
+      "tot_B_per_p": 1.7721,
+      "tok_per_s_mean": 12231.6
+    }
+  },
+  "runs": [
+    {
+      "variant": "full_aksa_full_core",
+      "seed": 42,
+      "init_val_loss": 10.52984,
+      "final_val_loss": 5.55386,
+      "elapsed_s": 110.55,
+      "tok_per_s": 9262.8,
+      "peak_vram_mb": 1725.0,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "full_aksa_full_core",
+      "seed": 1337,
+      "init_val_loss": 10.54138,
+      "final_val_loss": 5.54796,
+      "elapsed_s": 110.29,
+      "tok_per_s": 9285.0,
+      "peak_vram_mb": 1723.8,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "full_aksa_full_core",
+      "seed": 2026,
+      "init_val_loss": 10.54689,
+      "final_val_loss": 5.55958,
+      "elapsed_s": 118.79,
+      "tok_per_s": 8620.1,
+      "peak_vram_mb": 1724.5,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "full_aksa_triu_core",
+      "seed": 42,
+      "init_val_loss": 10.52984,
+      "final_val_loss": 5.56864,
+      "elapsed_s": 122.0,
+      "tok_per_s": 8393.7,
+      "peak_vram_mb": 1721.8,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "full_aksa_triu_core",
+      "seed": 1337,
+      "init_val_loss": 10.54138,
+      "final_val_loss": 5.54172,
+      "elapsed_s": 110.61,
+      "tok_per_s": 9258.0,
+      "peak_vram_mb": 1722.8,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "full_aksa_triu_core",
+      "seed": 2026,
+      "init_val_loss": 10.54689,
+      "final_val_loss": 5.57038,
+      "elapsed_s": 113.31,
+      "tok_per_s": 9037.0,
+      "peak_vram_mb": 1720.0,
+      "exp_B_per_p": 0.496,
+      "tot_B_per_p": 2.1489
+    },
+    {
+      "variant": "aksa_lite_no_core",
+      "seed": 42,
+      "init_val_loss": 10.52984,
+      "final_val_loss": 5.57376,
+      "elapsed_s": 128.18,
+      "tok_per_s": 7988.6,
+      "peak_vram_mb": 1703.1,
+      "exp_B_per_p": 0.1177,
+      "tot_B_per_p": 1.8615
+    },
+    {
+      "variant": "aksa_lite_no_core",
+      "seed": 1337,
+      "init_val_loss": 10.54138,
+      "final_val_loss": 5.54487,
+      "elapsed_s": 133.98,
+      "tok_per_s": 7642.8,
+      "peak_vram_mb": 1705.1,
+      "exp_B_per_p": 0.1177,
+      "tot_B_per_p": 1.8615
+    },
+    {
+      "variant": "aksa_lite_no_core",
+      "seed": 2026,
+      "init_val_loss": 10.54689,
+      "final_val_loss": 5.56816,
+      "elapsed_s": 126.83,
+      "tok_per_s": 8073.7,
+      "peak_vram_mb": 1706.6,
+      "exp_B_per_p": 0.1177,
+      "tot_B_per_p": 1.8615
+    },
+    {
+      "variant": "core_plus_tail_only",
+      "seed": 42,
+      "init_val_loss": 10.52984,
+      "final_val_loss": 5.63226,
+      "elapsed_s": 81.07,
+      "tok_per_s": 12631.7,
+      "peak_vram_mb": 1716.9,
+      "exp_B_per_p": 0.3783,
+      "tot_B_per_p": 2.0595
+    },
+    {
+      "variant": "core_plus_tail_only",
+      "seed": 1337,
+      "init_val_loss": 10.54138,
+      "final_val_loss": 5.60287,
+      "elapsed_s": 82.21,
+      "tok_per_s": 12455.5,
+      "peak_vram_mb": 1715.9,
+      "exp_B_per_p": 0.3783,
+      "tot_B_per_p": 2.0595
+    },
+    {
+      "variant": "core_plus_tail_only",
+      "seed": 2026,
+      "init_val_loss": 10.54689,
+      "final_val_loss": 5.62798,
+      "elapsed_s": 82.14,
+      "tok_per_s": 12466.0,
+      "peak_vram_mb": 1716.4,
+      "exp_B_per_p": 0.3783,
+      "tot_B_per_p": 2.0595
+    },
+    {
+      "variant": "tail_only_0byte",
+      "seed": 42,
+      "init_val_loss": 10.52984,
+      "final_val_loss": 5.64417,
+      "elapsed_s": 86.32,
+      "tok_per_s": 11862.5,
+      "peak_vram_mb": 1701.7,
+      "exp_B_per_p": 0.0,
+      "tot_B_per_p": 1.7721
+    },
+    {
+      "variant": "tail_only_0byte",
+      "seed": 1337,
+      "init_val_loss": 10.54138,
+      "final_val_loss": 5.61995,
+      "elapsed_s": 83.43,
+      "tok_per_s": 12274.0,
+      "peak_vram_mb": 1700.7,
+      "exp_B_per_p": 0.0,
+      "tot_B_per_p": 1.7721
+    },
+    {
+      "variant": "tail_only_0byte",
+      "seed": 2026,
+      "init_val_loss": 10.54689,
+      "final_val_loss": 5.63938,
+      "elapsed_s": 81.54,
+      "tok_per_s": 12558.3,
+      "peak_vram_mb": 1693.9,
+      "exp_B_per_p": 0.0,
+      "tot_B_per_p": 1.7721
+    }
+  ]
+}

@@ -142,15 +142,20 @@ class AksaLiteNoCoreOptimizer:
         self.tail_scale = float(tail_scale)
         self.clip_val = float(clip_val)
         self.step_count = 0
-        self.hook_handles = attach_centroid_hooks(model, num_dirs=self.num_steer_dirs, refresh_gap=2)
+        self.hook_handles = attach_centroid_hooks(model, num_dirs=self.num_steer_dirs)
 
         self.hidden_entries: list[dict[str, Any]] = []
         base_params: list[nn.Parameter] = []
-        # Map parameter id -> owning Linear module (for reading _aksa_C_e)
-        param_to_mod: dict[int, nn.Module] = {}
+        # Map expert Linear weight id -> (moe_module, expert_idx, steer_role)
+        expert_meta: dict[int, tuple[nn.Module, int, str]] = {}
         for mod in model.modules():
-            if isinstance(mod, nn.Linear) and mod.weight is not None:
-                param_to_mod[id(mod.weight)] = mod
+            experts = getattr(mod, "experts", None)
+            if isinstance(experts, nn.ModuleList) and hasattr(mod, "get_batch_steering_subspaces"):
+                for e_idx, exp in enumerate(experts):
+                    for subname, submod in exp.named_modules():
+                        if isinstance(submod, nn.Linear) and submod.weight is not None:
+                            role = "hidden" if ("down" in subname or subname == "w2") else "input"
+                            expert_meta[id(submod.weight)] = (mod, e_idx, role)
 
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -160,11 +165,14 @@ class AksaLiteNoCoreOptimizer:
                 "embed" in low or "head" in low or "router" in low or "gate.weight" in low
             )
             if p.dim() >= 2 and not is_embed_or_router:
+                meta = expert_meta.get(id(p))
                 self.hidden_entries.append(
                     {
                         "name": name,
                         "param": p,
-                        "module": param_to_mod.get(id(p)),
+                        "moe_mod": meta[0] if meta is not None else None,
+                        "expert_idx": meta[1] if meta is not None else None,
+                        "steer_role": meta[2] if meta is not None else None,
                         "is_expert": ".experts." in name,
                         "last_c": None,
                         "m_c": None,
@@ -208,6 +216,8 @@ class AksaLiteNoCoreOptimizer:
         self.base_optimizer.step()
         b1, b2 = self.betas
         wd_mul = 1.0 - self.lr * self.weight_decay
+        # Cache per-(moe_mod, role) subspaces once per step
+        subspace_cache: dict[tuple[int, str], tuple[torch.Tensor, list[bool]] | None] = {}
         for ent in self.hidden_entries:
             p: nn.Parameter = ent["param"]
             g = p.grad
@@ -216,8 +226,21 @@ class AksaLiteNoCoreOptimizer:
             if self.weight_decay > 0.0:
                 p.data.mul_(wd_mul)
             gf = g.float()  # [m, n]
-            mod = ent["module"]
-            c_raw = getattr(mod, "_aksa_C_e", None) if mod is not None else None
+            moe_mod = ent["moe_mod"]
+            c_raw = None
+            if moe_mod is not None:
+                key = (id(moe_mod), str(ent["steer_role"]))
+                if key not in subspace_cache:
+                    subspace_cache[key] = moe_mod.get_batch_steering_subspaces(
+                        steer_role=str(ent["steer_role"]),
+                        num_dirs=self.num_steer_dirs,
+                        device=gf.device,
+                        dtype=torch.float32,
+                    )
+                pack = subspace_cache[key]
+                e_idx = int(ent["expert_idx"])
+                if pack is not None and e_idx < len(pack[1]) and pack[1][e_idx]:
+                    c_raw = pack[0][e_idx]
             if c_raw is not None and c_raw.ndim == 2 and c_raw.shape[0] == gf.shape[1]:
                 C = c_raw.to(device=gf.device, dtype=torch.float32)  # [n, k_c]
                 ent["step"] += 1
@@ -436,6 +459,7 @@ def main() -> None:
     p.add_argument("--num_experts", type=int, default=8)
     p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--val_batches", type=int, default=64)
+    p.add_argument("--resume", action="store_true")
     p.add_argument("--output", default="benchmarks/aksa_component_ablation_3seed.json")
     args = p.parse_args()
 
@@ -499,7 +523,19 @@ def main() -> None:
         "runs": [],
     }
 
+    out_path = Path(args.output)
+    if args.resume and out_path.is_file():
+        import json as _json
+
+        prev = _json.loads(out_path.read_text(encoding="utf-8"))
+        results["summary"] = dict(prev.get("summary", {}))
+        results["runs"] = list(prev.get("runs", []))
+        print(f"[Resume] Loaded existing summaries: {list(results['summary'].keys())}", flush=True)
+
     for name, cfg in variants:
+        if name in results["summary"]:
+            print(f"[Resume] Skipping completed variant: {name}", flush=True)
+            continue
         v_runs = []
         for s in seeds:
             row = _run_one(name, cfg, s, args, vocab_size, val_batches, device, amp_ctx)

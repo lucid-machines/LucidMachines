@@ -1,0 +1,340 @@
+{
+  "model": {
+    "arch": "VanillaMixtralMoE",
+    "hidden_dim": 256,
+    "num_layers": 6,
+    "num_heads": 4,
+    "num_experts": 8,
+    "top_k": 2
+  },
+  "shard_dirs": [
+    "data/junkie_v2_shards/junkie_stage1"
+  ],
+  "sweep_steps": 300,
+  "eval_steps": 500,
+  "sweep_val_tokens": 65536,
+  "test_val_tokens": 131072,
+  "seeds": [
+    42,
+    1337,
+    2026
+  ],
+  "gpu_name": "NVIDIA GeForce RTX 5070 Laptop GPU",
+  "stage_a_lr_sweep": {
+    "aksa_nocore_kc4": [
+      {
+        "optimizer": "aksa_nocore_kc4",
+        "lr": 0.001,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.1975,
+        "exp_B_per_p": 0.1402,
+        "tot_B_per_p": 1.8615,
+        "tok_per_s": 10158.7,
+        "elapsed_s": 60.48
+      },
+      {
+        "optimizer": "aksa_nocore_kc4",
+        "lr": 0.002,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 5.98081,
+        "exp_B_per_p": 0.1402,
+        "tot_B_per_p": 1.8615,
+        "tok_per_s": 11631.1,
+        "elapsed_s": 52.82
+      },
+      {
+        "optimizer": "aksa_nocore_kc4",
+        "lr": 0.004,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 5.91885,
+        "exp_B_per_p": 0.1402,
+        "tot_B_per_p": 1.8615,
+        "tok_per_s": 11228.0,
+        "elapsed_s": 54.72
+      },
+      {
+        "optimizer": "aksa_nocore_kc4",
+        "lr": 0.008,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.47633,
+        "exp_B_per_p": 0.1402,
+        "tot_B_per_p": 1.8615,
+        "tok_per_s": 10369.1,
+        "elapsed_s": 59.25
+      }
+    ],
+    "apollo_all2d_r16": [
+      {
+        "optimizer": "apollo_all2d_r16",
+        "lr": 0.002,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.279,
+        "exp_B_per_p": 0.5626,
+        "tot_B_per_p": 2.1982,
+        "tok_per_s": 10426.1,
+        "elapsed_s": 58.93
+      },
+      {
+        "optimizer": "apollo_all2d_r16",
+        "lr": 0.004,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.08829,
+        "exp_B_per_p": 0.5626,
+        "tot_B_per_p": 2.1982,
+        "tok_per_s": 10294.3,
+        "elapsed_s": 59.68
+      },
+      {
+        "optimizer": "apollo_all2d_r16",
+        "lr": 0.008,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 5.98126,
+        "exp_B_per_p": 0.5626,
+        "tot_B_per_p": 2.1982,
+        "tok_per_s": 10185.0,
+        "elapsed_s": 60.32
+      },
+      {
+        "optimizer": "apollo_all2d_r16",
+        "lr": 0.012,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 5.96212,
+        "exp_B_per_p": 0.5626,
+        "tot_B_per_p": 2.1982,
+        "tok_per_s": 10033.3,
+        "elapsed_s": 61.24
+      },
+      {
+        "optimizer": "apollo_all2d_r16",
+        "lr": 0.016,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 5.92946,
+        "exp_B_per_p": 0.5626,
+        "tot_B_per_p": 2.1982,
+        "tok_per_s": 9825.1,
+        "elapsed_s": 62.53
+      }
+    ],
+    "adamw_fp32": [
+      {
+        "optimizer": "adamw_fp32",
+        "lr": 0.001,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.17429,
+        "exp_B_per_p": 8.0,
+        "tot_B_per_p": 8.0,
+        "tok_per_s": 14773.9,
+        "elapsed_s": 41.59
+      },
+      {
+        "optimizer": "adamw_fp32",
+        "lr": 0.002,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.0284,
+        "exp_B_per_p": 8.0,
+        "tot_B_per_p": 8.0,
+        "tok_per_s": 14210.8,
+        "elapsed_s": 43.23
+      },
+      {
+        "optimizer": "adamw_fp32",
+        "lr": 0.004,
+        "seed": 42,
+        "steps": 300,
+        "diverged": false,
+        "final_val_loss": 6.23923,
+        "exp_B_per_p": 8.0,
+        "tot_B_per_p": 8.0,
+        "tok_per_s": 14117.8,
+        "elapsed_s": 43.52
+      }
+    ]
+  },
+  "best_lrs": {
+    "aksa_nocore_kc4": 0.004,
+    "apollo_all2d_r16": 0.016,
+    "adamw_fp32": 0.002
+  },
+  "boundary_warnings": {
+    "aksa_nocore_kc4": false,
+    "apollo_all2d_r16": true,
+    "adamw_fp32": false
+  },
+  "stage_b_multi_seed": {
+    "aksa_nocore_kc4": {
+      "best_lr": 0.004,
+      "val_loss_mean": 5.60722,
+      "val_loss_std": 0.02444,
+      "per_seed_val_loss": [
+        5.60474,
+        5.58411,
+        5.6328
+      ],
+      "exp_B_per_p": 0.1402,
+      "tot_B_per_p": 1.8615,
+      "tok_per_s_mean": 10886.4,
+      "runs": [
+        {
+          "optimizer": "aksa_nocore_kc4",
+          "lr": 0.004,
+          "seed": 42,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.60474,
+          "exp_B_per_p": 0.1402,
+          "tot_B_per_p": 1.8615,
+          "tok_per_s": 11183.1,
+          "elapsed_s": 91.57
+        },
+        {
+          "optimizer": "aksa_nocore_kc4",
+          "lr": 0.004,
+          "seed": 1337,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.58411,
+          "exp_B_per_p": 0.1402,
+          "tot_B_per_p": 1.8615,
+          "tok_per_s": 10507.0,
+          "elapsed_s": 97.46
+        },
+        {
+          "optimizer": "aksa_nocore_kc4",
+          "lr": 0.004,
+          "seed": 2026,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.6328,
+          "exp_B_per_p": 0.1402,
+          "tot_B_per_p": 1.8615,
+          "tok_per_s": 10969.0,
+          "elapsed_s": 93.35
+        }
+      ]
+    },
+    "apollo_all2d_r16": {
+      "best_lr": 0.016,
+      "val_loss_mean": 5.60454,
+      "val_loss_std": 0.01396,
+      "per_seed_val_loss": [
+        5.59018,
+        5.61807,
+        5.60536
+      ],
+      "exp_B_per_p": 0.5626,
+      "tot_B_per_p": 2.1982,
+      "tok_per_s_mean": 10235.0,
+      "runs": [
+        {
+          "optimizer": "apollo_all2d_r16",
+          "lr": 0.016,
+          "seed": 42,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.59018,
+          "exp_B_per_p": 0.5626,
+          "tot_B_per_p": 2.1982,
+          "tok_per_s": 10386.1,
+          "elapsed_s": 98.59
+        },
+        {
+          "optimizer": "apollo_all2d_r16",
+          "lr": 0.016,
+          "seed": 1337,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.61807,
+          "exp_B_per_p": 0.5626,
+          "tot_B_per_p": 2.1982,
+          "tok_per_s": 10251.7,
+          "elapsed_s": 99.89
+        },
+        {
+          "optimizer": "apollo_all2d_r16",
+          "lr": 0.016,
+          "seed": 2026,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.60536,
+          "exp_B_per_p": 0.5626,
+          "tot_B_per_p": 2.1982,
+          "tok_per_s": 10067.3,
+          "elapsed_s": 101.72
+        }
+      ]
+    },
+    "adamw_fp32": {
+      "best_lr": 0.002,
+      "val_loss_mean": 5.70703,
+      "val_loss_std": 0.01753,
+      "per_seed_val_loss": [
+        5.71014,
+        5.68815,
+        5.7228
+      ],
+      "exp_B_per_p": 8.0,
+      "tot_B_per_p": 8.0,
+      "tok_per_s_mean": 14800.0,
+      "runs": [
+        {
+          "optimizer": "adamw_fp32",
+          "lr": 0.002,
+          "seed": 42,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.71014,
+          "exp_B_per_p": 8.0,
+          "tot_B_per_p": 8.0,
+          "tok_per_s": 14810.2,
+          "elapsed_s": 69.14
+        },
+        {
+          "optimizer": "adamw_fp32",
+          "lr": 0.002,
+          "seed": 1337,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.68815,
+          "exp_B_per_p": 8.0,
+          "tot_B_per_p": 8.0,
+          "tok_per_s": 14849.0,
+          "elapsed_s": 68.96
+        },
+        {
+          "optimizer": "adamw_fp32",
+          "lr": 0.002,
+          "seed": 2026,
+          "steps": 500,
+          "diverged": false,
+          "final_val_loss": 5.7228,
+          "exp_B_per_p": 8.0,
+          "tot_B_per_p": 8.0,
+          "tok_per_s": 14740.8,
+          "elapsed_s": 69.47
+        }
+      ]
+    }
+  }
+}

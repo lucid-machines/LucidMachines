@@ -130,6 +130,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         perp_rms_match: bool = False,
         tail_scale: float = 0.0,
         core_scale: float = 1.0,
+        use_core: bool = True,
         transport_drift_clip: float | None = None,
         surprise_orth_blend: bool = False,
         min_parallel_ratio: float = 0.25,
@@ -168,6 +169,7 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.perp_rms_match = bool(perp_rms_match)
         self.tail_scale = max(0.0, float(tail_scale))
         self.core_scale = max(0.0, float(core_scale))
+        self.use_core = bool(use_core)
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
@@ -1656,27 +1658,31 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         expert_wd = self.expert_wd
         n_steer_dirs = int(getattr(self, "num_steer_dirs", 4))
 
-        if not hasattr(self, "_triangular_buffers"):
-            self._triangular_buffers = {}
-        buf_key = ("v3", device, dtype)
-        buf = self._triangular_buffers.get(buf_key)
-        if buf is None or buf["batch_mom"].size(0) < N:
-            alloc_n = max(N, len(self.layer_groups))
-            buf = {
-                "batch_mom": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
-                "batch_var": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
-                "R_batch": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
-                "batch_delta_R": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
-                "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
-            }
-            self._triangular_buffers[buf_key] = buf
-        batch_mom = buf["batch_mom"][:N]
-        batch_var = buf["batch_var"][:N]
-        R_batch = buf["R_batch"][:N]
-        batch_delta_R = buf["batch_delta_R"][:N]
-        step_vals = buf["step_vals"][:N]
-        R_batch.zero_()
-        batch_delta_R.zero_()
+        use_core = bool(getattr(self, "use_core", True))
+        if use_core:
+            if not hasattr(self, "_triangular_buffers"):
+                self._triangular_buffers = {}
+            buf_key = ("v3", device, dtype)
+            buf = self._triangular_buffers.get(buf_key)
+            if buf is None or buf["batch_mom"].size(0) < N:
+                alloc_n = max(N, len(self.layer_groups))
+                buf = {
+                    "batch_mom": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                    "batch_var": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=torch.float32),
+                    "R_batch": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                    "batch_delta_R": torch.zeros(alloc_n, self.rank, self.rank, device=device, dtype=dtype),
+                    "step_vals": torch.zeros(alloc_n, 1, 1, device=device, dtype=torch.float32),
+                }
+                self._triangular_buffers[buf_key] = buf
+            batch_mom = buf["batch_mom"][:N]
+            batch_var = buf["batch_var"][:N]
+            R_batch = buf["R_batch"][:N]
+            batch_delta_R = buf["batch_delta_R"][:N]
+            step_vals = buf["step_vals"][:N]
+            R_batch.zero_()
+            batch_delta_R.zero_()
+        else:
+            batch_mom = batch_var = R_batch = batch_delta_R = step_vals = None
 
         if not hasattr(self, "_bucket_buffers"):
             self._bucket_buffers = {}
@@ -1749,16 +1755,19 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             centroid_on_ql = m > n
             k_c = min(n_steer_dirs, d_in)
 
-            bkey = ("v3", chunk_idx, m, n, r, steer_role, device, dtype)
-            bbuf = self._bucket_buffers.get(bkey)
-            if bbuf is None or bbuf["QL_stack"].size(0) < K:
-                bbuf = {
-                    "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
-                    "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
-                }
-                self._bucket_buffers[bkey] = bbuf
-            QL_stack = bbuf["QL_stack"][:K]
-            QR_stack = bbuf["QR_stack"][:K]
+            if use_core:
+                bkey = ("v3", chunk_idx, m, n, r, steer_role, device, dtype)
+                bbuf = self._bucket_buffers.get(bkey)
+                if bbuf is None or bbuf["QL_stack"].size(0) < K:
+                    bbuf = {
+                        "QL_stack": torch.zeros(K, d_small, self.rank + 1, device=device, dtype=dtype),
+                        "QR_stack": torch.zeros(K, d_large, self.rank + 1, device=device, dtype=dtype),
+                    }
+                    self._bucket_buffers[bkey] = bbuf
+                QL_stack = bbuf["QL_stack"][:K]
+                QR_stack = bbuf["QR_stack"][:K]
+            else:
+                QL_stack = QR_stack = None
 
             G_raw = torch.stack([g["param"].grad.data for g in g_list], dim=0)  # [K, d_out, d_in]
             use_bf16_tc = bool(dtype == torch.bfloat16 and device.type == "cuda")
@@ -1989,6 +1998,48 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                 del G_c_act, M_c_s, V_c_s
             elif not use_bf16_tc:
                 G_perp_f32 = G_f32
+
+            if not use_core:
+                # Batched Core-Free Aksa: G = G_parallel (+) G_tail (zero Q_L, Q_R, sCholQR2, or r x r core)
+                g_tail = G_raw.float() if use_bf16_tc else G_perp_f32
+                if self.tail_scale > 0.0:
+                    rms_t = g_tail.pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                    Delta_W = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale)
+                    del rms_t
+                else:
+                    Delta_W = torch.zeros_like(g_tail)
+                if active_s_idx and C_act is not None and U_c_s_cache is not None:
+                    dw_c = torch.bmm(Delta_W[active_s_idx], C_act)
+                    dW_par = torch.bmm(U_c_s_cache, C_act.transpose(1, 2))
+                    Delta_W[active_s_idx] = (
+                        Delta_W[active_s_idx]
+                        - torch.bmm(dw_c, C_act.transpose(1, 2))
+                        + dW_par * eff_steer
+                    )
+                    del dw_c, dW_par
+                if dtype == torch.bfloat16 and device.type == "cuda":
+                    base_seed = (int(self.step_count) + 1) * 1_000_003
+                    bf16_stochastic_round_update_batch_(
+                        [g["param"].data for g in g_list],
+                        Delta_W.to(dtype=dtype),
+                        beta_wd,
+                        alpha_upd,
+                        base_seed=base_seed + start * 9176,
+                    )
+                else:
+                    for b_idx, g in enumerate(g_list):
+                        p_data = g["param"].data
+                        if expert_wd != 0:
+                            p_data.mul_(beta_wd)
+                        p_data.add_(Delta_W[b_idx].to(dtype=p_data.dtype), alpha=alpha_upd)
+                for g in g_list:
+                    g["state"]["step"] = g["state"].get("step", 0) + 1
+                del G_raw, Delta_W
+                if G_f32 is not None:
+                    del G_f32
+                if "G_perp_f32" in locals():
+                    del G_perp_f32
+                continue
 
             if use_bf16_tc:
                 G_stack = G_raw if m <= n else G_raw.transpose(1, 2)
@@ -2865,6 +2916,7 @@ class Aksa(CentroidSteerOptimizer):
         rank: int = 16,
         num_steer_dirs: int = 4,
         tail_scale: float = 0.5,
+        use_core: bool = True,
         use_muon: bool = False,
         use_8bit_base: bool = False,
         auto_attach_hooks: bool = True,
@@ -2888,6 +2940,7 @@ class Aksa(CentroidSteerOptimizer):
             rank=rank,
             num_steer_dirs=num_steer_dirs,
             tail_scale=tail_scale,
+            use_core=use_core,
             use_muon=use_muon,
             use_8bit_base=use_8bit_base,
             **kwargs,

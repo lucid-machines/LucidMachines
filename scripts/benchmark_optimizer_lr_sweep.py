@@ -93,7 +93,9 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "fira_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "apollo_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
-    "apollo_all2d_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "apollo_all2d_r16": [2e-3, 4e-3, 8e-3, 1.6e-2, 2.4e-2],
+    "aksa_nocore_kc4": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "aksa_nocore_random_kc4": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_v2": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -126,6 +128,8 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "centroid_no_muon_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
     "centroid_pure": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "centroid_pure_random": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
+    "aksa_nocore_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
+    "aksa_nocore_random_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "centroid_steer_tail_r32": {
         "weight_decay": 0.01,
         "betas": (0.9, 0.999),
@@ -1348,19 +1352,29 @@ def make_optimizer(
         "centroid_no_muon_tail",
         "centroid_pure",
         "centroid_pure_random",
+        "aksa_nocore_kc4",
+        "aksa_nocore_random_kc4",
         "centroid_random_subspace",
         "centroid_nosteer",
         "centroid_no_muon",
     ):
         cs_hp = DEFAULT_OPT_HYPERPARAMS.get(name, DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {}))
-        is_pure = name in ("centroid_pure", "centroid_pure_random")
+        is_pure = name in ("centroid_pure", "centroid_pure_random", "aksa_nocore_kc4", "aksa_nocore_random_kc4")
+        use_core = name not in ("aksa_nocore_kc4", "aksa_nocore_random_kc4")
         steer_mode = (
             "random_same_mem"
-            if name in ("centroid_random_subspace", "centroid_random_tail", "centroid_pure_random")
+            if name in ("centroid_random_subspace", "centroid_random_tail", "centroid_pure_random", "aksa_nocore_random_kc4")
             else "upgraded"
         )
         steer_scale = 0.0 if name == "centroid_nosteer" else 1.0
-        use_muon = name not in ("centroid_no_muon", "centroid_no_muon_tail", "centroid_pure", "centroid_pure_random")
+        use_muon = name not in (
+            "centroid_no_muon",
+            "centroid_no_muon_tail",
+            "centroid_pure",
+            "centroid_pure_random",
+            "aksa_nocore_kc4",
+            "aksa_nocore_random_kc4",
+        )
         is_v2 = name == "centroid_steer_v2"
         eff_rank = int(cs_hp.get("rank_override", rank))
         betas_t = tuple(cs_hp.get("betas", (0.9, 0.999)))
@@ -1379,6 +1393,7 @@ def make_optimizer(
             use_muon=use_muon,
             muon_lr=float(lr) * float(cs_hp.get("muon_lr_ratio", 20.0)),
             use_triangular_core=True,
+            use_core=use_core,
             use_8bit_base=(device.type == "cuda" and not is_pure),
             surprise_orth_blend=(name != "centroid_nosteer"),
             adaptive_subspace_refresh=is_v2,
@@ -1462,6 +1477,7 @@ def _train_single_run(
     val_batches: list[tuple[torch.Tensor, torch.Tensor]],
     device: torch.device,
     seed: int,
+    grad_accum: int = 1,
 ) -> Optional[dict[str, Any]]:
     torch.manual_seed(seed)
     random.seed(seed)
@@ -1488,22 +1504,27 @@ def _train_single_run(
     # Balance is model behavior, not a privilege of a specific optimizer.
     # step_bias consumes and clears pending counts; a second flush is a no-op.
     routers = [mod for mod in model.modules() if hasattr(mod, "step_bias")]
-    n_steps = max(1, len(train_batches))
-    for step_idx, (xb, yb) in enumerate(train_batches, start=1):
+    ga = max(1, int(grad_accum))
+    n_steps = max(1, len(train_batches) // ga)
+    for step_idx in range(1, n_steps + 1):
         cur_lr = _cosine_lr(step_idx, n_steps, peak_lr=float(lr))
         _apply_lr(opt, cur_lr)
         opt.zero_grad(set_to_none=True)
-        with amp_ctx():
-            loss = _triune_loss(model, xb.to(device), yb.to(device))
-        if not math.isfinite(float(loss.detach().item())):
-            diverged = True
+        for micro_i in range(ga):
+            xb, yb = train_batches[(step_idx - 1) * ga + micro_i]
+            with amp_ctx():
+                loss = _triune_loss(model, xb.to(device), yb.to(device)) / float(ga)
+            if not math.isfinite(float(loss.detach().item())):
+                diverged = True
+                break
+            loss.backward()
+            tokens += xb.numel()
+        if diverged:
             break
-        loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         for router in routers:
             router.step_bias()
-        tokens += xb.numel()
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     elapsed_s = max(1e-6, time.perf_counter() - t0)
@@ -1610,6 +1631,7 @@ def run_optimizer_lr_sweep(
     device: torch.device = torch.device("cpu"),
     progress_path: Optional[Path] = None,
     val_batches_count: int = 32,
+    grad_accum: int = 1,
 ) -> dict[str, Any]:
     """Run fair per-optimizer LR grid search followed by multi-seed evaluation on disjoint val splits."""
     grids = dict(DEFAULT_LR_GRIDS)
@@ -1628,8 +1650,9 @@ def run_optimizer_lr_sweep(
         allow_synthetic_fallback=bool(allow_synthetic_fallback),
         val_reserve_tokens=val_reserve,
     )
+    ga = max(1, int(grad_accum))
     sweep_batches = [
-        sweep_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(sweep_steps)))
+        sweep_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(sweep_steps)) * ga)
     ]
     # Disjoint validation sets for Stage A (LR selection) vs Stage B (final unbiased evaluation)
     sweep_val_batches = sweep_sampler.sample_val_batches(
@@ -1650,7 +1673,7 @@ def run_optimizer_lr_sweep(
             allow_synthetic_fallback=bool(allow_synthetic_fallback),
         )
         eval_batches_by_seed[int(s)] = [
-            s_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(eval_steps)))
+            s_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(eval_steps)) * ga)
         ]
 
     # Audit exact parameter tier partition once on CPU
@@ -1729,6 +1752,7 @@ def run_optimizer_lr_sweep(
                 val_batches=sweep_val_batches,
                 device=device,
                 seed=int(seeds[0]),
+                grad_accum=ga,
             )
             if row is None:
                 sweep_rows.append({"lr": float(lr), "skipped": True})
@@ -1770,6 +1794,7 @@ def run_optimizer_lr_sweep(
                 val_batches=eval_val_batches,
                 device=device,
                 seed=int(s),
+                grad_accum=ga,
             )
             if run is not None:
                 seed_runs.append(run)
@@ -1836,6 +1861,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--eval_steps", type=int, default=1000)
     parser.add_argument("--seeds", type=str, default="42,1337,2026,777,1024")
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--grad_accum", type=int, default=1, help="Gradient accumulation microsteps per optimizer step")
     parser.add_argument("--val_batches", type=int, default=32, help="Number of held-out validation batches (32x8x512 = 131,072 tokens)")
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--rank", type=int, default=16)
@@ -1892,6 +1918,7 @@ def main() -> dict[str, Any]:
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         device=device,
         val_batches_count=int(args.val_batches),
+        grad_accum=int(args.grad_accum),
     )
     atomic_json(args.output_json, res)
     print(f"Saved LR-swept optimizer benchmark -> {args.output_json}", flush=True)
