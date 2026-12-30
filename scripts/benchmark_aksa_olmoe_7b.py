@@ -37,6 +37,8 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from benchmark_optimizer_lr_sweep import (  # noqa: E402
     ApolloExpertOptimizer,
+    _apply_lr,
+    _cosine_lr,
     _get_bnb_adamw8bit,
     atomic_json,
     measure_optimizer_state_bytes,
@@ -311,7 +313,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         f"lora_r16 wrapped {total_lora} layers but 0 MoE expert nn.Linear layers! "
                         "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE LoRA comparison."
                     )
-                opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr * 2.0, weight_decay=0.01)
+                opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
             elif method in ("apollo_r16", "apollo_r16_8bit_base"):
                 opt = ApolloExpertOptimizer(
                     model,
@@ -333,7 +335,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                     lr=lr,
                     rank=args.rank,
                     num_steer_dirs=4,
-                    tail_scale=0.5,
+                    tail_scale=float(args.tail_scale),
                     use_muon=False,
                     use_8bit_base=(device.type == "cuda"),
                     auto_attach_hooks=True,
@@ -345,7 +347,11 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             init_val = _eval_loss(model, val_batches, device, amp_ctx)
             t0 = time.perf_counter()
             mem_stats: dict[str, Any] = {}
+            total_steps = len(train_batches)
             for step_idx, (ids, labels) in enumerate(train_batches, start=1):
+                if getattr(args, "cosine_schedule", True):
+                    cur_lr = _cosine_lr(step_idx, total_steps, lr, warmup_frac=0.10, min_ratio=0.10)
+                    _apply_lr(opt, cur_lr)
                 opt.zero_grad(set_to_none=True)
                 with amp_ctx():
                     out = model(input_ids=ids.to(device), labels=labels.to(device))
@@ -373,6 +379,9 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             tok_s = round(float(args.steps * args.batch_size * args.seq_len) / max(1e-6, elapsed), 1)
             report["results"][method] = {
                 "status": "ok",
+                "lr": lr,
+                "cosine_schedule": bool(getattr(args, "cosine_schedule", True)),
+                "tail_scale": float(args.tail_scale) if method == "aksa" else None,
                 "init_val_loss": round(init_val, 5),
                 "final_val_loss": round(final_val, 5),
                 "gsm8k_acc_pct": gsm_acc,
@@ -414,7 +423,10 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--batch_size", type=int, default=4)
     parser.add_argument("--seq_len", type=int, default=512)
-    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--tail_scale", type=float, default=0.5)
+    parser.add_argument("--no_cosine_schedule", dest="cosine_schedule", action="store_false")
+    parser.set_defaults(cosine_schedule=True)
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument("--eval_samples", type=int, default=100)
     parser.add_argument("--eval_generate", action="store_true")

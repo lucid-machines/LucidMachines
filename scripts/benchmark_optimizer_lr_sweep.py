@@ -69,6 +69,7 @@ DEFAULT_LR_GRIDS: dict[str, list[float]] = {
     "galore_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "fira_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "apollo_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
+    "apollo_all2d_r16": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer_v2": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
     "centroid_steer_tail": [1e-4, 3e-4, 6e-4, 1e-3, 2e-3],
@@ -92,6 +93,7 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "fira_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "apollo_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "apollo_all2d_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_v2": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -116,6 +118,7 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "galore_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 0.25},
     "fira_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 1.0, "limiter_gamma": 1.01},
     "apollo_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0},
+    "apollo_all2d_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0},
     "centroid_steer": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
     "centroid_steer_v2": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "expert_lr_ratio": 2.0},
     "centroid_steer_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
@@ -602,6 +605,7 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
         weight_decay: float = 0.01,
         use_bf16_sr: bool = False,
         use_8bit_base: bool = False,
+        compress_all_hidden_2d: bool = False,
     ) -> None:
         expert_2d: list[nn.Parameter] = []
         other: list[nn.Parameter] = []
@@ -610,7 +614,14 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
             if not p.requires_grad or id(p) in seen:
                 continue
             seen.add(id(p))
-            if ".experts." in name and p.ndim == 2 and min(p.shape) > rank:
+            low = name.lower()
+            is_embed_or_router = "embed" in low or "head" in low or "router" in low or "gate.weight" in low
+            compress_match = (
+                (p.ndim == 2 and min(p.shape) > rank and not is_embed_or_router)
+                if compress_all_hidden_2d
+                else (".experts." in name and p.ndim == 2 and min(p.shape) > rank)
+            )
+            if compress_match:
                 expert_2d.append(p)
             else:
                 other.append(p)
@@ -1317,7 +1328,7 @@ def make_optimizer(
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
         )
-    if name == "apollo_r16":
+    if name in ("apollo_r16", "apollo_all2d_r16"):
         return ApolloExpertOptimizer(
             model,
             lr=lr,
@@ -1326,6 +1337,7 @@ def make_optimizer(
             scale=float(hp.get("scale", 1.0)),
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
+            compress_all_hidden_2d=(name == "apollo_all2d_r16"),
         )
     if name in (
         "centroid_steer",
@@ -1432,6 +1444,10 @@ def _apply_lr(opt: Any, cur_lr: float) -> None:
     elif hasattr(opt, "param_groups"):
         for pg in opt.param_groups:
             pg["lr"] = float(cur_lr)
+        base_opt = getattr(opt, "base_optimizer", None)
+        if base_opt is not None and hasattr(base_opt, "param_groups"):
+            for pg in base_opt.param_groups:
+                pg["lr"] = float(cur_lr)
 
 
 def _train_single_run(
@@ -1593,6 +1609,7 @@ def run_optimizer_lr_sweep(
     allow_synthetic_fallback: bool = True,
     device: torch.device = torch.device("cpu"),
     progress_path: Optional[Path] = None,
+    val_batches_count: int = 32,
 ) -> dict[str, Any]:
     """Run fair per-optimizer LR grid search followed by multi-seed evaluation on disjoint val splits."""
     grids = dict(DEFAULT_LR_GRIDS)
@@ -1602,22 +1619,24 @@ def run_optimizer_lr_sweep(
     # Synthetic fallback uses torch.randint, not the sampler's Python RNG.
     if allow_synthetic_fallback:
         torch.manual_seed(int(seeds[0]))
+    val_reserve = max(65536, int(val_batches_count) * int(batch_size) * int(seq_len) * 2)
     sweep_sampler = _DomainBalancedShardSampler(
         shard_dirs,
         seq_len=int(seq_len),
         vocab_size=int(vocab_size),
         seed=int(seeds[0]),
         allow_synthetic_fallback=bool(allow_synthetic_fallback),
+        val_reserve_tokens=val_reserve,
     )
     sweep_batches = [
         sweep_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(sweep_steps)))
     ]
     # Disjoint validation sets for Stage A (LR selection) vs Stage B (final unbiased evaluation)
     sweep_val_batches = sweep_sampler.sample_val_batches(
-        4, int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 777
+        max(4, int(val_batches_count) // 2), int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 777
     )
     eval_val_batches = sweep_sampler.sample_val_batches(
-        4, int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 99999
+        max(4, int(val_batches_count)), int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 99999
     )
 
     # Distinct data order AND initial weights per seed, identical across optimizers on the same seed
@@ -1817,6 +1836,7 @@ def main() -> dict[str, Any]:
     parser.add_argument("--eval_steps", type=int, default=1000)
     parser.add_argument("--seeds", type=str, default="42,1337,2026,777,1024")
     parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--val_batches", type=int, default=32, help="Number of held-out validation batches (32x8x512 = 131,072 tokens)")
     parser.add_argument("--seq_len", type=int, default=512)
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument(
@@ -1871,6 +1891,7 @@ def main() -> dict[str, Any]:
         shard_dirs=args.shard_dirs,
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
         device=device,
+        val_batches_count=int(args.val_batches),
     )
     atomic_json(args.output_json, res)
     print(f"Saved LR-swept optimizer benchmark -> {args.output_json}", flush=True)
