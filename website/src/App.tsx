@@ -62,16 +62,16 @@ function detectClientOs(): PlatformId {
 
 const researchPapers = [
   {
-    id: "centroidsteer",
+    id: "aksa",
     number: "Paper 01",
     title:
-      "CentroidSteer: Activation-Guided Low-Rank Subspace Optimization on the Stiefel Manifold for Sparse Mixture-of-Experts",
+      "Aksa: Activation-Guided Sub-Byte Optimization for Sparse Mixture-of-Experts",
     summary:
-      "Formalizes orthogonal direct-sum gradient steering, Grassmann parallel transport, and sub-byte MoE optimizer state across 5-seed FineWeb-Edu validation.",
-    pdfHref: "/papers/centroidsteer.pdf",
-    sourceHref: `${repository}/tree/main/papers/paper1_centroidsteer`,
+      "Activation-guided three-way orthogonal direct-sum MoE optimizer with zero-byte residual tail: 0.345 B/p at 200M (Pareto-dominates APOLLO over 300M Chinchilla tokens) and 0.0685 B/p (0.55 bits/p) on 6.92B 64-expert OLMoE-1B-7B on a single 40 GB A100 where FP32 and 8-bit AdamW OOM.",
+    pdfHref: "/papers/aksa.pdf",
+    sourceHref: "https://github.com/lucid-machines/aksa",
     contact: "founder@lucidmachines.co",
-    bibtex: `@misc{bhardwaj2026centroidsteer,\n  title={CentroidSteer: Activation-Guided Low-Rank Subspace Optimization on the Stiefel Manifold for Sparse Mixture-of-Experts},\n  author={Bhardwaj, Yash},\n  note={Lucid Machines Preprint (CC BY 4.0)},\n  year={2026}\n}`,
+    bibtex: `@article{bhardwaj2026aksa,\n  title={Aksa: Activation-Guided Sub-Byte Optimization for Sparse Mixture-of-Experts},\n  author={Bhardwaj, Yash},\n  journal={Preprint},\n  year={2026},\n  url={https://github.com/lucid-machines/aksa}\n}`,
   },
   {
     id: "triune",
@@ -109,14 +109,14 @@ const systems = [
     action: "Inside the engine",
   },
   {
-    name: "CentroidSteer",
+    name: "Aksa",
     category: "The optimizer",
     description:
-      "Rethinking how optimization uses memory. An orthogonal direct-sum MoE optimizer capturing over 92% of routed gradient energy at <0.30 bytes/param across 5-seed FineWeb-Edu validation.",
-    features: ["<0.30 B/p expert state", "Grassmann transport", "5-seed FineWeb-Edu validation"],
-    command: "lucid_machines.CentroidSteer",
-    link: `${repository}/blob/main/benchmarks/CENTROIDSTEER_UPGRADE_VALIDATION_REPORT.md`,
-    action: "Read the 5-seed validation",
+      "Activation-guided sub-byte optimization for Sparse MoE. Runs 6.92B 64-expert OLMoE-1B-7B full-parameter training on a single 40 GB A100 at 0.55 bits/param expert state (27.85 GB peak VRAM, 20% faster than APOLLO) where FP32 and 8-bit AdamW OOM.",
+    features: ["0.55 bits/p on 7B MoE", "300M Chinchilla verified", "1-line HF drop-in"],
+    command: "from aksa import Aksa",
+    link: "https://github.com/lucid-machines/aksa",
+    action: "Explore Aksa repo & paper",
   },
 ];
 
@@ -960,7 +960,7 @@ export default function App() {
           </div>
           <div className="systems-footnote">
             <span>
-              Lucid Machines {releaseManifest.tag} — Triune, CentroidSteer, Polysom Studio &amp; Polysom KCX (kcx).
+              Lucid Machines {releaseManifest.tag} — Aksa, Triune, Polysom Studio &amp; Polysom KCX (kcx).
             </span>
             <div className="systems-footnote-links">
               <a href="#downloads" className="systems-downloads-jump">
@@ -1443,7 +1443,7 @@ export default function App() {
                       className="paper-contact-link"
                       onClick={(event) => {
                         const paperName =
-                          paper.id === "centroidsteer" ? "CentroidSteer" : "Triune Architecture";
+                          paper.id === "aksa" ? "Aksa" : "Triune Architecture";
                         openContact(
                           {
                             channel: "founder",
@@ -1664,7 +1664,7 @@ export default function App() {
             <div>
               <dt>Technical foundation</dt>
               <dd>
-                Junkie Looped MoE · CentroidSteer + Muon · NVFP4 + LayerStreamingEngine · Polysom
+                Aksa (0.55 bits/p MoE Optimizer) · Junkie Looped MoE · NVFP4 + LayerStreamingEngine · Polysom
                 Studio &amp; KCX
               </dd>
             </div>

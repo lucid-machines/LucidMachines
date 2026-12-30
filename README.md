@@ -1,10 +1,30 @@
 <p align="center"><img src="website/public/lucid-machines.png" width="160" alt="Lucid Machines"></p>
 
-# Lucid Machines (`v1.1.1`) — Triune Architecture, Junkie & Polysom Studio
+# Lucid Machines (`v1.1.1`) — Aksa, Triune Architecture, Junkie & Polysom Studio
 
-**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **PyPI:** [`pip install lucid-machines`](https://pypi.org/project/lucid-machines/) · **GitHub:** [lucid-machines/LucidMachines](https://github.com/lucid-machines/LucidMachines) · **Contact:** [contact@lucidmachines.co](mailto:contact@lucidmachines.co)
+**Website:** [https://lucidmachines.co](https://lucidmachines.co) · **Aksa Optimizer:** [lucid-machines/aksa](https://github.com/lucid-machines/aksa) · **Paper (PDF):** [Aksa Paper](papers/paper1_aksa/aksa.pdf) · **PyPI:** [`pip install lucid-machines`](https://pypi.org/project/lucid-machines/) · **Contact:** [founder@lucidmachines.co](mailto:founder@lucidmachines.co)
 
-**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.1** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural research model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
+---
+
+## Featured Research: Aksa — Sub-Byte MoE Optimization (`0.55 bits/param` on 7B MoEs)
+
+> **New Paper:** *Aksa: Activation-Guided Sub-Byte Optimization for Sparse Mixture-of-Experts* ([PDF](papers/paper1_aksa/aksa.pdf) · [Standalone Repo `lucid-machines/aksa`](https://github.com/lucid-machines/aksa) · [Claims Ledger](CLAIMS.md))
+
+```python
+from lucid_machines.optim import Aksa  # or: from aksa import Aksa
+optimizer = Aksa(model, lr=2e-3, rank=16, tail_scale=0.5)
+```
+
+| Benchmark (All `wd=0.01`, Raw JSONs Committed) | Headline Result | Artifact |
+| :--- | :--- | :--- |
+| **Table 1 — 199.5M VanillaMixtralMoE** (8 opts × 3 seeds, A100-40GB) | **Aksa + Muon/8-bit: `3.8387` (`0.627 B/p`)**; Pure **Aksa: `3.9781`** (`0.345 B/p` exp) beats AdamW (`4.0411`, `>11σ`), Muon+8-bit (`3.9958`), Fira (`4.0337`), GaLore (`4.2091`), & Aksa-Random (`4.0377`, `>10σ`) | [`paper1_aksa_wd001_verify_3seed.json`](benchmarks/paper1_aksa_wd001_verify_3seed.json), [`paper1_baselines_same_shard_3seed.json`](benchmarks/paper1_baselines_same_shard_3seed.json) |
+| **Table 2 — 71.8M Dense Llama Control** (3 seeds, RTX 5070) | Pure **Aksa: `4.5822`** (`0.340 B/p` FFN) beats APOLLO (`4.6141`), Aksa-Random (`4.6239`), & FP32 AdamW (`4.6629`, `>5σ`) | [`paper1_dense_llama_control_3seed.json`](benchmarks/paper1_dense_llama_control_3seed.json) |
+| **Table 3 — 300M-Token Chinchilla** (`bs=32` compiled, A100-80GB) | Pure **Aksa: `3.7138` (PPL `41.01`, `55.8k tok/s`)** strictly Pareto-dominates APOLLO (`3.7359`, PPL `41.93`, `53.0k tok/s`) across quality, memory (`-14.4%`), and speed (`+5.3%`) | [`paper1_chinchilla_300m.json`](benchmarks/paper1_chinchilla_300m.json) |
+| **Table 4 — 6.92B 64-Expert `OLMoE-1B-7B`** (1× 40GB A100) | FP32 AdamW & 8-bit AdamW **OOM**; 1-line **Aksa** runs full-param SFT at **`27.85 GB`** peak VRAM, **`421 MB` (`0.0685 B/p` = `0.55 bits/p`)** expert state (`2.05×` smaller & `+19.8%` faster than APOLLO at `518 tok/s`) | [`paper1_olmoe_7b.json`](benchmarks/paper1_olmoe_7b.json) |
+
+---
+
+**Lucid Machines** (`lucid-machines` / `lucid_machines`) is a modular, hardware-aware deep learning ecosystem built around **Aksa** (`lucid_machines.optim.Aksa`), **the Triune architecture by Lucid Machines** (`TriuneTransformer` / `TriuneModel` / `TriuneConfig` 3-tier multi-exit Mixture-of-Experts architecture, plus `UniversalTransformer`), **Polysom Studio v1.1.1** (a self-contained native desktop workbench), and **Junkie** (`models/configs/junkie.json`, `junkie-7b.json`, `junkie-3b.json`, `junkie-1b.json`, `junkie-mini.json`) — Lucid Machines' inaugural research model configurations to be trained on the Triune architecture. All existing checkpoints (`checkpoints/*.pt`), datasets (`data/*.jsonl`), exports (`exports/*`), papers (`papers/*`), `triune-*` architecture templates (`models/configs/triune-*.json`), and `triune_tokenizer.json` are preserved natively.
 
 ---
 

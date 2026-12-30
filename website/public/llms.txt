@@ -1,9 +1,10 @@
 # Lucid Machines (v1.1.1)
 
-> Modular, hardware-aware deep learning ecosystem built around the Triune recurrent linear-attention MoE architecture, CentroidSteer Stiefel-manifold optimizer, Junkie research model family, kcx CLI, and Polysom Studio 1.1.1 desktop workbench.
+> Modular, hardware-aware deep learning ecosystem built around **Aksa** (activation-guided sub-byte MoE optimizer, 0.55 bits/param on 64-expert 7B MoEs), the Triune recurrent linear-attention MoE architecture, Junkie research model family, kcx CLI, and Polysom Studio 1.1.1 desktop workbench.
 
 - Website: https://lucidmachines.co/
-- Repository: https://github.com/lucid-machines/LucidMachines
+- Aksa Optimizer Repo: https://github.com/lucid-machines/aksa
+- Main Repository: https://github.com/lucid-machines/LucidMachines
 - Release: https://github.com/lucid-machines/LucidMachines/releases/tag/v1.1.1
 - Contact: contact@lucidmachines.co · founder@lucidmachines.co
 - License: Apache-2.0 (code) · CC BY 4.0 (research papers & figures)
@@ -12,7 +13,7 @@
 
 - **Triune (`TriuneTransformer`)**: 3-tier multi-exit Sparse Mixture-of-Experts with `VectorisedGLA` (O(N) prefill, O(1) 64.0 KiB recurrent state cache up to L=16,384 tokens, 99.8% cache reduction vs. Softmax SDPA) and Gated DeltaNet (100% standard & overwrite MQAR recall).
 - **Hierarchical Dynamic Exits & CALM Speculative Decoding**: Reflex, Limbic, and Cortex exits with conformal CALM gating and Leviathan rejection sampling (4.31x Reflex vs. Cortex prefill speedup on the 90.79M rescued checkpoint).
-- **CentroidSteer 3-Tier Optimizer**: Tier 1 Muon (5th-order Newton-Schulz), Tier 2 CentroidSteer activation-subspace steering on compact Stiefel manifolds with `sCholQR2` and Grassmann parallel transport (`0.1118 B/p`, 98.4% reduction vs. FP32 AdamW, 5-seed statistically validated on FineWeb-Edu), Tier 3 AdamW / 8-bit AdamW.
+- **Aksa Optimizer (`github.com/lucid-machines/aksa`)**: Standalone activation-guided sub-byte MoE optimizer (online Block-Oja activation axes + Grassmann parallel transport + SVD-free `sCholQR2` two-sided $r\times r$ triangular core + zero-byte orthogonal residual tail). Strictly Pareto-dominates APOLLO over 300M single-epoch Chinchilla tokens (`3.7138` vs `3.7359`, `+5.3%` faster, `-14.4%` state), beats AdamW and APOLLO on matched 71.8M Dense Llama (`4.5822`), and runs full-parameter 6.92B 64-expert `OLMoE-1B-7B` on a single 40 GB A100 at `27.85 GB` peak VRAM using `0.0685 B/p` (`0.55 bits/p`, `421 MB`) expert state (`+19.8%` faster than APOLLO) where both FP32 AdamW and 8-bit AdamW OOM. Composing Aksa + Muon + 8-bit achieves `3.8387` val loss at `0.627 B/p` total state.
 - **LayerStreamingEngine & Custom Kernels**: Streams transformer blocks between host RAM and consumer GPUs (fits 1.52B + CentroidSteer inside 8 GB VRAM; 1.97x faster than Windows WDDM spill), paired with chunked vocabulary cross-entropy (98.5% transient VRAM reduction vs. PyTorch) and native C/AVX2/CUDA/Triton kernels.
 - **Polysom Studio 1.1.1**: Native `.NET 10` + `WebView2` desktop workbench with 6 perceptual themes, 40-node typed DAG IDE, 3D brain topology inspector, Polysom Hub dataset search/cache/activate, conversation search, opt-in workspace/tools/skills context, and OpenAI-compatible inference/training backend.
 - **v1.1.1 local serving & kernels**: Anthropic Messages API (`/v1/messages`, streaming and non-streaming), `kcx launch`/`connect`/`pull`, direct GGUF loading in Studio, explicit `enable_thinking` control, native Triton GGML Q4_K/Q8_0/Q4_0 GEMV and NVFP4 backward kernels, three-tier MoE expert pager, and measured agent telemetry.
@@ -46,7 +47,8 @@ kcx serve --port 8000
 
 ## Research & Artifacts
 
-- [CentroidSteer Paper (PDF)](https://lucidmachines.co/papers/centroidsteer.pdf)
+- [Aksa Paper (PDF)](https://lucidmachines.co/papers/aksa.pdf)
+- [Aksa Standalone Repository](https://github.com/lucid-machines/aksa)
 - [Triune Systems Paper (PDF)](https://lucidmachines.co/papers/triune_architecture.pdf)
 - [Live roadmap](https://github.com/lucid-machines/LucidMachines/blob/main/docs/ROADMAP.md)
 - [GitHub Releases](https://github.com/lucid-machines/LucidMachines/releases)
