@@ -144,16 +144,28 @@ class _DomainBalancedShardSampler:
         device: torch.device,
         *,
         seed: int = 999,
+        split: str = "all",
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-        """Build deterministic holdout validation batches from shard tail windows."""
+        """Build deterministic holdout validation batches from shard tail windows.
+
+        When ``split`` is ``"sweep"`` or ``"eval"``, strictly partitions each shard's
+        tail reserve into two non-overlapping halves and tiles non-overlapping windows
+        within the requested half so Stage-A LR selection and Stage-B final test
+        evaluation share zero tokens with each other or with training.
+        """
+        if split not in ("all", "sweep", "eval"):
+            raise ValueError(f"Unknown split={split!r}; expected 'all', 'sweep', or 'eval'")
         vrng = random.Random(int(seed))
         batches: list[tuple[torch.Tensor, torch.Tensor]] = []
         if not self.domains:
+            gen = torch.Generator().manual_seed(int(seed))
             for _ in range(max(1, int(n_batches))):
-                toks = torch.randint(0, self.vocab_size, (batch_size, self.seq_len + 1), device=device, dtype=torch.long)
-                batches.append((toks[:, :-1], toks[:, 1:]))
+                toks = torch.randint(0, self.vocab_size, (batch_size, self.seq_len + 1), generator=gen, dtype=torch.long)
+                batches.append((toks[:, :-1].to(device=device), toks[:, 1:].to(device=device)))
             return batches
 
+        stride = self.seq_len + 1
+        shard_cursors: dict[Path, int] = {}
         for b_i in range(max(1, int(n_batches))):
             rows = []
             for r_j in range(batch_size):
@@ -161,10 +173,28 @@ class _DomainBalancedShardSampler:
                 _, _, shard_list = self.domains[dom_idx]
                 path = shard_list[(b_i + r_j) % len(shard_list)]
                 s_len = self._shard_len(path)
-                min_tail = max(0, s_len - max(self.val_reserve_tokens, self.seq_len + 2))
-                max_tail = max(min_tail, s_len - (self.seq_len + 1))
-                start = vrng.randint(min_tail, max_tail) if max_tail > min_tail else 0
-                seg = self._read_window(path, start, self.seq_len + 1)
+                reserve = self.val_reserve_tokens if s_len > (self.val_reserve_tokens + stride + 1024) else 0
+                tail_start = max(0, s_len - max(reserve, stride + 1))
+                tail_end = s_len
+                if split == "sweep":
+                    span_lo = tail_start
+                    span_hi = tail_start + max(stride, (tail_end - tail_start) // 2)
+                elif split == "eval":
+                    span_lo = tail_start + max(stride, (tail_end - tail_start) // 2)
+                    span_hi = tail_end
+                else:
+                    span_lo = tail_start
+                    span_hi = tail_end
+                max_start = max(span_lo, span_hi - stride)
+                if split in ("sweep", "eval"):
+                    cur = shard_cursors.get(path, span_lo)
+                    if cur > max_start:
+                        cur = span_lo
+                    start = cur
+                    shard_cursors[path] = cur + stride
+                else:
+                    start = vrng.randint(span_lo, max_start) if max_start > span_lo else span_lo
+                seg = self._read_window(path, start, stride)
                 rows.append(seg.clamp(min=0, max=self.vocab_size - 1))
             batch = torch.stack(rows, dim=0).to(device=device)
             batches.append((batch[:, :-1], batch[:, 1:]))

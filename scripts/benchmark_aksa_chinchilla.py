@@ -59,10 +59,14 @@ from lucid_machines.runtime.capabilities import PrecisionCapabilities  # noqa: E
 
 # Winning LRs directly from Table 1 (paper1_vanilla_mixtral_neurips_3seed.json)
 TABLE1_WINNING_LRS: dict[str, float] = {
-    "adamw": 1e-3,
+    "adamw": 2e-3,
     "muon_adamw_8bit": 1e-3,
     "apollo_r16": 2e-3,
+    "apollo_all2d_r16": 1.6e-2,
     "aksa": 2e-3,
+    "aksa_v2_kc4": 8e-3,
+    "aksa_v2_random_kc4": 8e-3,
+    "aksa_v2_muon_kc4": 2e-3,
     "aksa_3t": 1e-3,
 }
 
@@ -186,19 +190,22 @@ def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
     tok = load_tokenizer(args.tokenizer_path) if args.tokenizer_path.is_file() else None
     vocab_size = int(tok.get_vocab_size()) if (tok is not None and hasattr(tok, "get_vocab_size")) else 32000
 
+    val_reserve = max(131072, int(args.val_batches) * int(args.batch_size) * int(args.seq_len) * 4)
     val_sampler = _DomainBalancedShardSampler(
         args.shard_dirs,
         seq_len=args.seq_len,
         vocab_size=vocab_size,
         seed=args.seed,
         allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
+        val_reserve_tokens=val_reserve,
     )
-    # Fixed held-out tail-window validation batches shared across every optimizer
+    # Fixed strictly non-overlapping held-out tail-window validation batches shared across every optimizer
     val_batches = val_sampler.sample_val_batches(
         args.val_batches,
         args.batch_size,
         torch.device("cpu"),
         seed=args.seed + 99991,
+        split="eval",
     )
 
     tokens_per_step = int(args.batch_size) * int(args.seq_len)
@@ -244,6 +251,7 @@ def run_chinchilla(args: argparse.Namespace) -> dict[str, Any]:
             vocab_size=vocab_size,
             seed=args.seed + 17,
             allow_synthetic_fallback=bool(args.allow_synthetic_fallback),
+            val_reserve_tokens=val_reserve,
         )
 
         model = build_moe_workload(scale=args.scale, vocab_size=vocab_size).to(device=device, dtype=torch.float32)

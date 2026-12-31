@@ -93,9 +93,16 @@ EXPANDED_LR_GRIDS: dict[str, list[float]] = {
     "galore_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "fira_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "apollo_r16": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
-    "apollo_all2d_r16": [2e-3, 4e-3, 8e-3, 1.6e-2, 2.4e-2],
+    "apollo_all2d_r16": [8e-3, 1.6e-2, 2.4e-2, 3.6e-2, 4.8e-2, 6.4e-2],
+    "apollo_muon_r16": [1e-3, 2e-3, 4e-3, 8e-3, 1.6e-2],
+    "aksa_v2_kc4": [8e-3, 1.6e-2, 2.4e-2, 3.6e-2, 4.8e-2, 6.4e-2],
+    "aksa_v2_random_kc4": [8e-3, 1.6e-2, 2.4e-2, 3.6e-2, 4.8e-2, 6.4e-2],
+    "aksa_v2_random_tau20_kc4": [8e-3, 1.6e-2, 2.4e-2, 3.6e-2, 4.8e-2, 6.4e-2],
+    "aksa_v2_muon_kc4": [1e-3, 2e-3, 4e-3, 8e-3, 1.6e-2],
     "aksa_nocore_kc4": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "aksa_nocore_random_kc4": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "aksa_nocore_muon_kc4": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
+    "tail_only_0byte": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_v2": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
     "centroid_steer_tail": [3e-4, 1e-3, 2e-3, 4e-3, 8e-3],
@@ -121,6 +128,7 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "fira_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 20, "scale": 1.0, "limiter_gamma": 1.01},
     "apollo_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0},
     "apollo_all2d_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0},
+    "apollo_muon_r16": {"weight_decay": 0.01, "betas": (0.9, 0.999), "update_proj_gap": 200, "scale": 1.0, "muon_lr_ratio": 20.0},
     "centroid_steer": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0},
     "centroid_steer_v2": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "expert_lr_ratio": 2.0},
     "centroid_steer_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
@@ -128,8 +136,14 @@ DEFAULT_OPT_HYPERPARAMS: dict[str, dict[str, Any]] = {
     "centroid_no_muon_tail": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
     "centroid_pure": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "centroid_pure_random": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
+    "aksa_v2_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 1.0, "tail_mode": "whitened", "steer_update_gap": 20, "update_gap": 200, "attach_dense_hooks": True},
+    "aksa_v2_random_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 1.0, "tail_mode": "whitened", "steer_update_gap": 200, "update_gap": 200, "attach_dense_hooks": True},
+    "aksa_v2_random_tau20_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 1.0, "tail_mode": "whitened", "steer_update_gap": 20, "update_gap": 20, "attach_dense_hooks": True},
+    "aksa_v2_muon_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 1.0, "tail_mode": "whitened", "steer_update_gap": 20, "update_gap": 200, "attach_dense_hooks": False},
     "aksa_nocore_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "aksa_nocore_random_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
+    "aksa_nocore_muon_kc4": {"weight_decay": 0.01, "betas": (0.9, 0.999), "muon_lr_ratio": 20.0, "tail_scale": 0.5},
+    "tail_only_0byte": {"weight_decay": 0.01, "betas": (0.9, 0.999), "tail_scale": 0.5},
     "centroid_steer_tail_r32": {
         "weight_decay": 0.01,
         "betas": (0.9, 0.999),
@@ -596,7 +610,12 @@ class FiraExpertOptimizer(torch.optim.Optimizer):
 
 
 class ApolloExpertOptimizer(torch.optim.Optimizer):
-    """APOLLO (Zhu et al., 2025): random projection (zero SVD) + channel-wise adaptive scaling on Tier-2 experts."""
+    """APOLLO (Zhu et al., 2025): random projection (zero SVD) + channel-wise adaptive scaling.
+
+    Uses the exact same systems infrastructure as Aksa (fused CUDA base AdamW, shape-bucketed
+    ``torch.bmm``, zero-copy contiguous moment slabs, fused Triton ``fast_aksa_slab_adamw``, and
+    ``torch._foreach_*`` / batched BF16-SR weight updates) so throughput comparisons are strictly fair.
+    """
 
     def __init__(
         self,
@@ -610,8 +629,11 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
         use_bf16_sr: bool = False,
         use_8bit_base: bool = False,
         compress_all_hidden_2d: bool = False,
+        use_muon: bool = False,
+        muon_lr_ratio: float = 20.0,
     ) -> None:
         expert_2d: list[nn.Parameter] = []
+        muon_2d: list[nn.Parameter] = []
         other: list[nn.Parameter] = []
         seen: set[int] = set()
         for name, p in model.named_parameters():
@@ -620,6 +642,9 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
             seen.add(id(p))
             low = name.lower()
             is_embed_or_router = "embed" in low or "head" in low or "router" in low or "gate.weight" in low
+            if use_muon and not is_embed_or_router and p.ndim == 2 and ".experts." not in name:
+                muon_2d.append(p)
+                continue
             compress_match = (
                 (p.ndim == 2 and min(p.shape) > rank and not is_embed_or_router)
                 if compress_all_hidden_2d
@@ -629,16 +654,36 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
                 expert_2d.append(p)
             else:
                 other.append(p)
+        self.initial_lr = float(lr)
+        self.initial_muon_lr = float(lr) * float(muon_lr_ratio)
+        self.muon_optimizer: Any = (
+            Muon(muon_2d, lr=self.initial_muon_lr, weight_decay=weight_decay) if (use_muon and muon_2d) else None
+        )
         self.base_optimizer: Any = None
-        if use_8bit_base and len(other) > 0 and torch.cuda.is_available():
-            try:
-                import bitsandbytes as bnb  # type: ignore[import-not-found]
+        if len(other) > 0:
+            if use_8bit_base and torch.cuda.is_available() and any(p.is_cuda for p in other):
+                try:
+                    import bitsandbytes as bnb  # type: ignore[import-not-found]
 
-                self.base_optimizer = bnb.optim.AdamW8bit(
-                    other, lr=lr, betas=betas, weight_decay=weight_decay
-                )
-            except Exception:
-                self.base_optimizer = None
+                    self.base_optimizer = bnb.optim.AdamW8bit(
+                        other, lr=lr, betas=betas, weight_decay=weight_decay
+                    )
+                except Exception:
+                    self.base_optimizer = None
+            if self.base_optimizer is None and not use_bf16_sr:
+                if torch.cuda.is_available() and any(p.is_cuda for p in other):
+                    try:
+                        self.base_optimizer = torch.optim.AdamW(
+                            other, lr=lr, betas=betas, weight_decay=weight_decay, fused=True
+                        )
+                    except Exception:
+                        self.base_optimizer = torch.optim.AdamW(
+                            other, lr=lr, betas=betas, weight_decay=weight_decay
+                        )
+                else:
+                    self.base_optimizer = torch.optim.AdamW(
+                        other, lr=lr, betas=betas, weight_decay=weight_decay
+                    )
         if self.base_optimizer is not None:
             groups = [
                 {"params": expert_2d, "apollo": True, "lr": lr, "betas": betas, "weight_decay": weight_decay},
@@ -654,35 +699,53 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
         self.scale = float(scale)
         self.use_bf16_sr = bool(use_bf16_sr)
         self._sr_counter = 0
+        self._apollo_slabs: dict[tuple[Any, ...], dict[str, torch.Tensor]] = {}
+
+    def set_lr(self, lr: float) -> None:
+        scale = float(lr) / max(1e-12, self.initial_lr)
+        for pg in self.param_groups:
+            pg["lr"] = float(lr)
+        if getattr(self, "base_optimizer", None) is not None:
+            for pg in self.base_optimizer.param_groups:
+                pg["lr"] = float(lr)
+        if getattr(self, "muon_optimizer", None) is not None:
+            for pg in self.muon_optimizer.param_groups:
+                pg["lr"] = self.initial_muon_lr * scale
 
     def zero_grad(self, set_to_none: bool = True) -> None:  # type: ignore[override]
         super().zero_grad(set_to_none=set_to_none)
         if getattr(self, "base_optimizer", None) is not None:
             self.base_optimizer.zero_grad(set_to_none=set_to_none)
+        if getattr(self, "muon_optimizer", None) is not None:
+            self.muon_optimizer.zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
     def step(self, closure=None):  # type: ignore[override]
+        from lucid_machines.kernels.fast_aksa_slab import fast_aksa_slab_adamw
+        from lucid_machines.kernels.fast_bf16_sr import bf16_stochastic_round_update_batch_
+
         loss = closure() if closure is not None else None
         if getattr(self, "base_optimizer", None) is not None:
             self.base_optimizer.step()
+        if getattr(self, "muon_optimizer", None) is not None:
+            self.muon_optimizer.step()
         for group in self.param_groups:
             lr = float(group["lr"])
             b1, b2 = group["betas"]
             wd = float(group["weight_decay"])
             is_apollo = bool(group.get("apollo", False))
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                grad = p.grad.float()
-                state = self.state[p]
-                if "step" not in state:
-                    state["step"] = 0
-                state["step"] += 1
-                step_t = state["step"]
-                if not is_apollo:
-                    if "exp_avg" not in state:
+            if not is_apollo:
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    grad = p.grad.float()
+                    state = self.state[p]
+                    if "step" not in state:
+                        state["step"] = 0
                         state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                         state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    state["step"] += 1
+                    step_t = state["step"]
                     m, v = state["exp_avg"], state["exp_avg_sq"]
                     m.mul_(b1).add_(grad, alpha=1.0 - b1)
                     v.mul_(b2).addcmul_(grad, grad, value=1.0 - b2)
@@ -696,38 +759,122 @@ class ApolloExpertOptimizer(torch.optim.Optimizer):
                         use_bf16_sr=self.use_bf16_sr,
                         sr_seed=self._sr_counter,
                     )
-                else:
-                    rows, cols = grad.shape
-                    left_side = rows <= cols
-                    r = min(self.rank, rows, cols)
-                    if "proj" not in state or (step_t - 1) % self.update_proj_gap == 0:
-                        proj_shape = (rows, r) if left_side else (cols, r)
-                        state["proj"] = (
-                            torch.randn(proj_shape, device=p.device, dtype=torch.float32) / math.sqrt(float(r))
-                        ).to(p.dtype)
-                    proj = state["proj"].float()
-                    g_low = (proj.t() @ grad) if left_side else (grad @ proj)
-                    if "exp_avg" not in state or state["exp_avg"].shape != g_low.shape:
-                        state["exp_avg"] = torch.zeros_like(g_low)
-                        state["exp_avg_sq"] = torch.zeros_like(g_low)
-                    m, v = state["exp_avg"], state["exp_avg_sq"]
-                    m.mul_(b1).add_(g_low, alpha=1.0 - b1)
-                    v.mul_(b2).addcmul_(g_low, g_low, value=1.0 - b2)
-                    b_low = (m / (1.0 - b1**step_t)) / ((v / (1.0 - b2**step_t)).sqrt().add_(1e-8))
-                    if left_side:
-                        ch_scale = b_low.norm(dim=0, keepdim=True) / g_low.norm(dim=0, keepdim=True).clamp_min(1e-8)
+                continue
+
+            # Shape-bucketed batched APOLLO using identical bmm + flat-slab Triton + _foreach_* path
+            buckets: dict[tuple[int, int, torch.device, torch.dtype], list[nn.Parameter]] = {}
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                bkey = (int(p.shape[0]), int(p.shape[1]), p.device, p.dtype)
+                buckets.setdefault(bkey, []).append(p)
+
+            beta_wd = 1.0 - lr * wd if wd != 0.0 else 1.0
+            alpha_upd = -(lr * self.scale)
+
+            for (rows, cols, dev, dt), p_list in buckets.items():
+                K = len(p_list)
+                left_side = rows <= cols
+                r = min(self.rank, rows, cols)
+                ch_dim = cols if left_side else rows
+                proj_dim = rows if left_side else cols
+
+                skey = (rows, cols, r, dev, dt)
+                slab = self._apollo_slabs.get(skey)
+                if slab is None or slab["proj"].size(0) < K:
+                    slab = {
+                        "proj": torch.empty((K, proj_dim, r), device=dev, dtype=dt),
+                        "exp_avg": torch.zeros((K, ch_dim, r), device=dev, dtype=torch.float32),
+                        "exp_avg_sq": torch.zeros((K, ch_dim, r), device=dev, dtype=torch.float32),
+                    }
+                    self._apollo_slabs[skey] = slab
+
+                steps_list: list[int] = []
+                need_proj_refresh: list[int] = []
+                for idx, p in enumerate(p_list):
+                    st = self.state[p]
+                    step_t = int(st.get("step", 0)) + 1
+                    st["step"] = step_t
+                    steps_list.append(step_t)
+                    if "proj" not in st or (step_t - 1) % self.update_proj_gap == 0:
+                        need_proj_refresh.append(idx)
+                    if "exp_avg" not in st:
+                        slab["exp_avg"][idx].zero_()
+                        slab["exp_avg_sq"][idx].zero_()
+                        st["exp_avg"] = slab["exp_avg"][idx]
+                        st["exp_avg_sq"] = slab["exp_avg_sq"][idx]
+                    elif st["exp_avg"].data_ptr() != slab["exp_avg"][idx].data_ptr():
+                        slab["exp_avg"][idx].copy_(st["exp_avg"].to(device=dev, dtype=torch.float32))
+                        slab["exp_avg_sq"][idx].copy_(st["exp_avg_sq"].to(device=dev, dtype=torch.float32))
+                        st["exp_avg"] = slab["exp_avg"][idx]
+                        st["exp_avg_sq"] = slab["exp_avg_sq"][idx]
+                    if "proj" in st and st["proj"].data_ptr() != slab["proj"][idx].data_ptr():
+                        slab["proj"][idx].copy_(st["proj"].to(device=dev, dtype=dt))
+                        st["proj"] = slab["proj"][idx]
+
+                if need_proj_refresh:
+                    if len(need_proj_refresh) == K:
+                        slab["proj"][:K].copy_(
+                            (torch.randn((K, proj_dim, r), device=dev, dtype=torch.float32) / math.sqrt(float(r))).to(dt)
+                        )
+                        for idx, p in enumerate(p_list):
+                            self.state[p]["proj"] = slab["proj"][idx]
                     else:
-                        ch_scale = b_low.norm(dim=1, keepdim=True) / g_low.norm(dim=1, keepdim=True).clamp_min(1e-8)
-                    upd = grad * ch_scale
+                        new_p = (
+                            torch.randn((len(need_proj_refresh), proj_dim, r), device=dev, dtype=torch.float32)
+                            / math.sqrt(float(r))
+                        ).to(dt)
+                        for pos, idx in enumerate(need_proj_refresh):
+                            slab["proj"][idx].copy_(new_p[pos])
+                            self.state[p_list[idx]]["proj"] = slab["proj"][idx]
+
+                G_stack = torch.stack([p.grad.data for p in p_list], dim=0).float()  # [K, rows, cols]
+                proj_f = slab["proj"][:K].float()  # [K, proj_dim, r]
+                if left_side:
+                    # g_low_t has shape [K, cols, r] so dim=-1 == r (channels on dim=1)
+                    g_low_t = torch.bmm(G_stack.transpose(1, 2), proj_f).contiguous()
+                else:
+                    # g_low_t has shape [K, rows, r] so dim=-1 == r (channels on dim=1)
+                    g_low_t = torch.bmm(G_stack, proj_f).contiguous()
+
+                first_s = steps_list[0]
+                is_uniform = all(s == first_s for s in steps_list)
+                s_tensor = (
+                    torch.tensor([float(first_s)], device=dev, dtype=torch.float32)
+                    if is_uniform
+                    else torch.tensor(steps_list, device=dev, dtype=torch.float32)
+                )
+                _, b_norm = fast_aksa_slab_adamw(
+                    g_low_t,
+                    slab["exp_avg"][:K],
+                    slab["exp_avg_sq"][:K],
+                    s_tensor,
+                    beta1=b1,
+                    beta2=b2,
+                    eps=1e-8,
+                    uniform_step=is_uniform,
+                )
+                g_norm = g_low_t.pow(2).sum(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+                ch_scale = b_norm / g_norm  # [K, ch_dim, 1]
+                if left_side:
+                    upd = G_stack * ch_scale.transpose(1, 2)  # [K, rows, cols]
+                else:
+                    upd = G_stack * ch_scale  # [K, rows, cols]
+
+                if self.use_bf16_sr and dt == torch.bfloat16 and dev.type == "cuda":
                     self._sr_counter += 1
-                    _apply_weight_update_(
-                        p,
-                        upd,
-                        beta_wd=(1.0 - lr * wd),
-                        alpha_upd=-(lr * self.scale),
-                        use_bf16_sr=self.use_bf16_sr,
-                        sr_seed=self._sr_counter,
+                    bf16_stochastic_round_update_batch_(
+                        [p.data for p in p_list],
+                        upd.to(dtype=dt),
+                        beta_wd,
+                        alpha_upd,
+                        base_seed=self._sr_counter * 1_000_003,
                     )
+                else:
+                    params_b = [p.data for p in p_list]
+                    if wd != 0.0:
+                        torch._foreach_mul_(params_b, beta_wd)
+                    torch._foreach_add_(params_b, list(upd.to(dtype=dt).unbind(0)), alpha=alpha_upd)
         return loss
 
 
@@ -954,6 +1101,12 @@ def measure_optimizer_state_bytes(
                 total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
                 if id(p) in expert_param_ids:
                     expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
+        muon_opt = getattr(opt, "muon_optimizer", None)
+        if muon_opt is not None and hasattr(muon_opt, "state"):
+            for p, p_state in muon_opt.state.items():
+                total_bytes += _accumulate_tensor_bytes(p_state, seen_total, state_dtypes)
+                if id(p) in expert_param_ids:
+                    expert_bytes += _accumulate_tensor_bytes(p_state, seen_exp)
     else:
         total_bytes = _accumulate_tensor_bytes(opt.state_dict(), seen_total, state_dtypes)
 
@@ -1034,6 +1187,16 @@ def build_moe_workload(scale: str, vocab_size: int = 32000) -> TriuneTransformer
             num_heads=2,
             head_dim=32,
             num_experts=4,
+            top_k=2,
+        )
+    if key == "mixtral_moe30m":
+        return VanillaMixtralMoE(
+            vocab_size=int(vocab_size),
+            hidden_dim=256,
+            num_layers=6,
+            num_heads=4,
+            head_dim=64,
+            num_experts=8,
             top_k=2,
         )
     if key == "mixtral_moe100m":
@@ -1273,6 +1436,11 @@ def make_optimizer(
     if name == "adamw":
         if use_bf16_sr:
             return BF16SRAdamW(params, lr=lr, weight_decay=wd, use_bf16_sr=True)
+        if device.type == "cuda":
+            try:
+                return torch.optim.AdamW(params, lr=lr, weight_decay=wd, fused=True)
+            except Exception:
+                pass
         return torch.optim.AdamW(params, lr=lr, weight_decay=wd)
     if name == "adamw_8bit":
         cls = _get_bnb_adamw8bit()
@@ -1332,7 +1500,8 @@ def make_optimizer(
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
         )
-    if name in ("apollo_r16", "apollo_all2d_r16"):
+    if name in ("apollo_r16", "apollo_all2d_r16", "apollo_muon_r16"):
+        is_muon_ap = name == "apollo_muon_r16"
         return ApolloExpertOptimizer(
             model,
             lr=lr,
@@ -1341,7 +1510,10 @@ def make_optimizer(
             scale=float(hp.get("scale", 1.0)),
             weight_decay=wd,
             use_bf16_sr=use_bf16_sr,
+            use_8bit_base=(is_muon_ap and device.type == "cuda"),
             compress_all_hidden_2d=(name == "apollo_all2d_r16"),
+            use_muon=is_muon_ap,
+            muon_lr_ratio=float(hp.get("muon_lr_ratio", 20.0)),
         )
     if name in (
         "centroid_steer",
@@ -1352,28 +1524,64 @@ def make_optimizer(
         "centroid_no_muon_tail",
         "centroid_pure",
         "centroid_pure_random",
+        "aksa_v2_kc4",
+        "aksa_v2_random_kc4",
+        "aksa_v2_random_tau20_kc4",
+        "aksa_v2_muon_kc4",
         "aksa_nocore_kc4",
         "aksa_nocore_random_kc4",
+        "aksa_nocore_muon_kc4",
+        "tail_only_0byte",
         "centroid_random_subspace",
         "centroid_nosteer",
         "centroid_no_muon",
     ):
         cs_hp = DEFAULT_OPT_HYPERPARAMS.get(name, DEFAULT_OPT_HYPERPARAMS.get("centroid_steer", {}))
-        is_pure = name in ("centroid_pure", "centroid_pure_random", "aksa_nocore_kc4", "aksa_nocore_random_kc4")
-        use_core = name not in ("aksa_nocore_kc4", "aksa_nocore_random_kc4")
+        is_pure = name in (
+            "centroid_pure",
+            "centroid_pure_random",
+            "aksa_v2_kc4",
+            "aksa_v2_random_kc4",
+            "aksa_v2_random_tau20_kc4",
+            "aksa_nocore_kc4",
+            "aksa_nocore_random_kc4",
+            "tail_only_0byte",
+        )
+        use_core = name not in (
+            "aksa_v2_kc4",
+            "aksa_v2_random_kc4",
+            "aksa_v2_random_tau20_kc4",
+            "aksa_v2_muon_kc4",
+            "aksa_nocore_kc4",
+            "aksa_nocore_random_kc4",
+            "aksa_nocore_muon_kc4",
+            "tail_only_0byte",
+        )
         steer_mode = (
             "random_same_mem"
-            if name in ("centroid_random_subspace", "centroid_random_tail", "centroid_pure_random", "aksa_nocore_random_kc4")
+            if name
+            in (
+                "centroid_random_subspace",
+                "centroid_random_tail",
+                "centroid_pure_random",
+                "aksa_v2_random_kc4",
+                "aksa_v2_random_tau20_kc4",
+                "aksa_nocore_random_kc4",
+            )
             else "upgraded"
         )
-        steer_scale = 0.0 if name == "centroid_nosteer" else 1.0
+        steer_scale = 0.0 if name in ("centroid_nosteer", "tail_only_0byte") else 1.0
         use_muon = name not in (
             "centroid_no_muon",
             "centroid_no_muon_tail",
             "centroid_pure",
             "centroid_pure_random",
+            "aksa_v2_kc4",
+            "aksa_v2_random_kc4",
+            "aksa_v2_random_tau20_kc4",
             "aksa_nocore_kc4",
             "aksa_nocore_random_kc4",
+            "tail_only_0byte",
         )
         is_v2 = name == "centroid_steer_v2"
         eff_rank = int(cs_hp.get("rank_override", rank))
@@ -1390,10 +1598,14 @@ def make_optimizer(
             expert_wd=wd_val,
             steer_mode=steer_mode,
             steer_scale=steer_scale,
+            steer_update_gap=int(cs_hp.get("steer_update_gap", 2)),
+            update_gap=int(cs_hp.get("update_gap", 200)),
             use_muon=use_muon,
             muon_lr=float(lr) * float(cs_hp.get("muon_lr_ratio", 20.0)),
             use_triangular_core=True,
             use_core=use_core,
+            tail_mode=str(cs_hp.get("tail_mode", "scalar")),
+            attach_dense_hooks=bool(cs_hp.get("attach_dense_hooks", False)),
             use_8bit_base=(device.type == "cuda" and not is_pure),
             surprise_orth_blend=(name != "centroid_nosteer"),
             adaptive_subspace_refresh=is_v2,
@@ -1641,7 +1853,7 @@ def run_optimizer_lr_sweep(
     # Synthetic fallback uses torch.randint, not the sampler's Python RNG.
     if allow_synthetic_fallback:
         torch.manual_seed(int(seeds[0]))
-    val_reserve = max(65536, int(val_batches_count) * int(batch_size) * int(seq_len) * 2)
+    val_reserve = max(131072, int(val_batches_count) * int(batch_size) * int(seq_len) * 4)
     sweep_sampler = _DomainBalancedShardSampler(
         shard_dirs,
         seq_len=int(seq_len),
@@ -1654,12 +1866,20 @@ def run_optimizer_lr_sweep(
     sweep_batches = [
         sweep_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(sweep_steps)) * ga)
     ]
-    # Disjoint validation sets for Stage A (LR selection) vs Stage B (final unbiased evaluation)
+    # Strictly disjoint, non-overlapping tail halves for Stage A (LR selection) vs Stage B (unbiased test eval)
     sweep_val_batches = sweep_sampler.sample_val_batches(
-        max(4, int(val_batches_count) // 2), int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 777
+        max(4, int(val_batches_count) // 2),
+        int(batch_size),
+        device=torch.device("cpu"),
+        seed=int(seeds[0]) + 777,
+        split="sweep",
     )
     eval_val_batches = sweep_sampler.sample_val_batches(
-        max(4, int(val_batches_count)), int(batch_size), device=torch.device("cpu"), seed=int(seeds[0]) + 99999
+        max(4, int(val_batches_count)),
+        int(batch_size),
+        device=torch.device("cpu"),
+        seed=int(seeds[0]) + 99999,
+        split="eval",
     )
 
     # Distinct data order AND initial weights per seed, identical across optimizers on the same seed
@@ -1671,6 +1891,7 @@ def run_optimizer_lr_sweep(
             vocab_size=int(vocab_size),
             seed=int(s) + 10000,
             allow_synthetic_fallback=bool(allow_synthetic_fallback),
+            val_reserve_tokens=val_reserve,
         )
         eval_batches_by_seed[int(s)] = [
             s_sampler.sample_batch(int(batch_size), device=torch.device("cpu")) for _ in range(max(1, int(eval_steps)) * ga)
@@ -1692,8 +1913,12 @@ def run_optimizer_lr_sweep(
         "hyperparams": {opt: DEFAULT_OPT_HYPERPARAMS.get(opt, {}) for opt in optimizers},
         "partition_audit": partition_audit,
         "batch_size": int(batch_size),
+        "grad_accum": int(ga),
         "seq_len": int(seq_len),
-        "tokens_per_eval_run": int(eval_steps) * int(batch_size) * int(seq_len),
+        "tokens_per_eval_run": int(eval_steps) * int(batch_size) * int(ga) * int(seq_len),
+        "sweep_val_tokens": sum(int(x.numel()) for x, _ in sweep_val_batches),
+        "eval_val_tokens": sum(int(x.numel()) for x, _ in eval_val_batches),
+        "val_reserve_tokens": int(val_reserve),
         "seeds": [int(s) for s in seeds],
         "rank": int(rank),
         "device": str(device),
@@ -1826,18 +2051,26 @@ def run_optimizer_lr_sweep(
             flush=True,
         )
 
-    # Paired comparison of CentroidSteer vs every baseline
-    if "centroid_steer" in report["multi_seed"]:
-        cs_vals = {r["seed"]: r["final_val_loss"] for r in report["multi_seed"]["centroid_steer"]["runs"]
-                   if r["final_val_loss"] is not None}
+    # Paired comparison of primary Aksa/CentroidSteer variant vs every baseline
+    primary_key = next(
+        (k for k in ("aksa_v2_kc4", "aksa_nocore_kc4", "centroid_steer") if k in report["multi_seed"]),
+        None,
+    )
+    if primary_key is not None:
+        cs_vals = {
+            r["seed"]: r["final_val_loss"]
+            for r in report["multi_seed"][primary_key]["runs"]
+            if r["final_val_loss"] is not None
+        }
         for opt_name, entry in report["multi_seed"].items():
-            if opt_name == "centroid_steer":
+            if opt_name == primary_key:
                 continue
             b_vals = {r["seed"]: r["final_val_loss"] for r in entry["runs"] if r["final_val_loss"] is not None}
             common = sorted(cs_vals.keys() & b_vals.keys())
             if common:
                 report["paired_vs_centroid_steer"][opt_name] = {
                     **paired_t_stat([cs_vals[s] for s in common], [b_vals[s] for s in common]),
+                    "reference": primary_key,
                     "paired_seeds": common,
                 }
 
@@ -1849,7 +2082,7 @@ def main() -> dict[str, Any]:
     parser.add_argument(
         "--scale",
         type=str,
-        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe100m", "dense_llama100m", "hf_mixtral_tiny", "hf_mixtral_200m"],
+        choices=["tiny", "moe75m", "moe200m", "mixtral_tiny", "mixtral_moe30m", "mixtral_moe100m", "dense_llama100m", "hf_mixtral_tiny", "hf_mixtral_200m"],
         default="moe75m",
     )
     parser.add_argument(

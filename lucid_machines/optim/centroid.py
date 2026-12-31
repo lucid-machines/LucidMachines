@@ -129,8 +129,10 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         use_rms_steer: bool = False,
         perp_rms_match: bool = False,
         tail_scale: float = 0.0,
+        tail_mode: str = "scalar",
         core_scale: float = 1.0,
         use_core: bool = True,
+        attach_dense_hooks: bool = False,
         transport_drift_clip: float | None = None,
         surprise_orth_blend: bool = False,
         min_parallel_ratio: float = 0.25,
@@ -168,8 +170,13 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
         self.use_rms_steer = bool(use_rms_steer)
         self.perp_rms_match = bool(perp_rms_match)
         self.tail_scale = max(0.0, float(tail_scale))
+        if tail_mode not in ("scalar", "channel", "whitened"):
+            raise ValueError(f"Unknown tail_mode={tail_mode!r}; expected 'scalar', 'channel', or 'whitened'")
+        self.tail_mode = str(tail_mode)
         self.core_scale = max(0.0, float(core_scale))
         self.use_core = bool(use_core)
+        self.attach_dense_hooks = bool(attach_dense_hooks)
+        self._dense_hook_handles: list[Any] = []
         self.transport_drift_clip = (
             float(transport_drift_clip) if transport_drift_clip is not None else None
         )
@@ -409,6 +416,13 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                             )
                             group_idx += 1
 
+            # Map weight param id -> owning nn.Linear so dense 2D weights (e.g. attention q/k/v/o_proj)
+            # can optionally receive activation-subspace hooks when use_muon=False.
+            param_to_linear: dict[int, torch.nn.Module] = {}
+            for _mname, _mod in model.named_modules():
+                if isinstance(_mod, torch.nn.Linear) and getattr(_mod, "weight", None) is not None:
+                    param_to_linear[id(_mod.weight)] = _mod
+
             # 2. Populate remaining 2D parameters
             for name, param in model.named_parameters():
                 if param.requires_grad and param.dim() == 2 and id(param) not in seen_param_ids:
@@ -419,11 +433,21 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     elif (
                         not self.use_muon and id(param) not in router_param_ids and id(param) not in embedding_param_ids
                     ):
-                        # Standard GaLore fallback
+                        lin_mod = param_to_linear.get(id(param))
+                        dense_mod = None
+                        dense_e_idx = None
+                        if self.attach_dense_hooks and self.steer_scale > 0.0 and lin_mod is not None:
+                            if self.steer_mode != "random_same_mem":
+                                h_dense = attach_linear_subspace_hook(lin_mod, num_dirs=self.num_steer_dirs)
+                                if h_dense is not None:
+                                    self._dense_hook_handles.append(h_dense)
+                            dense_mod = lin_mod
+                            dense_e_idx = 0
                         self.layer_groups.append(
                             {
-                                "module": None,
-                                "expert_idx": None,
+                                "module": dense_mod,
+                                "expert_idx": dense_e_idx,
+                                "steer_role": "input",
                                 "param": param,
                                 "projection": None,
                                 "projection_side": "left" if param.shape[0] <= param.shape[1] else "right",
@@ -1738,7 +1762,11 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             self._record_qr_diagnostics(diag)
             return Q
 
+        from lucid_machines.kernels.fast_aksa_slab import fast_aksa_slab_adamw
         from lucid_machines.kernels.fast_triangular import fast_triangular_adamw
+
+        if not hasattr(self, "_aksa_slabs"):
+            self._aksa_slabs = {}
 
         beta_wd = 1.0 - expert_lr * expert_wd if expert_wd != 0 else 1.0
         alpha_upd = -expert_lr
@@ -1773,6 +1801,17 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             use_bf16_tc = bool(dtype == torch.bfloat16 and device.type == "cuda")
             G_f32 = None if use_bf16_tc else G_raw.float()
 
+            # Persistent zero-copy contiguous slabs for uniform-width [K, d_out, k_c] & [K, d_in, k_c] Aksa state
+            slab_key = ("slab", chunk_idx, m, n, k_c, steer_role, device)
+            slab = self._aksa_slabs.get(slab_key)
+            if slab is None or slab["M_c"].size(0) < K:
+                slab = {
+                    "C_e": torch.zeros(K, d_in, k_c, device=device, dtype=torch.float32),
+                    "M_c": torch.zeros(K, d_out, k_c, device=device, dtype=torch.float32),
+                    "V_c": torch.zeros(K, d_out, k_c, device=device, dtype=torch.float32),
+                }
+                self._aksa_slabs[slab_key] = slab
+
             # 1. Subspace C_e Refresh & Batched Grassmann/Stiefel Parallel Transport (C_old -> C_new)
             active_s_idx: list[int] = []
             ref_indices: list[int] = []
@@ -1783,10 +1822,13 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     if mod is None or e_idx is None:
                         g["steer_applied"] = False
                         continue
+                    eff_steer_gap = (
+                        self.update_gap if self.steer_mode == "random_same_mem" else self.steer_update_gap
+                    )
                     needs_c_ref = (
                         g.get("C_e") is None
                         or g.get("last_steer_step") is None
-                        or (self.step_count - g.get("last_steer_step", 0)) >= self.steer_update_gap
+                        or (self.step_count - g.get("last_steer_step", 0)) >= eff_steer_gap
                     )
                     if needs_c_ref:
                         ref_indices.append(b_i)
@@ -1881,11 +1923,14 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                                     c_old_f = c_old.to(device=device, dtype=torch.float32)
                                     dots = (c_old_f * c_new).sum(dim=0, keepdim=True)
                                     c_new = c_new * torch.where(dots < 0.0, -1.0, 1.0)
-                                st["M_c"] = torch.zeros(d_out, k_c, device=device, dtype=torch.float32)
-                                st["V_c"] = torch.zeros(d_out, k_c, device=device, dtype=torch.float32)
+                                slab["M_c"][b_i].zero_()
+                                slab["V_c"][b_i].zero_()
+                                slab["C_e"][b_i].copy_(c_new)
+                                st["M_c"] = slab["M_c"][b_i]
+                                st["V_c"] = slab["V_c"][b_i]
                                 st["transport_step"] = 0
                                 st["steer_step"] = 0
-                                g["C_e"] = c_new
+                                g["C_e"] = slab["C_e"][b_i]
                                 g["last_steer_step"] = self.step_count
                                 g["steer_applied"] = True
                         else:
@@ -1924,11 +1969,14 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                         for pos, b_i in enumerate(transport_idx):
                             g = g_list[b_i]
                             st = g["state"]
-                            st["M_c"] = M_new_b[pos]
-                            st["V_c"] = V_new_b[pos]
+                            slab["M_c"][b_i].copy_(M_new_b[pos])
+                            slab["V_c"][b_i].copy_(V_new_b[pos])
+                            slab["C_e"][b_i].copy_(C_new_b[pos])
+                            st["M_c"] = slab["M_c"][b_i]
+                            st["V_c"] = slab["V_c"][b_i]
                             st["steer_step"] = 0
                             st.setdefault("transport_step", 0)
-                            g["C_e"] = C_new_b[pos]
+                            g["C_e"] = slab["C_e"][b_i]
                             g["last_steer_step"] = self.step_count
                             g["steer_applied"] = True
                         del C_old_b, C_new_b, T_b, t_sq_b, col_e_b, M_old_b, V_old_b, v_mean_b, M_new_b, V_new_b
@@ -1944,79 +1992,185 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             # 2. Exact Orthogonal Direct-Sum Decomposition: G = G_parallel (+) G_perp
             C_act: torch.Tensor | None = None
             U_c_s_cache: torch.Tensor | None = None
+            U_c_norm_cache: torch.Tensor | None = None
+            g_c_sq_act: torch.Tensor | None = None
             if active_s_idx:
-                C_act = torch.stack(
-                    [g_list[b_i]["C_e"].to(device=device, dtype=torch.float32) for b_i in active_s_idx], dim=0
-                )
+                all_active = len(active_s_idx) == K
+                if all_active:
+                    # Ensure restored checkpoint tensors re-attach once into the zero-copy contiguous slab
+                    for b_i, g in enumerate(g_list):
+                        if g["C_e"].data_ptr() != slab["C_e"][b_i].data_ptr():
+                            slab["C_e"][b_i].copy_(g["C_e"].to(device=device, dtype=torch.float32))
+                            g["C_e"] = slab["C_e"][b_i]
+                        st = g["state"]
+                        if st["M_c"].data_ptr() != slab["M_c"][b_i].data_ptr():
+                            slab["M_c"][b_i].copy_(st["M_c"].to(device=device, dtype=torch.float32))
+                            st["M_c"] = slab["M_c"][b_i]
+                        if st["V_c"].data_ptr() != slab["V_c"][b_i].data_ptr():
+                            slab["V_c"][b_i].copy_(st["V_c"].to(device=device, dtype=torch.float32))
+                            st["V_c"] = slab["V_c"][b_i]
+                    C_act = slab["C_e"][:K]
+                else:
+                    C_act = torch.stack(
+                        [g_list[b_i]["C_e"].to(device=device, dtype=torch.float32) for b_i in active_s_idx], dim=0
+                    )
+                need_gc_sq = self.tail_mode == "channel" and not use_core
                 if use_bf16_tc:
                     C_act_bf = C_act.to(dtype=dtype)
-                    G_act_bf = G_raw[active_s_idx]
+                    G_act_bf = G_raw if all_active else G_raw[active_s_idx]
                     G_c_act = torch.bmm(G_act_bf, C_act_bf).float()  # [K_s, d_out, k_c]
+                    if need_gc_sq:
+                        g_c_sq_act = G_c_act.pow(2).sum(dim=2, keepdim=True)  # [K_s, d_out, 1]
                     G_par_act = torch.bmm(G_c_act.to(dtype=dtype), C_act_bf.transpose(1, 2))  # [K_s, d_out, d_in]
-                    G_raw[active_s_idx] = G_act_bf - G_par_act
+                    if all_active:
+                        G_raw.sub_(G_par_act)
+                    else:
+                        G_raw[active_s_idx] = G_act_bf - G_par_act
                     del C_act_bf, G_act_bf, G_par_act
                 else:
-                    G_act_f32 = G_f32[active_s_idx]
+                    G_act_f32 = G_f32 if all_active else G_f32[active_s_idx]
                     G_c_act = torch.bmm(G_act_f32, C_act)  # [K_s, d_out, k_c]
+                    if need_gc_sq:
+                        g_c_sq_act = G_c_act.pow(2).sum(dim=2, keepdim=True)  # [K_s, d_out, 1]
                     G_par_act = torch.bmm(G_c_act, C_act.transpose(1, 2))  # [K_s, d_out, d_in]
-                    G_perp_f32 = G_f32.clone()
-                    G_perp_f32[active_s_idx] = G_act_f32 - G_par_act
+                    if all_active:
+                        G_perp_f32 = G_act_f32 - G_par_act
+                    else:
+                        G_perp_f32 = G_f32.clone()
+                        G_perp_f32[active_s_idx] = G_act_f32 - G_par_act
                     del G_act_f32, G_par_act
 
-                # 3. Direct-Sum Preconditioned FP32 AdamW Update (continuous transport_step + refresh-relative steer_step)
+                # 3. Fused Flat-Slab FP32 AdamW + In-Register Per-Row L2 Norm ||U_c[i,:]||_2
+                t_steps_list: list[int] = []
                 for b_i in active_s_idx:
-                    g_list[b_i]["state"]["steer_step"] = g_list[b_i]["state"].get("steer_step", 0) + 1
-                    g_list[b_i]["state"]["transport_step"] = g_list[b_i]["state"].get("transport_step", 0) + 1
-                M_c_s = torch.stack(
-                    [g_list[b_i]["state"]["M_c"].to(device=device, dtype=torch.float32) for b_i in active_s_idx], dim=0
-                )
-                V_c_s = torch.stack(
-                    [g_list[b_i]["state"]["V_c"].to(device=device, dtype=torch.float32) for b_i in active_s_idx], dim=0
-                )
-                s_steps = torch.tensor(
-                    [g_list[b_i]["state"]["transport_step"] for b_i in active_s_idx],
-                    device=device,
-                    dtype=torch.float32,
-                ).view(-1, 1, 1)
-                M_c_s.lerp_(G_c_act, 1.0 - expert_beta1)
-                V_c_s.mul_(expert_beta2).addcmul_(G_c_act, G_c_act, value=1.0 - expert_beta2)
-                bc1_s = 1.0 - (expert_beta1**s_steps)
-                bc2_s = (1.0 - (expert_beta2**s_steps)).clamp_min(1e-7)
-                U_c_s = (M_c_s / bc1_s) / ((V_c_s / bc2_s).sqrt() + 1e-8)
-                if getattr(self, "use_rms_steer", False):
-                    target_rms = math.sqrt(float(d_out * k_c))
-                    U_c_s = U_c_s * (target_rms / U_c_s.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8))
-                for k_pos, b_i in enumerate(active_s_idx):
                     st = g_list[b_i]["state"]
-                    if st["M_c"].device == device and st["M_c"].dtype == torch.float32:
-                        st["M_c"].copy_(M_c_s[k_pos])
-                        st["V_c"].copy_(V_c_s[k_pos])
-                    else:
-                        st["M_c"] = M_c_s[k_pos].clone()
-                        st["V_c"] = V_c_s[k_pos].clone()
+                    st["steer_step"] = st.get("steer_step", 0) + 1
+                    ts = st.get("transport_step", 0) + 1
+                    st["transport_step"] = ts
+                    t_steps_list.append(ts)
+                first_ts = t_steps_list[0]
+                is_uniform_ts = all(t == first_ts for t in t_steps_list)
+                if is_uniform_ts:
+                    s_steps = torch.tensor([float(first_ts)], device=device, dtype=torch.float32)
+                else:
+                    s_steps = torch.tensor(t_steps_list, device=device, dtype=torch.float32)
+
+                if all_active:
+                    U_c_s, U_c_norm_cache = fast_aksa_slab_adamw(
+                        G_c_act.contiguous(),
+                        slab["M_c"][:K],
+                        slab["V_c"][:K],
+                        s_steps,
+                        beta1=expert_beta1,
+                        beta2=expert_beta2,
+                        eps=1e-8,
+                        uniform_step=is_uniform_ts,
+                    )
+                    if getattr(self, "use_rms_steer", False):
+                        target_rms = math.sqrt(float(d_out * k_c))
+                        scale_rms = target_rms / U_c_s.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8)
+                        U_c_s = U_c_s * scale_rms
+                        U_c_norm_cache = U_c_norm_cache * scale_rms
+                else:
+                    M_c_s = torch.stack(
+                        [g_list[b_i]["state"]["M_c"].to(device=device, dtype=torch.float32) for b_i in active_s_idx],
+                        dim=0,
+                    ).contiguous()
+                    V_c_s = torch.stack(
+                        [g_list[b_i]["state"]["V_c"].to(device=device, dtype=torch.float32) for b_i in active_s_idx],
+                        dim=0,
+                    ).contiguous()
+                    U_c_s, U_c_norm_cache = fast_aksa_slab_adamw(
+                        G_c_act.contiguous(),
+                        M_c_s,
+                        V_c_s,
+                        s_steps,
+                        beta1=expert_beta1,
+                        beta2=expert_beta2,
+                        eps=1e-8,
+                        uniform_step=is_uniform_ts,
+                    )
+                    if getattr(self, "use_rms_steer", False):
+                        target_rms = math.sqrt(float(d_out * k_c))
+                        scale_rms = target_rms / U_c_s.norm(dim=(1, 2), keepdim=True).clamp_min(1e-8)
+                        U_c_s = U_c_s * scale_rms
+                        U_c_norm_cache = U_c_norm_cache * scale_rms
+                    for k_pos, b_i in enumerate(active_s_idx):
+                        st = g_list[b_i]["state"]
+                        slab["M_c"][b_i].copy_(M_c_s[k_pos])
+                        slab["V_c"][b_i].copy_(V_c_s[k_pos])
+                        st["M_c"] = slab["M_c"][b_i]
+                        st["V_c"] = slab["V_c"][b_i]
+                    del M_c_s, V_c_s
                 U_c_s_cache = U_c_s  # [K_s, d_out, k_c]
-                del G_c_act, M_c_s, V_c_s
+                del G_c_act
             elif not use_bf16_tc:
                 G_perp_f32 = G_f32
 
             if not use_core:
                 # Batched Core-Free Aksa: G = G_parallel (+) G_tail (zero Q_L, Q_R, sCholQR2, or r x r core)
                 g_tail = G_raw.float() if use_bf16_tc else G_perp_f32
-                if self.tail_scale > 0.0:
-                    rms_t = g_tail.pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
-                    Delta_W = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale)
-                    del rms_t
-                else:
-                    Delta_W = torch.zeros_like(g_tail)
-                if active_s_idx and C_act is not None and U_c_s_cache is not None:
-                    dw_c = torch.bmm(Delta_W[active_s_idx], C_act)
+                if (
+                    self.tail_mode in ("channel", "whitened")
+                    and active_s_idx
+                    and C_act is not None
+                    and U_c_s_cache is not None
+                    and U_c_norm_cache is not None
+                ):
+                    g_perp_act = g_tail if len(active_s_idx) == K else g_tail[active_s_idx]
+                    if use_bf16_tc:
+                        # Remove any BF16 rounding leak along C_act so G_perp _|_ C_act holds in FP32
+                        g_perp_act = g_perp_act - torch.bmm(torch.bmm(g_perp_act, C_act), C_act.transpose(1, 2))
                     dW_par = torch.bmm(U_c_s_cache, C_act.transpose(1, 2))
-                    Delta_W[active_s_idx] = (
-                        Delta_W[active_s_idx]
-                        - torch.bmm(dw_c, C_act.transpose(1, 2))
-                        + dW_par * eff_steer
-                    )
-                    del dw_c, dW_par
+                    if self.tail_mode == "whitened":
+                        # Exact rank-k_c K-FAC / AdamW-matched whitening on C_e (+) C_e^perp:
+                        # Delta_W[i,:] = sqrt(k_c/d_in) * U_c[i,:] C_e^T
+                        #              + sqrt((d_in-k_c)/d_in) * (||U_c[i,:]||_2 / (||G_perp[i,:]||_2 + eps)) * G_perp[i,:]
+                        beta_par = math.sqrt(float(k_c) / float(max(1, d_in)))
+                        beta_perp = math.sqrt(float(max(0, d_in - k_c)) / float(max(1, d_in)))
+                        if self.tail_scale > 0.0 and beta_perp > 0.0:
+                            g_perp_norm = g_perp_act.pow(2).sum(dim=2, keepdim=True).sqrt().clamp_min(1e-8)
+                            ch_scale = (U_c_norm_cache / g_perp_norm).mul_(beta_perp * self.tail_scale)
+                            dW_act = dW_par.mul_(beta_par * eff_steer).add_(g_perp_act * ch_scale)
+                            del g_perp_norm, ch_scale
+                        else:
+                            dW_act = dW_par.mul_(beta_par * eff_steer)
+                    elif self.tail_scale > 0.0 and g_c_sq_act is not None:
+                        g_perp_sq = g_perp_act.pow(2).sum(dim=2, keepdim=True)
+                        g_full_norm = (g_c_sq_act + g_perp_sq).sqrt().clamp_min(1e-8)
+                        ch_scale = (U_c_norm_cache / g_full_norm).mul_(self.tail_scale)
+                        dW_act = dW_par * eff_steer + g_perp_act * ch_scale
+                        del g_perp_sq, g_full_norm, ch_scale
+                    else:
+                        dW_act = dW_par * eff_steer
+                    del dW_par
+                    if len(active_s_idx) == K:
+                        Delta_W = dW_act
+                    else:
+                        if self.tail_scale > 0.0:
+                            rms_t = g_tail.pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                            Delta_W = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale)
+                            del rms_t
+                        else:
+                            Delta_W = torch.zeros_like(g_tail)
+                        Delta_W[active_s_idx] = dW_act
+                        del dW_act
+                else:
+                    if self.tail_scale > 0.0:
+                        rms_t = g_tail.pow(2).mean(dim=(1, 2), keepdim=True).sqrt().clamp_min(1e-8)
+                        Delta_W = (g_tail / rms_t).clamp_(-3.0, 3.0).mul_(self.tail_scale)
+                        del rms_t
+                    else:
+                        Delta_W = torch.zeros_like(g_tail)
+                    if active_s_idx and C_act is not None and U_c_s_cache is not None:
+                        dw_c = torch.bmm(Delta_W[active_s_idx], C_act)
+                        dW_par = torch.bmm(U_c_s_cache, C_act.transpose(1, 2))
+                        Delta_W[active_s_idx] = (
+                            Delta_W[active_s_idx]
+                            - torch.bmm(dw_c, C_act.transpose(1, 2))
+                            + dW_par * eff_steer
+                        )
+                        del dw_c, dW_par
                 if dtype == torch.bfloat16 and device.type == "cuda":
                     base_seed = (int(self.step_count) + 1) * 1_000_003
                     bf16_stochastic_round_update_batch_(
@@ -2027,14 +2181,15 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                         base_seed=base_seed + start * 9176,
                     )
                 else:
-                    for b_idx, g in enumerate(g_list):
-                        p_data = g["param"].data
-                        if expert_wd != 0:
-                            p_data.mul_(beta_wd)
-                        p_data.add_(Delta_W[b_idx].to(dtype=p_data.dtype), alpha=alpha_upd)
+                    delta_w_cast = Delta_W.to(dtype=dtype)
+                    params_b = [g["param"].data for g in g_list]
+                    if expert_wd != 0:
+                        torch._foreach_mul_(params_b, beta_wd)
+                    torch._foreach_add_(params_b, list(delta_w_cast.unbind(0)), alpha=alpha_upd)
+                    del delta_w_cast
                 for g in g_list:
                     g["state"]["step"] = g["state"].get("step", 0) + 1
-                del G_raw, Delta_W
+                del G_raw, Delta_W, g_c_sq_act
                 if G_f32 is not None:
                     del G_f32
                 if "G_perp_f32" in locals():
@@ -2432,6 +2587,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             "num_steer_dirs": int(getattr(self, "num_steer_dirs", 4)),
             "steer_update_gap": int(getattr(self, "steer_update_gap", 2)),
             "use_rms_steer": bool(getattr(self, "use_rms_steer", False)),
+            "use_core": bool(getattr(self, "use_core", True)),
+            "tail_mode": str(getattr(self, "tail_mode", "scalar")),
             "param_groups": [{k: v for k, v in pg.items() if k != "_optimizer"} for pg in self.param_groups],
             "_last_synced_lr": getattr(self, "_last_synced_lr", self.initial_base_lr),
             "layer_groups": [
@@ -2497,6 +2654,10 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
             self.steer_update_gap = int(state_dict["steer_update_gap"])
         if "use_rms_steer" in state_dict:
             self.use_rms_steer = bool(state_dict["use_rms_steer"])
+        if "use_core" in state_dict:
+            self.use_core = bool(state_dict["use_core"])
+        if "tail_mode" in state_dict:
+            self.tail_mode = str(state_dict["tail_mode"])
         if "_last_synced_lr" in state_dict:
             self._last_synced_lr = state_dict["_last_synced_lr"]
         if "param_groups" in state_dict and len(state_dict["param_groups"]) == len(self.param_groups):
@@ -2643,8 +2804,8 @@ class CentroidSteerOptimizer(torch.optim.Optimizer):
                     core_bytes = 2 * ((r + 1) * (r + 1)) * 4
                     centroid_bytes += basis_bytes + core_bytes
                 else:
-                    basis_bytes = (m + n) * r * p.element_size()
-                    core_bytes = 2 * (r * r) * 4
+                    basis_bytes = ((m + n) * r * p.element_size()) if self.use_core else 0
+                    core_bytes = (2 * (r * r) * 4) if self.use_core else 0
                     sub_bytes = 0
                     if self.steer_scale > 0 and g.get("module") is not None:
                         k_c = min(int(getattr(self, "num_steer_dirs", 4)), n)
@@ -2795,6 +2956,63 @@ def profile_rank_sensitivity(
     }
 
 
+def attach_linear_subspace_hook(
+    linear_mod: torch.nn.Module,
+    *,
+    num_dirs: int = 4,
+    ema_decay: float = 0.9,
+) -> Any | None:
+    """Attach a 1-step online Block-Oja input-activation subspace pre-hook to a single dense nn.Linear."""
+    if getattr(linear_mod, "_dense_centroid_hook_attached", False):
+        return None
+    k_c = max(1, int(num_dirs))
+    decay = float(ema_decay)
+    subspaces: dict[str, dict[int, torch.Tensor]] = {"input": {}}
+
+    @torch.no_grad()
+    def _hook(_mod: torch.nn.Module, inputs: tuple[Any, ...]) -> None:
+        if not _mod.training or not inputs or not isinstance(inputs[0], torch.Tensor):
+            return
+        x = inputs[0]
+        if x.numel() == 0:
+            return
+        x2d = x.detach().reshape(-1, x.shape[-1]).float()
+        if x2d.size(0) == 0:
+            return
+        d_in = int(x2d.size(-1))
+        k_eff = min(k_c, d_in)
+        prev = subspaces["input"].get(0)
+        if prev is None or prev.shape != (d_in, k_eff) or prev.device != x2d.device:
+            gen = torch.Generator(device="cpu").manual_seed(7919 + d_in)
+            q0, _ = torch.linalg.qr(torch.randn(d_in, k_eff, generator=gen, dtype=torch.float32), mode="reduced")
+            prev = q0.to(device=x2d.device)
+        proj = x2d @ prev
+        cov_q = (x2d.t() @ proj) / float(max(1, x2d.size(0)))
+        cand = decay * prev + (1.0 - decay) * cov_q
+        q_new, _ = torch.linalg.qr(cand, mode="reduced")
+        dots = (prev * q_new).sum(dim=0, keepdim=True)
+        q_new = q_new * torch.where(dots < 0.0, -1.0, 1.0)
+        subspaces["input"][0] = q_new
+
+    def _get_batch_steering_subspaces(
+        steer_role: str = "input",
+        num_dirs: int = 4,
+        device: torch.device | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> tuple[torch.Tensor, list[bool]] | None:
+        mat = subspaces["input"].get(0)
+        if mat is None:
+            return None
+        k_req = min(int(num_dirs), int(mat.size(1)))
+        dev = device if device is not None else mat.device
+        return mat[:, :k_req].to(device=dev, dtype=dtype).unsqueeze(0), [True]
+
+    handle = linear_mod.register_forward_pre_hook(_hook)
+    linear_mod._dense_centroid_hook_attached = True  # type: ignore[attr-defined]
+    linear_mod.get_batch_steering_subspaces = _get_batch_steering_subspaces  # type: ignore[attr-defined]
+    return handle
+
+
 def attach_centroid_hooks(
     model: torch.nn.Module,
     *,
@@ -2894,29 +3112,33 @@ def attach_centroid_hooks(
 
 
 class Aksa(CentroidSteerOptimizer):
-    """Aksa: Activation-Guided Sub-Byte Optimizer for Sparse Mixture-of-Experts.
+    """Aksa: Activation-Guided Sub-Byte Whitened Optimizer for Sparse Mixture-of-Experts.
 
     Drop-in 1-line replacement for ``torch.optim.AdamW`` on both Lucid Machines and
     stock Hugging Face MoEs (Mixtral, OLMoE, Qwen-MoE, DeepSeek-MoE)::
 
         from lucid_machines.optim import Aksa
-        opt = Aksa(model, lr=2e-3)
+        opt = Aksa(model, lr=2.4e-2)
 
-    Defaults to the standalone zero-crutch configuration (``use_muon=False``,
-    ``use_8bit_base=False``, ``rank=16``, ``num_steer_dirs=4``, ``tail_scale=0.5``)
-    and automatically attaches lightweight forward pre-hooks on stock HF MoE blocks.
+    Defaults to the standalone core-free whitened configuration (``use_core=False``,
+    ``tail_mode="whitened"``, ``num_steer_dirs=4``, ``steer_update_gap=20``,
+    ``tail_scale=1.0``, ``attach_dense_hooks=True``, ``use_muon=False``,
+    ``use_8bit_base=False``) backed by the fused zero-copy flat-slab Triton kernel.
     """
 
     def __init__(
         self,
         model=None,
-        lr: float = 2e-3,
+        lr: float = 2.4e-2,
         betas: tuple[float, float] = (0.9, 0.999),
         weight_decay: float = 0.01,
         rank: int = 16,
         num_steer_dirs: int = 4,
-        tail_scale: float = 0.5,
-        use_core: bool = True,
+        steer_update_gap: int = 20,
+        tail_scale: float = 1.0,
+        tail_mode: str = "whitened",
+        use_core: bool = False,
+        attach_dense_hooks: bool = True,
         use_muon: bool = False,
         use_8bit_base: bool = False,
         auto_attach_hooks: bool = True,
@@ -2939,8 +3161,11 @@ class Aksa(CentroidSteerOptimizer):
             weight_decay=weight_decay,
             rank=rank,
             num_steer_dirs=num_steer_dirs,
+            steer_update_gap=steer_update_gap,
             tail_scale=tail_scale,
+            tail_mode=tail_mode,
             use_core=use_core,
+            attach_dense_hooks=attach_dense_hooks,
             use_muon=use_muon,
             use_8bit_base=use_8bit_base,
             **kwargs,
@@ -2949,7 +3174,7 @@ class Aksa(CentroidSteerOptimizer):
             isinstance(model, torch.nn.Module)
             and any(".experts." in n or n.endswith(".experts") for n, _ in model.named_parameters())
         ):
-            steered = [g for g in self.layer_groups if g.get("module") is not None]
+            steered = [g for g in self.layer_groups if g.get("module") is not None and g.get("expert") is not None]
             if not steered:
                 raise RuntimeError(
                     "Aksa found 0 steered MoE expert parameters on a model containing `.experts.` weights. "

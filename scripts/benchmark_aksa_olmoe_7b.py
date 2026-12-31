@@ -329,14 +329,18 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         f"{method} found 0 2D MoE expert parameters! "
                         "Ensure transformers<5.0 (nn.ModuleList experts) for fair OLMoE comparison."
                     )
-            elif method in ("aksa", "aksa_nocore"):
+            elif method in ("aksa", "aksa_nocore", "aksa_v2"):
+                is_v2 = method == "aksa_v2"
                 opt = Aksa(
                     model,
                     lr=lr,
                     rank=args.rank,
                     num_steer_dirs=4,
-                    tail_scale=float(args.tail_scale),
-                    use_core=(method != "aksa_nocore"),
+                    tail_scale=(1.0 if is_v2 else float(args.tail_scale)),
+                    tail_mode=("whitened" if is_v2 else "scalar"),
+                    steer_update_gap=(20 if is_v2 else 2),
+                    use_core=(method == "aksa"),
+                    attach_dense_hooks=is_v2,
                     use_muon=False,
                     use_8bit_base=(device.type == "cuda"),
                     auto_attach_hooks=True,
@@ -382,7 +386,7 @@ def run_olmoe_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "status": "ok",
                 "lr": lr,
                 "cosine_schedule": bool(getattr(args, "cosine_schedule", True)),
-                "tail_scale": float(args.tail_scale) if method == "aksa" else None,
+                "tail_scale": (1.0 if method == "aksa_v2" else float(args.tail_scale)) if method in ("aksa", "aksa_nocore", "aksa_v2") else None,
                 "init_val_loss": round(init_val, 5),
                 "final_val_loss": round(final_val, 5),
                 "gsm8k_acc_pct": gsm_acc,
